@@ -1080,6 +1080,10 @@ app.post('/api/tunnel/register', requireHostAdmin, async (req, res) => {
   if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash) {
     return res.status(400).json({ error: 'Valid HTTPS tunnel origin without credentials, query, or fragment required' });
   }
+  const tunnelHostname = parsedUrl.hostname.toLowerCase();
+  if (['api.trycloudflare.com', 'www.trycloudflare.com', 'admin.trycloudflare.com', 'dash.trycloudflare.com'].includes(tunnelHostname)) {
+    return res.status(400).json({ error: 'Cloudflare internal infrastructure hostname cannot be registered as a tunnel URL' });
+  }
 
   const normalizedUrl = url.trim().replace(/\/+$/, '');
   if (activeCloudflareUrl === normalizedUrl) {

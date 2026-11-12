@@ -155,6 +155,8 @@ function startWatchdog() {
   if (watchdogInterval.unref) watchdogInterval.unref();
 }
 
+let wasRateLimited = false;
+
 function spawnTunnelProcess() {
   if (isShuttingDown) return;
 
@@ -191,10 +193,18 @@ function spawnTunnelProcess() {
     const text = sanitizeForLog(rawText);
     process.stdout.write(text);
 
-    // Continuous URL detection: catch both initial URL and any new URL assigned on reconnect
-    const match = text.match(/(https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com)/i);
-    if (match) {
-      const detectedUrl = match[1];
+    if (/status\s*429|rate\s*limit/i.test(rawText)) {
+      wasRateLimited = true;
+    }
+
+    // Continuous URL detection: catch both initial URL and any new URL assigned on reconnect.
+    // Cloudflare logs requests to internal infrastructure like https://api.trycloudflare.com.
+    // Ensure we only extract genuine assigned Quick Tunnel URLs and exclude internal API hostnames.
+    const matches = text.matchAll(/https:\/\/([a-zA-Z0-9-]+)\.trycloudflare\.com/gi);
+    for (const match of matches) {
+      const subdomain = match[1].toLowerCase();
+      if (['api', 'www', 'admin', 'dash', 'help'].includes(subdomain)) continue;
+      const detectedUrl = `https://${subdomain}.trycloudflare.com`;
       if (detectedUrl !== currentTunnelUrl) {
         currentTunnelUrl = detectedUrl;
         restartAttempts = 0;
@@ -242,8 +252,14 @@ function spawnTunnelProcess() {
     await unregisterTunnel();
 
     restartAttempts++;
-    const delayMs = Math.min(2000 * Math.pow(1.5, restartAttempts - 1), 20000);
-    console.log(`[Tunnel] Reconnecting in ${(delayMs / 1000).toFixed(1)}s (recovery attempt ${restartAttempts})...`);
+    let delayMs = Math.min(2000 * Math.pow(1.5, restartAttempts - 1), 20000);
+    if (wasRateLimited) {
+      delayMs = 60000;
+      console.warn(`[Tunnel] Cloudflare quick tunnel was rate-limited (status 429). Waiting ${Math.round(delayMs / 1000)}s for Cloudflare cooldown...`);
+      wasRateLimited = false;
+    } else {
+      console.log(`[Tunnel] Reconnecting in ${(delayMs / 1000).toFixed(1)}s (recovery attempt ${restartAttempts})...`);
+    }
 
     restartTimer = setTimeout(() => {
       if (!isShuttingDown) {
