@@ -1344,18 +1344,29 @@ function getGoogleRedirectUri(req) {
   if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI.trim();
   const rawHost = req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`;
   const host = rawHost.startsWith('127.0.0.1') ? rawHost.replace('127.0.0.1', 'localhost') : rawHost;
-  if (isDirectLocalRequest(req) || isLocalhostIp(getClientIp(req)) || ['localhost', '127.0.0.1'].includes(host.split(':')[0])) {
-    return `http://${host}/api/auth/google/callback`;
-  }
-  if (isHttpsRequest(req) || req.headers['cf-ray'] || host.endsWith('.trycloudflare.com') || host.endsWith('.cloudflare.com')) {
+  const hostDomain = host.split(':')[0].toLowerCase();
+
+  // If request arrives via Cloudflare tunnel or any public HTTPS remote proxy, redirect URI MUST be https://
+  if (isHttpsRequest(req) || req.headers['cf-ray'] || hostDomain.endsWith('.trycloudflare.com') || hostDomain.endsWith('.cloudflare.com')) {
     return `https://${host}/api/auth/google/callback`;
   }
+
+  // Pure direct local requests to localhost / 127.0.0.1 (direct browser on host machine without proxy)
+  if (isDirectLocalRequest(req) && ['localhost', '127.0.0.1', '::1'].includes(hostDomain)) {
+    return `http://${host}/api/auth/google/callback`;
+  }
+
   if (activeCloudflareUrl) {
     try {
       const parsed = new URL(activeCloudflareUrl);
       return `${parsed.origin}/api/auth/google/callback`;
     } catch {}
   }
+
+  if (['localhost', '127.0.0.1'].includes(hostDomain)) {
+    return `http://${host}/api/auth/google/callback`;
+  }
+
   if (host && !host.startsWith('192.168.') && !host.startsWith('10.') && !host.startsWith('172.') && !host.includes(':')) {
     return `https://${host}/api/auth/google/callback`;
   }
