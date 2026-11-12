@@ -274,6 +274,24 @@ function serveMedia(req, res, relativeName) {
   stream.pipe(res);
 }
 
+async function handleHandoffExchange(req, res, secure) {
+  const body = await parseJsonBody(req);
+  if (!body || typeof body.handoffCode !== 'string' || !/^[a-zA-Z0-9_-]{16,256}$/.test(body.handoffCode)) {
+    json(res, 400, { error: 'Invalid or expired handoff code' });
+    return;
+  }
+  const token = newDeviceToken();
+  state.devices.set(token, {
+    createdAt: Date.now(),
+    revoked: false,
+    expired: false,
+  });
+  log('HANDOFF exchange status=200 cookie=yes');
+  json(res, 200, { success: true, account: { email: 'android-test@example.com' } }, {
+    'Set-Cookie': cookieHeader(token, secure),
+  });
+}
+
 async function handlePairClaim(req, res, secure) {
   if (state.mode === 'claim-429') {
     json(res, 429, { error: 'rate_limited' });
@@ -349,6 +367,11 @@ async function handleRequest(req, res, secure) {
       return;
     }
     json(res, 200, { app: 'errorrTube', ok: true, test: true });
+    return;
+  }
+
+  if (pathname === '/api/auth/handoff/exchange' && req.method === 'POST') {
+    await handleHandoffExchange(req, res, secure);
     return;
   }
 

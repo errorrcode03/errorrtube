@@ -239,12 +239,21 @@ class MainActivity : AppCompatActivity() {
                     pendingHandoffCode = null
                     lastAuthEntryUrl = null
                     storeSessionCookies(target.origin, result.cookies)
-                    currentTarget = target
-                    preferences.serverOrigin = target.origin
-                    supportActionBar?.subtitle = target.hostPort
+                    // Return through the website's normal success handler so it
+                    // clears any stored invite code and syncs the new session.
+                    val cleanTarget = ServerTarget(
+                        origin = target.origin,
+                        host = target.host,
+                        port = target.port,
+                        isPairing = false,
+                        loadUrl = "${target.origin}/?auth=success"
+                    )
+                    currentTarget = cleanTarget
+                    preferences.serverOrigin = cleanTarget.origin
+                    supportActionBar?.subtitle = cleanTarget.hostPort
                     hideLoading()
                     Toast.makeText(this@MainActivity, R.string.auth_success, Toast.LENGTH_SHORT).show()
-                    loadTargetPage(target)
+                    loadTargetPage(cleanTarget)
                 }
                 is HandoffExchangeResult.Failure -> {
                     // Keep a handoff only for failures that did not consume it

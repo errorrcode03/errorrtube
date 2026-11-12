@@ -558,7 +558,7 @@ async function runAllTests() {
     }
     assert(isSingleUp, 'Single-user server should serve legacy session format');
     const singleSession = await singleClient.get('/api/session');
-    assert.strictEqual(singleSession.json.isMultiUser, undefined);
+    assert.strictEqual(singleSession.json.isMultiUser, false);
     assert.strictEqual(singleSession.json.userEmail, 'single_mode_user@example.com');
     assert.strictEqual(singleSession.json.targetFolderId, 'folder_single_123');
 

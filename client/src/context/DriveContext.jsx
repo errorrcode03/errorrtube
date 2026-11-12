@@ -402,6 +402,11 @@ export function DriveProvider({ children }) {
       const sessionRes = await axios.get(`${getServerUrl()}/api/session`, { withCredentials: true });
       const data = sessionRes.data;
 
+      if (typeof data.isMultiUser === 'boolean') {
+        setIsMultiUser(data.isMultiUser);
+        safeStorage.setJSON('drivestream_multiuser', data.isMultiUser);
+      }
+
       if (data.isMultiUser) {
         setIsMultiUser(true);
         setUserRole(data.role || '');
@@ -418,7 +423,18 @@ export function DriveProvider({ children }) {
           setServerOAuthSession(true);
           setIsPaired(true);
           setPairingState('paired');
-          if (data.targetFolderId) setTargetFolderId(data.targetFolderId);
+          setUserRole(data.role || '');
+          setSearchQuery('');
+          setActiveVideo(null);
+          setIsPlayerMinimized(false);
+          setNextPageToken(null);
+          setHasMore(false);
+          if (data.targetFolderId) {
+            setTargetFolderId(data.targetFolderId);
+            setFolderStack([{ id: data.targetFolderId, name: 'Shared Video Folder' }]);
+          } else {
+            setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
+          }
           if (data.watchHistory && typeof data.watchHistory === 'object') {
             setWatchHistory(data.watchHistory);
             flushWatchHistoryToStorage(data.watchHistory);
@@ -430,15 +446,23 @@ export function DriveProvider({ children }) {
           // Multi-user sign-out/session revocation must not leave another
           // account's library, history, or favorites visible in this app.
           setUser(null);
+          setUserRole('');
           setToken('');
           setApiKey('');
           setFiles([]);
           setFolders([]);
+          setNextPageToken(null);
+          setHasMore(false);
           setWatchHistory({});
           setFavorites([]);
           setActiveSessions([]);
           setInvites([]);
           setAccounts([]);
+          setActiveVideo(null);
+          setIsPlayerMinimized(false);
+          setSearchQuery('');
+          setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
+          setError(null);
           safeStorage.removeItem('drivestream_user');
           safeStorage.removeItem('drivestream_token');
           safeStorage.removeItem('drivestream_token_time');
@@ -1173,15 +1197,23 @@ export function DriveProvider({ children }) {
     setServerOAuthSession(false);
     setApiKey('');
     setUser(null);
+    setUserRole('');
     setIsPaired(false);
     setFiles([]);
     setFolders([]);
+    setNextPageToken(null);
+    setHasMore(false);
     setWatchHistory({});
     setFavorites([]);
     setActiveSessions([]);
     setInvites([]);
     setAccounts([]);
+    setActiveVideo(null);
+    setIsPlayerMinimized(false);
+    setSearchQuery('');
+    setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
     setIsSessionExpired(false);
+    setError(null);
     safeStorage.removeItem('drivestream_token');
     safeStorage.removeItem('drivestream_token_time');
     safeStorage.removeItem('drivestream_api_key');
@@ -1218,6 +1250,13 @@ export function DriveProvider({ children }) {
       const res = await axios.post(`${getServerUrl()}/api/auth/devices/revoke`, { sessionId }, { withCredentials: true });
       if (res.data?.success) {
         setActiveSessions(prev => prev.filter(s => s.id !== sessionId));
+        if (res.data?.signedOutCurrentDevice) {
+          // The current session cookie was cleared server-side. Reload so the
+          // React tree mounts signed out and drops all account-scoped UI.
+          showToast('Signed out of this device', 'info');
+          window.location.assign(`${window.location.origin}/`);
+          return true;
+        }
         showToast('Device session revoked', 'info');
       }
       return res.data?.success;

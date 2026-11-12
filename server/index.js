@@ -465,12 +465,14 @@ function requireHostAdmin(req, res, next) {
   const supplied = req.headers['x-admin-token'] || bearerToken;
   if (ADMIN_TOKEN && supplied === ADMIN_TOKEN) return next();
 
+  // Direct loopback calls originating from the host machine (e.g. tunnel manager, local console)
+  if (isDirectLocalRequest(req)) return next();
+
   if (isMultiUserMode()) {
     if (req.account && req.account.role === 'owner') return next();
     return res.status(403).json({ code: 'ADMIN_REQUIRED', error: 'Host administrator authorization required' });
   }
 
-  if (isDirectLocalRequest(req)) return next();
   return res.status(401).json({ code: 'HOST_ADMIN_REQUIRED', error: 'Host administrator authorization required' });
 }
 
@@ -1937,6 +1939,7 @@ app.get('/api/session', async (req, res) => {
   const hasAuth = Boolean(activeToken || sharedSession.apiKey);
   res.json({
     isAuthenticated: hasAuth,
+    isMultiUser: false,
     isPaired: Boolean(authState.isDevice),
     isLocalhost: Boolean(authState.isLocalhost),
     hasToken: hasAuth,

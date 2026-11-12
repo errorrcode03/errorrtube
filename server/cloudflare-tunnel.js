@@ -76,7 +76,9 @@ function killProcessTree(proc) {
 
 async function registerWithServer(cloudflareUrl) {
   try {
-    const response = await axios.post(`http://127.0.0.1:${PORT}/api/tunnel/register`, { url: cloudflareUrl }, { timeout: 15000 });
+    const headers = {};
+    if (process.env.ADMIN_TOKEN) headers['x-admin-token'] = process.env.ADMIN_TOKEN;
+    const response = await axios.post(`http://127.0.0.1:${PORT}/api/tunnel/register`, { url: cloudflareUrl }, { headers, timeout: 15000 });
     return response.data;
   } catch (err) {
     const status = err.response?.status;
@@ -88,7 +90,9 @@ async function registerWithServer(cloudflareUrl) {
 
 async function unregisterTunnel() {
   try {
-    await axios.post(`http://127.0.0.1:${PORT}/api/tunnel/unregister`, {}, { timeout: 3000 });
+    const headers = {};
+    if (process.env.ADMIN_TOKEN) headers['x-admin-token'] = process.env.ADMIN_TOKEN;
+    await axios.post(`http://127.0.0.1:${PORT}/api/tunnel/unregister`, {}, { headers, timeout: 3000 });
     console.log('[Tunnel] Cleanly unregistered active tunnel from streaming server.');
   } catch {}
 }
