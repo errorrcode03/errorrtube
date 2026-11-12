@@ -22,6 +22,8 @@ export default function Navbar() {
     handleGoogleLogin,
     logout,
     disconnectGoogleAccount,
+    isMultiUser,
+    userRole,
     searchQuery,
     setSearchQuery,
     networkInfo,
@@ -87,7 +89,9 @@ export default function Navbar() {
                 API Key
               </span>
             ) : (
-              <span className="text-[11px] text-neutral-500 pl-1 border-l border-[#242430]">Offline</span>
+              <span className="text-[11px] text-neutral-500 pl-1 border-l border-[#242430]">
+                {isMultiUser ? 'Sign In Required' : 'Offline'}
+              </span>
             )}
           </div>
         </div>
@@ -164,13 +168,18 @@ export default function Navbar() {
                 </div>
               )}
               <span className="text-xs text-neutral-200 font-medium hidden md:inline max-w-[110px] truncate">
-                {user?.name || 'Connected'}
+                {user?.name || user?.email || 'Connected'}
               </span>
+              {userRole === 'owner' && (
+                <span className="text-[10px] bg-red-950/80 text-red-400 border border-red-800/40 px-1.5 py-0.2 rounded font-bold hidden sm:inline">
+                  Admin
+                </span>
+              )}
               <button
                 type="button"
-                onClick={disconnectGoogleAccount}
-                title="Disconnect Google Account"
-                aria-label="Disconnect Google Account"
+                onClick={isMultiUser ? logout : disconnectGoogleAccount}
+                title={isMultiUser ? 'Sign Out of this Device' : 'Disconnect Google Account'}
+                aria-label={isMultiUser ? 'Sign Out' : 'Disconnect Google Account'}
                 className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-400 hover:bg-white/5 transition-colors"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -215,7 +224,7 @@ export default function Navbar() {
               className="flex items-center gap-1.5 px-3.5 py-1.5 sm:py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-all shadow-md shadow-red-950/40 hover:scale-[1.02] active:scale-[0.98]"
             >
               <LogIn className="w-3.5 h-3.5" />
-              <span>{isLocalhost ? 'Connect Drive' : 'Sync PC'}</span>
+              <span>{isMultiUser ? 'Sign in with Google' : (isLocalhost ? 'Connect Drive' : 'Sync PC')}</span>
             </button>
           )}
 

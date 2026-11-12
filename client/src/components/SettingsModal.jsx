@@ -8,7 +8,14 @@ import {
   Check,
   Info,
   Folder,
-  ShieldCheck
+  ShieldCheck,
+  Smartphone,
+  Users,
+  Key,
+  Trash2,
+  Plus,
+  RefreshCw,
+  Copy
 } from 'lucide-react';
 
 export default function SettingsModal() {
@@ -32,7 +39,20 @@ export default function SettingsModal() {
     adminToken,
     updateAdminToken,
     showToast,
-    handleGoogleLogin
+    handleGoogleLogin,
+    isMultiUser,
+    userRole,
+    activeSessions,
+    fetchDevices,
+    revokeDevice,
+    invites,
+    fetchInvites,
+    createInvite,
+    revokeInvite,
+    accounts,
+    fetchAccounts,
+    setAccountStatus,
+    revokeAccountSessions
   } = useDrive();
 
   const [inputClientId, setInputClientId] = useState(googleClientId || '');
@@ -45,6 +65,25 @@ export default function SettingsModal() {
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [serverOAuthReady, setServerOAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState('folder');
+  const [newInviteMaxUses, setNewInviteMaxUses] = useState(1);
+  const [createdInviteUrl, setCreatedInviteUrl] = useState('');
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [loadingAdmin, setLoadingAdmin] = useState(false);
+
+  useEffect(() => {
+    if (isSettingsModalOpen && activeTab === 'devices' && isMultiUser) {
+      setLoadingDevices(true);
+      fetchDevices().finally(() => setLoadingDevices(false));
+    }
+  }, [isSettingsModalOpen, activeTab, isMultiUser, fetchDevices]);
+
+  useEffect(() => {
+    if (isSettingsModalOpen && activeTab === 'admin' && isMultiUser && userRole === 'owner') {
+      setLoadingAdmin(true);
+      Promise.all([fetchInvites(), fetchAccounts()]).finally(() => setLoadingAdmin(false));
+    }
+  }, [isSettingsModalOpen, activeTab, isMultiUser, userRole, fetchInvites, fetchAccounts]);
 
   useEffect(() => {
     if (!isSettingsModalOpen) return;
@@ -115,7 +154,7 @@ export default function SettingsModal() {
       aria-labelledby="settings-modal-title"
       className="fixed inset-0 z-50 bg-[#080808]/90 flex items-center justify-center p-4"
     >
-      <div className="bg-[#121212] border border-[#222222] rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+      <div className="bg-[#121212] border border-[#222222] rounded-2xl max-w-xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="p-4 border-b border-[#1f1f1f] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -196,12 +235,38 @@ export default function SettingsModal() {
                 : 'border-transparent text-neutral-400 hover:text-white'
             }`}
           >
-            Security & Admin
+            Security
           </button>
+          {isMultiUser && (
+            <button
+              onClick={() => setActiveTab('devices')}
+              className={`pb-3 border-b-2 transition-all whitespace-nowrap flex items-center gap-1.5 ${
+                activeTab === 'devices'
+                  ? 'border-[#dc2626] text-[#dc2626]'
+                  : 'border-transparent text-neutral-400 hover:text-white'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>Devices</span>
+            </button>
+          )}
+          {isMultiUser && userRole === 'owner' && (
+            <button
+              onClick={() => setActiveTab('admin')}
+              className={`pb-3 border-b-2 transition-all whitespace-nowrap flex items-center gap-1.5 ${
+                activeTab === 'admin'
+                  ? 'border-[#dc2626] text-[#dc2626]'
+                  : 'border-transparent text-neutral-400 hover:text-white'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>Admin & Invites</span>
+            </button>
+          )}
         </div>
 
         {/* Body */}
-        <div className="p-6">
+        <div className="p-6 flex-1 overflow-y-auto">
           {savedSuccess && (
             <div className="mb-4 p-3 bg-[#1e0f0f] border border-[#3d1616] rounded-xl text-red-200 text-xs flex items-center gap-2">
               <Check className="w-4 h-4 text-[#dc2626]" />
@@ -498,6 +563,271 @@ export default function SettingsModal() {
               >
                 Save Security Settings
               </button>
+            </div>
+          )}
+
+          {/* TAB: Devices */}
+          {activeTab === 'devices' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <Smartphone className="w-3.5 h-3.5 text-[#dc2626]" />
+                    Connected Devices & Sessions
+                  </h4>
+                  <p className="text-[11px] text-neutral-400">
+                    Each device receives its own independently revocable session.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoadingDevices(true);
+                    fetchDevices().finally(() => setLoadingDevices(false));
+                  }}
+                  className="p-1.5 rounded-lg bg-[#1a1a1a] hover:bg-[#262626] text-neutral-400 hover:text-white transition-colors"
+                  title="Refresh device sessions"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingDevices ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+
+              {activeSessions.length === 0 ? (
+                <div className="p-6 text-center bg-[#0a0a0a] rounded-xl border border-[#222222] text-neutral-500 text-xs">
+                  {loadingDevices ? 'Loading active sessions...' : 'No other devices currently connected.'}
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
+                  {activeSessions.map((session) => (
+                    <div
+                      key={session.id}
+                      className="p-3 bg-[#0a0a0a] rounded-xl border border-[#222222] flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-neutral-200 truncate max-w-[200px]">
+                            {session.userAgent ? (
+                              session.userAgent.includes('errorrTubeAndroid') ? 'Android App' :
+                              session.userAgent.includes('Mobile') ? 'Mobile Browser' :
+                              session.userAgent.includes('Windows') ? 'Windows PC' :
+                              session.userAgent.includes('Mac') ? 'Mac' :
+                              session.userAgent.includes('Linux') ? 'Linux' : 'Web Browser'
+                            ) : 'Unknown Device'}
+                          </span>
+                          {session.isCurrent && (
+                            <span className="text-[10px] bg-emerald-950/80 text-emerald-400 border border-emerald-800/40 px-1.5 py-0.2 rounded font-bold">
+                              This Device
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-neutral-500 mt-0.5 flex items-center gap-2 font-mono">
+                          <span>IP: {session.ip || 'Unknown'}</span>
+                          <span>•</span>
+                          <span>Active: {session.lastSeenAt ? new Date(session.lastSeenAt).toLocaleDateString() : 'Now'}</span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => revokeDevice(session.id)}
+                        className="px-2.5 py-1 rounded-lg bg-red-950/40 hover:bg-red-950/80 border border-red-900/40 text-red-300 text-xs font-semibold transition-colors shrink-0 flex items-center gap-1"
+                        title={session.isCurrent ? 'Log out this device' : 'Revoke device session'}
+                      >
+                        <Trash2 className="w-3 h-3 text-red-400" />
+                        <span>{session.isCurrent ? 'Sign Out' : 'Revoke'}</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB: Admin & Invites */}
+          {activeTab === 'admin' && (
+            <div className="space-y-5 text-xs max-h-[460px] overflow-y-auto pr-1">
+              {/* Generate Invite Section */}
+              <div className="bg-[#141414] border border-[#222222] rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="font-bold text-white flex items-center gap-1.5">
+                    <Key className="w-3.5 h-3.5 text-[#dc2626]" />
+                    <span>Create User Invite</span>
+                  </div>
+                  <span className="text-[10px] text-neutral-400 bg-[#1e1e1e] px-2 py-0.5 rounded">
+                    Invite-Only Mode
+                  </span>
+                </div>
+                <p className="text-[11px] text-neutral-400 leading-relaxed">
+                  Generate single-use or multi-use invitation links. Invited users sign in with their Google account to get their own independent errorrTube library.
+                </p>
+
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 bg-[#0a0a0a] border border-[#222] rounded-xl px-2.5 py-1.5">
+                    <span className="text-[11px] text-neutral-400">Max Uses:</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="100"
+                      value={newInviteMaxUses}
+                      onChange={(e) => setNewInviteMaxUses(Math.max(1, parseInt(e.target.value) || 1))}
+                      className="w-12 bg-transparent text-center font-bold text-white focus:outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const inv = await createInvite({ maxUses: newInviteMaxUses });
+                      if (inv?.code) {
+                        const url = `${window.location.origin}/?invite=${inv.code}`;
+                        setCreatedInviteUrl(url);
+                      }
+                    }}
+                    className="flex-1 py-2 px-3 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white font-bold transition-colors flex items-center justify-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Generate Link</span>
+                  </button>
+                </div>
+
+                {createdInviteUrl && (
+                  <div className="p-2.5 bg-[#0a0a0a] rounded-xl border border-red-900/50 flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-red-300 truncate">
+                      {createdInviteUrl}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(createdInviteUrl);
+                        setCopiedCode(true);
+                        showToast('Invite link copied to clipboard!', 'success');
+                        setTimeout(() => setCopiedCode(false), 2000);
+                      }}
+                      className="px-2 py-1 rounded bg-[#1e1e1e] hover:bg-[#2a2a2a] text-neutral-200 text-[11px] font-semibold shrink-0 flex items-center gap-1"
+                    >
+                      {copiedCode ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedCode ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Active Invites List */}
+                <div className="space-y-1.5 pt-2 border-t border-[#222]">
+                  <div className="font-semibold text-neutral-300 text-[11px] flex items-center justify-between">
+                    <span>Active Invites</span>
+                    <button
+                      type="button"
+                      onClick={fetchInvites}
+                      className="text-neutral-500 hover:text-white"
+                      title="Refresh invites"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
+                  </div>
+                  {invites.length === 0 ? (
+                    <div className="text-[11px] text-neutral-500 py-1">No active invites</div>
+                  ) : (
+                    invites.map((inv) => (
+                      <div
+                        key={inv.code}
+                        className="p-2 bg-[#0a0a0a] rounded-lg border border-[#1f1f1f] flex items-center justify-between text-[11px]"
+                      >
+                        <div className="font-mono text-neutral-200">{inv.code}</div>
+                        <div className="text-neutral-400">
+                          Uses: <span className="text-neutral-200">{inv.usedCount}/{inv.maxUses}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => revokeInvite(inv.code)}
+                          className="text-red-400 hover:text-red-300 p-1"
+                          title="Revoke invite code"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* Registered Accounts Section */}
+              <div className="bg-[#141414] border border-[#222222] rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="font-bold text-white flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-[#dc2626]" />
+                    <span>Registered Accounts ({accounts.length})</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={fetchAccounts}
+                    className="p-1 rounded bg-[#1e1e1e] hover:bg-[#2a2a2a] text-neutral-400 hover:text-white transition-colors"
+                    title="Refresh accounts"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${loadingAdmin ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {accounts.map((acc) => {
+                    const isSelf = user?.email && acc.email.toLowerCase() === user.email.toLowerCase();
+                    const isAccDisabled = acc.status === 'disabled';
+                    return (
+                      <div
+                        key={acc.id}
+                        className="p-3 bg-[#0a0a0a] rounded-xl border border-[#222] space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-bold text-neutral-200 truncate flex items-center gap-2">
+                              <span>{acc.name || acc.email}</span>
+                              <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                                acc.role === 'owner'
+                                  ? 'bg-red-950/80 text-red-400 border border-red-800/40'
+                                  : 'bg-neutral-800 text-neutral-300'
+                              }`}>
+                                {acc.role}
+                              </span>
+                              <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                                isAccDisabled
+                                  ? 'bg-amber-950/80 text-amber-400 border border-amber-800/40'
+                                  : 'bg-emerald-950/80 text-emerald-400 border border-emerald-800/40'
+                              }`}>
+                                {acc.status}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-neutral-500 font-mono truncate">
+                              {acc.email} • {acc.activeSessionsCount || 0} active device(s)
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1 border-t border-[#1a1a1a]">
+                          {!isSelf && (
+                            <button
+                              type="button"
+                              onClick={() => setAccountStatus(acc.id, isAccDisabled ? 'active' : 'disabled')}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                                isAccDisabled
+                                  ? 'bg-emerald-950/40 hover:bg-emerald-950/80 text-emerald-300 border-emerald-900/40'
+                                  : 'bg-amber-950/40 hover:bg-amber-950/80 text-amber-300 border-amber-900/40'
+                              }`}
+                            >
+                              {isAccDisabled ? 'Activate Account' : 'Disable Account'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => revokeAccountSessions(acc.id)}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[#1a1a1a] hover:bg-[#262626] text-neutral-300 border border-[#333] transition-colors"
+                          >
+                            Revoke All Sessions
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           )}
         </div>

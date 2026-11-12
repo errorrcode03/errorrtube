@@ -148,6 +148,81 @@ class MainActivity : AppCompatActivity() {
         } else {
             showSetup(null)
         }
+
+        handleDeepLink(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme.equals("errorrtube", ignoreCase = true) && uri.host.equals("auth", ignoreCase = true)) {
+            val error = uri.getQueryParameter("error")
+            if (!error.isNullOrBlank()) {
+                Toast.makeText(this, "Sign-in error: $error", Toast.LENGTH_LONG).show()
+                return
+            }
+            val handoff = uri.getQueryParameter("handoff")
+            if (!handoff.isNullOrBlank()) {
+                exchangeHandoffCode(handoff)
+            }
+        }
+    }
+
+    private fun exchangeHandoffCode(handoffCode: String) {
+        val serverOrigin = currentTarget?.origin ?: preferences.serverOrigin
+        if (serverOrigin.isNullOrBlank()) {
+            Toast.makeText(this, "Cannot complete sign-in: server URL not found", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val url = java.net.URL("$serverOrigin/api/auth/handoff/exchange")
+                val conn = url.openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.setRequestProperty("Accept", "application/json")
+                conn.connectTimeout = 10000
+                conn.readTimeout = 10000
+                conn.doOutput = true
+
+                val payload = """{"handoffCode":"$handoffCode"}"""
+                conn.outputStream.use { os ->
+                    os.write(payload.toByteArray(Charsets.UTF_8))
+                }
+
+                val responseCode = conn.responseCode
+                if (responseCode == 200) {
+                    val cookieHeaders = conn.headerFields["Set-Cookie"] ?: conn.headerFields["set-cookie"]
+                    if (cookieHeaders != null) {
+                        val cookieManager = CookieManager.getInstance()
+                        for (cookie in cookieHeaders) {
+                            cookieManager.setCookie(serverOrigin, cookie)
+                        }
+                        cookieManager.flush()
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "Signed in successfully", Toast.LENGTH_SHORT).show()
+                        webView?.reload()
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "Sign-in exchange failed ($responseCode)", Toast.LENGTH_LONG).show()
+                    }
+                }
+                conn.disconnect()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Sign-in exchange network error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun setupViews() {
@@ -681,6 +756,20 @@ class MainActivity : AppCompatActivity() {
         when (scheme) {
             "about" -> return false
             "http", "https" -> {
+                // Intercept Google OAuth entry: Google blocks authentication inside embedded WebViews.
+                // Always launch Google OAuth flow in external system browser with client=android handoff.
+                val host = uri.host?.lowercase(Locale.US).orEmpty()
+                val path = uri.path.orEmpty()
+                if (path.startsWith("/api/auth/google") || host == "accounts.google.com" || host.endsWith(".google.com")) {
+                    val authUri = if (path.startsWith("/api/auth/google") && uri.getQueryParameter("client") == null) {
+                        uri.buildUpon().appendQueryParameter("client", "android").build()
+                    } else {
+                        uri
+                    }
+                    openExternally(authUri)
+                    return true
+                }
+
                 if (isSameOrigin(uri)) return false
                 if (isForMainFrame) {
                     if (hasGesture && isOnConfiguredServer()) {

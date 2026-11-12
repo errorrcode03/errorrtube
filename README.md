@@ -26,22 +26,33 @@ Built with **React 19**, **Vite**, **Tailwind CSS**, and a **Node.js Express str
 
 ## 🏛️ Deployment Model & Architecture
 
-### 1. Primary Mode: Private Single-User Self-Hosted Deployment
-The primary and officially supported deployment target for errorrTube is **private self-hosting** on your own computer or home server.
+### 1. Multi-User Mode (`ACCOUNT_MODE=multi`) — Independent User Accounts & Device Logins
+errorrTube supports independent user accounts and multi-device sessions across web browsers and the native Android app:
 
-- **Zero Hosting Fees**: Operates on your existing PC hardware without requiring paid virtual machines or cloud storage.
-- **Full Video Bitrate & Direct Transcoding**: Leverages your host computer's multi-core CPU and hardware video encoder (Windows Media Foundation / Intel QSV / NVIDIA NVENC) for fast remuxing and video streaming.
-- **Zero Port Forwarding**: Access over your local home Wi-Fi or securely away from home via private peer-to-peer mesh networking (such as [Tailscale](https://tailscale.com/)) or authenticated Cloudflare Tunnels.
+- **Personal Google OAuth Logins**: Each user signs in with their own Google account. No local passwords exist; Google passwords are never collected or stored.
+- **Independent Device Sessions**: Each login from a phone, tablet, laptop, or browser gets its own revocable device session cookie (`errorrtube_session`). Logging out of one device leaves other devices unaffected.
+- **Account Data & Streaming Isolation**: Library file listing, search, streaming proxying (`/api/stream/:fileId`), metadata, thumbnails, subtitles, and watch histories are strictly isolated per account. In-memory transcode and probe caches are namespaced (`${accountId}:${fileId}`).
+- **Encryption at Rest**: Google refresh tokens are stored encrypted using authenticated **AES-256-GCM** with keys derived from `TOKEN_ENCRYPTION_KEY` or server hardware secrets.
+- **Invite-Only Registration & Admin Controls**: First user to connect is assigned the `owner` (admin) role. Subsequent registrations require invite links created by the owner. Owners can manage users, disable accounts, and revoke device sessions.
+- **Android App Return**: OAuth runs in the system browser / Custom Tab (avoiding Google's WebView block), returning via an intent deep link (`errorrtube://auth/callback?handoff=...`) with a short-lived (60s) single-use handoff code exchanged server-side for an HttpOnly cookie in Android's `CookieManager`.
 
-### 2. Shared Google Drive Session & Automated Testing Model
-> [!IMPORTANT]
-> The current errorrTube server architecture maintains a **single shared Google Drive session** and centralized watch history on disk.
->
-> - **Shared Host Session**: Remote devices authenticate by claiming a one-time pairing code issued by the host. Once paired via an HttpOnly cookie, they stream from the host's authenticated Drive library.
-> - **Independent browser pairing**: Each browser profile and hostname needs its own one-use link. The HttpOnly cookie is scoped by the browser and hostname that claimed it; using the same phone on a LAN address and remote tunnel may require two pairings.
-> - **Testing Model**: Automated test suites operate sequentially against the server instance, validating session management, token renewal, and byte-range streaming without race conditions. Multiple test suites should be executed in sequence or against isolated ports.
-> - **Access Boundaries**: Device pairing protects internal APIs, but pairing is not an internet perimeter. Put **Cloudflare Access** or another strong access boundary in front of any public Cloudflare Tunnel while connected to private Drive data.
-> - Remote library, history, metadata, subtitle, thumbnail, and stream routes require the paired browser's HttpOnly device cookie. A listing from a stale/old frontend build is not proof the current app authorized that device.
+### 2. Single-User Legacy Mode (`ACCOUNT_MODE=single`)
+- Preserves 100% backward compatibility for single-user home deployments.
+- Global shared Google Drive session (`session.json`) managed by the host.
+- Remote devices authenticate via one-time QR code or Telegram pairing links (`errorrtube_device` cookie).
+
+### 3. Safe Migration & Rollback Tool (`server/migrate.js`)
+To upgrade an existing single-user installation to multi-user mode with automated backup:
+```bash
+# Preview changes (dry run)
+node server/migrate.js --preview
+
+# Perform live migration (creates automatic timestamped backup)
+node server/migrate.js --run
+
+# Rollback to pre-migration state if needed
+node server/migrate.js --rollback
+```
 
 ---
 
@@ -187,7 +198,10 @@ Copy `server/.env.example` to `server/.env` to customize your setup:
 | :--- | :--- | :--- |
 | `PORT` | `5000` | Port for the streaming server and web client. |
 | `NODE_ENV` | `development` | Set to `production` to activate strict CORS checks. |
-| `DATA_DIR` | `./data` | Custom durable data directory for session and watch history files. |
+| `ACCOUNT_MODE` | `single` | Account architecture: `multi` for independent user accounts & device logins; `single` for legacy shared session. |
+| `TOKEN_ENCRYPTION_KEY` | *Auto-generated* | 32-byte secret for AES-256-GCM refresh token encryption at rest. |
+| `REQUIRE_INVITE` | `true` | When true in multi-user mode, new accounts require an invite link created by the owner. |
+| `DATA_DIR` | `./data` | Custom durable data directory for session, accounts, and watch history files. |
 | `DEFAULT_FOLDER_ID` | *Sample Folder* | The Google Drive folder ID containing your video library. |
 | `GOOGLE_CLIENT_ID` | *Optional* | Your Google OAuth 2.0 Web Client ID. |
 | `GOOGLE_CLIENT_SECRET` | *Optional* | Your Google OAuth 2.0 Client Secret (keeps tokens renewed 24/7). |
@@ -296,10 +310,16 @@ The codebase includes server and client checks:
 3. **Remote Authorization & Range Regression** (`server/remote_authorization_test.js`):
    - Simulates an arbitrary HTTPS tunnel hostname and verifies unpaired requests return `401`, paired cookie-only media requests return correct `206` ranges, revoked sessions return `401`, and the internal FFmpeg proxy rejects tunnel traffic.
 
-To execute the server suites and client checks:
+To execute the multi-account verification and server suites:
 ```bash
-npm --prefix server test
-npm --prefix client test
-npm --prefix client run lint
-npm run build
+# Multi-account verification suite (OAuth, device sessions, data isolation, Android handoffs)
+node server/test/multi_account_e2e_test.js
+
+# Account manager & encryption unit tests
+node server/test/crypto_test.js
+node server/test/account_manager_test.js
+node server/test/migration_test.js
+
+# Client build & check
+npm --prefix client run build
 ```

@@ -32,6 +32,8 @@ const MEDIA_CACHE_FILE = path.join(resolvedDataDir, 'media_cache.json');
 const DEVICE_SESSIONS_FILE = path.join(resolvedDataDir, 'device_sessions.json');
 const FOLDER_ARTWORK_FILE = path.join(resolvedDataDir, 'folder_artwork.json');
 const SUBSCRIBERS_FILE = path.join(resolvedDataDir, 'telegram_subscribers.json');
+const ACCOUNTS_FILE = path.join(resolvedDataDir, 'accounts.json');
+const INVITES_FILE = path.join(resolvedDataDir, 'invites.json');
 
 // Legacy migration check: if files exist in server root but not in data directory, migrate them
 function migrateLegacyFiles() {
@@ -99,6 +101,7 @@ module.exports = {
       if (fs.existsSync(HISTORY_FILE)) {
         const data = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
         return {
+          accounts: data.accounts || {},
           users: data.users || {},
           global: data.global || {}
         };
@@ -106,7 +109,7 @@ module.exports = {
     } catch (err) {
       console.warn('[Storage] Watch history file read warning:', err.message);
     }
-    return { users: {}, global: {} };
+    return { accounts: {}, users: {}, global: {} };
   },
 
   saveWatchHistory(historyData) {

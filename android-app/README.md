@@ -136,6 +136,10 @@ removed from the visible field and is never written to app preferences or logs.
   remains in control and can revoke a device from **Stream on Mobile**.
 - The debug APK is debuggable by design. Use a release build with your own signing key
   if you distribute a production APK.
+- Debug builds only: `app/src/debug/res/xml/network_security_config.xml` trusts
+  user-installed CAs so the isolated test server's self-signed certificate can be used
+  in local integration tests. Release builds keep the strict main config (system trust
+  anchors only, no certificate-error bypass).
 
 ## Video and app behavior
 
@@ -186,18 +190,75 @@ The original files are not modified. The app name is **errorrTube**.
 | Quick Tunnel URL stopped working | Start the tunnel again, use its new HTTPS hostname, update the server, and pair again if the hostname changed. |
 | APK will not install | Allow unknown apps for the installer. If an older build has a different signing key, uninstall it first. |
 
+## Testing
+
+An isolated test harness lives inside this folder and never touches the real server,
+Google Drive session, pairing links, or media library:
+
+- `test-server/` — a fake errorrTube-style site and server (fake session, fake pairing,
+  fake HTTP Range streaming, generated test videos, English/Spanish subtitles), plus a
+  small Chrome DevTools Protocol helper (`cdp-eval.js`) used to inspect the WebView.
+- `test-artifacts/` — screenshots, logs, and the emulator log from the test run.
+
+Run it with:
+
+```bash
+cd android-app
+node test-server/server.js
+```
+
+It listens on `5055` (HTTP), `5443` (HTTPS, self-signed test CA), and `5056`
+(localhost-only control API). The emulator reaches it at `10.0.2.2`.
+
 ## Verification
 
-- `./gradlew testDebugUnitTest` passes (22 unit tests for URL, pairing-link, cleartext,
-  loopback, and private-host validation).
-- `./gradlew assembleDebug` succeeds; the debug APK is at
-  `app/build/outputs/apk/debug/app-debug.apk`.
-- `./gradlew lintDebug` completes without lint errors (remaining warnings are
-  intentional: targetSdk 34 compatibility mode, documented LAN cleartext, newer
-  dependency notices, and legacy icon-shape advice).
-- No Android device or emulator was attached in the build environment
-  (`adb devices` was empty) and no emulator system image was installed. Therefore
-  on-device first launch, saving/changing the URL, QR pairing, playback/seeking,
-  fullscreen/orientation, and reconnect-after-server-restart were **not** exercised
-  here. Those paths are wired directly to the existing website and WebView behavior
-  and are called out in `INTEGRATION_NOTES.md`.
+### Build, lint, and unit tests (last run)
+
+- `./gradlew assembleDebug` — **BUILD SUCCESSFUL**.
+- `./gradlew testDebugUnitTest` — **25 tests, 0 failures, 0 errors**.
+- `./gradlew lintDebug` — **0 errors, 22 warnings** (all documented intentional items:
+  targetSdk 34 compatibility mode, LAN cleartext, newer dependency notices, legacy
+  icon-shape advice).
+- Debug APK: `app/build/outputs/apk/debug/app-debug.apk` (about 4.4 MB, debug-signed).
+
+### Emulator integration run (Android 14 AVD, API 34, software GPU)
+
+Checked against the isolated test server:
+
+| Scenario | Result |
+| --- | --- |
+| Fresh install / first launch | setup screen, empty URL |
+| Blank URL | inline "Enter the server address" error |
+| Invalid URL | inline "Use an http:// or https:// address" error |
+| Public HTTP URL | rejected inline; HTTPS required |
+| Loopback URL | rejected inline |
+| Valid private-LAN HTTP URL | page loads, health check passes |
+| Valid HTTPS URL (trusted test CA) | page loads, pairing and streaming work |
+| Saved URL after close/reopen | restored |
+| Change server URL | setup screen; new URL saved |
+| Server unreachable | "Connection refused" error page |
+| Server restarted | "Retry" recovers |
+| Slow response (15 s health) | "Connection timed out" after 8 s |
+| Network loss (airplane mode) | error page; "Retry" recovers after network returns |
+| Stale tunnel hostname | "Server name not found" error page |
+| Pairing link | claimed, paired, HttpOnly cookie set |
+| Pairing after app restart | still paired |
+| Expired / revoked session | "Device session expired" / "Session revoked by the host" |
+| Rate limiting (429) | "Unexpected server response" / HTTP 429 |
+| Server 500 / 503 | "Page request failed" / "Server error" |
+| Playback, pause, resume | OK |
+| Seek forward/backward, repeated seeks | OK; HTTP 206 Range requests |
+| Fullscreen (DOM and native) + rotation | OK; portrait and landscape |
+| Subtitles (English, Spanish) | OK |
+| Audio tracks | test page's `video.audioTracks` API is unavailable in WebView; the real site selects audio server-side via the `audioTrack` query parameter |
+| Background / resume during playback | video paused; keep-screen-on flag handled |
+| Incoming call interruption | video paused |
+| Screen lock | video paused; app resumes |
+| Back button | page history, then app exit |
+| Reopen after OS kill | saved URL + pairing restored |
+| HTTPS fail-closed | untrusted cert -> "Untrusted HTTPS certificate" |
+| Long playback / large file | 74 MB, 120 s, stable memory (~107 MB PSS) |
+| Crash / leak check | no FATAL/ANR; one activity instance |
+
+Not checked on the emulator (no camera, no second device): QR scanning and
+multi-device session separation. Manual steps are in `INTEGRATION_NOTES.md`.

@@ -71,6 +71,16 @@ const folderArtwork = require('./folderArtwork');
 const telegramBot = require('./telegramBot');
 const PairingTokenRegistry = require('./pairingTokens');
 const processLock = require('./processLock');
+const cryptoUtils = require('./cryptoUtils');
+const AccountManager = require('./accountManager');
+const { createAuthMiddleware } = require('./authMiddleware');
+
+const accountManager = new AccountManager({
+  dataDir: storage.DATA_DIR,
+  tokenEncryptionKey: process.env.TOKEN_ENCRYPTION_KEY
+});
+
+const isMultiUserMode = () => (process.env.ACCOUNT_MODE || 'single').toLowerCase() === 'multi';
 
 function sanitizeForLog(str) {
   if (typeof str !== 'string') return str;
@@ -99,6 +109,13 @@ const mediaInfoCache = loadMediaCache();
 const inFlightProbes = new Map();
 const expiredTokens = new Set();
 const fileSizeCache = new Map();
+
+function getScopedCacheKey(req, fileId) {
+  if (isMultiUserMode() && req && req.accountId) {
+    return `${req.accountId}:${fileId}`;
+  }
+  return fileId;
+}
 
 let mediaCacheSaveTimeout = null;
 function saveMediaCacheDebounced() {
@@ -379,6 +396,20 @@ function getDeviceTokenFromRequest(req) {
 }
 
 function isAuthorizedDeviceOrLocal(req) {
+  if (isMultiUserMode()) {
+    if (req.account && req.session) {
+      return {
+        authorized: true,
+        isDevice: true,
+        isMultiUser: true,
+        userEmail: req.account.email,
+        accountId: req.account.id,
+        isAdmin: req.account.role === 'owner'
+      };
+    }
+    return { authorized: false, isMultiUser: true };
+  }
+
   if (process.env.REQUIRE_DEVICE_PAIRING === 'false') {
     return { authorized: true, isDevice: true, isPublic: true, userEmail: sharedSession.userEmail };
   }
@@ -408,21 +439,30 @@ function isAuthorizedDeviceOrLocal(req) {
 function requireDeviceOrLocal(req, res) {
   if (isAuthorizedDeviceOrLocal(req).authorized) return true;
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('X-ErrorrTube-Auth-Error', 'DEVICE_PAIRING_REQUIRED');
+  const code = isMultiUserMode() ? 'AUTHENTICATION_REQUIRED' : 'DEVICE_PAIRING_REQUIRED';
+  res.setHeader('X-ErrorrTube-Auth-Error', code);
   res.status(401).json({
-    code: 'DEVICE_PAIRING_REQUIRED',
-    error: 'Unauthorized device',
-    message: 'This browser is not paired with the host. Open the host app and scan its one-time pairing QR code.'
+    code,
+    error: isMultiUserMode() ? 'Authentication required' : 'Unauthorized device',
+    message: isMultiUserMode()
+      ? 'Please sign in with Google to access your library.'
+      : 'This browser is not paired with the host. Open the host app and scan its one-time pairing QR code.'
   });
   return false;
 }
 
 function requireHostAdmin(req, res, next) {
-  if (isDirectLocalRequest(req)) return next();
   const authHeader = req.headers.authorization;
   const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
   const supplied = req.headers['x-admin-token'] || bearerToken;
   if (ADMIN_TOKEN && supplied === ADMIN_TOKEN) return next();
+
+  if (isMultiUserMode()) {
+    if (req.account && req.account.role === 'owner') return next();
+    return res.status(403).json({ code: 'ADMIN_REQUIRED', error: 'Host administrator authorization required' });
+  }
+
+  if (isDirectLocalRequest(req)) return next();
   return res.status(401).json({ code: 'HOST_ADMIN_REQUIRED', error: 'Host administrator authorization required' });
 }
 
@@ -511,17 +551,26 @@ app.use((err, req, res, next) => {
   next(err);
 });
 
+// Authenticated Account & Session context middleware
+app.use((req, res, next) => {
+  if (typeof authMiddleware?.authContext === 'function') {
+    return authMiddleware.authContext(req, res, next);
+  }
+  next();
+});
+
 // Permanent Watch History Store - survives server restarts, session clearing, and re-logins
 function loadWatchHistory() {
   try {
     const data = storage.loadWatchHistory();
     return {
       users: data.users || {},
-      global: data.global || {}
+      global: data.global || {},
+      accounts: data.accounts || {}
     };
   } catch (err) {
     console.warn('[Storage] Watch history load warning:', err.message);
-    return { users: {}, global: {} };
+    return { users: {}, global: {}, accounts: {} };
   }
 }
 
@@ -660,6 +709,14 @@ function loadSession() {
 
 let sharedSession = loadSession();
 let tokenRefreshPromise = null;
+
+const authMiddleware = createAuthMiddleware({
+  accountManager,
+  googleClientId: () => sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
+  googleClientSecret: () => sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET || '',
+  isMultiUserMode,
+  adminToken: () => ADMIN_TOKEN
+});
 
 async function refreshAccessTokenWithGoogle() {
   if (tokenRefreshPromise) return tokenRefreshPromise;
@@ -1275,14 +1332,21 @@ app.post('/api/pair/unpair', (req, res) => {
 
 function getGoogleRedirectUri(req) {
   if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI.trim();
-  if (!isDirectLocalRequest(req)) return null;
   const rawHost = req.get('host') || `localhost:${PORT}`;
   const host = rawHost.startsWith('127.0.0.1') ? rawHost.replace('127.0.0.1', 'localhost') : rawHost;
-  return `http://${host}/api/auth/google/callback`;
+  if (isDirectLocalRequest(req) || isLocalhostIp(getClientIp(req)) || ['localhost', '127.0.0.1'].includes(host.split(':')[0])) {
+    return `http://${host}/api/auth/google/callback`;
+  }
+  return null;
 }
 
 // 2.5. OAuth 2.0 Backend Authorization Code Flow
-app.get('/api/auth/google', requireHostAdmin, (req, res) => {
+app.get('/api/auth/google', (req, res, next) => {
+  if (!isMultiUserMode()) {
+    return requireHostAdmin(req, res, next);
+  }
+  next();
+}, (req, res) => {
   const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '';
   const clientSecret = sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET || '';
   if (!clientId) {
@@ -1302,8 +1366,18 @@ app.get('/api/auth/google', requireHostAdmin, (req, res) => {
     });
   }
 
+  const clientType = req.query.client === 'android' ? 'android' : 'web';
+  const inviteCode = req.query.invite || null;
   const state = crypto.randomBytes(32).toString('hex');
-  oauthStates.set(state, { createdAt: Date.now(), redirectUri });
+  const pkce = cryptoUtils.generatePkcePair();
+
+  oauthStates.set(state, {
+    createdAt: Date.now(),
+    redirectUri,
+    clientType,
+    inviteCode,
+    codeVerifier: pkce.codeVerifier
+  });
 
   const scopes = [
     'https://www.googleapis.com/auth/drive.readonly',
@@ -1320,6 +1394,8 @@ app.get('/api/auth/google', requireHostAdmin, (req, res) => {
   authUrl.searchParams.append('access_type', 'offline');
   authUrl.searchParams.append('prompt', 'consent');
   authUrl.searchParams.append('state', state);
+  authUrl.searchParams.append('code_challenge', pkce.codeChallenge);
+  authUrl.searchParams.append('code_challenge_method', pkce.codeChallengeMethod);
 
   if (req.query.format === 'json') {
     return res.json({ url: authUrl.toString(), state });
@@ -1366,8 +1442,12 @@ app.get('/api/auth/google/callback', async (req, res) => {
     if (clientSecret) tokenParams.append('client_secret', clientSecret);
     tokenParams.append('redirect_uri', redirectUri);
     tokenParams.append('grant_type', 'authorization_code');
+    if (oauthState?.codeVerifier) {
+      tokenParams.append('code_verifier', oauthState.codeVerifier);
+    }
 
-    const tokenRes = await axios.post('https://oauth2.googleapis.com/token', tokenParams.toString(), {
+    const tokenUrl = process.env.GOOGLE_OAUTH_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+    const tokenRes = await axios.post(tokenUrl, tokenParams.toString(), {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
     });
 
@@ -1377,20 +1457,116 @@ app.get('/api/auth/google/callback', async (req, res) => {
     }
 
     // Retrieve user profile
+    let userSub = '';
     let userEmail = '';
     let userName = '';
     let userPicture = '';
     try {
-      const userRes = await axios.get('https://www.googleapis.com/oauth2/v3/userinfo', {
+      const userinfoUrl = process.env.GOOGLE_USERINFO_URL || 'https://www.googleapis.com/oauth2/v3/userinfo';
+      const userRes = await axios.get(userinfoUrl, {
         headers: { Authorization: `Bearer ${tokenData.access_token}` }
       });
-      userEmail = userRes.data?.email || '';
-      userName = userRes.data?.name || '';
+      userSub = userRes.data?.sub || '';
+      userEmail = (userRes.data?.email || '').trim().toLowerCase();
+      userName = userRes.data?.name || userEmail.split('@')[0];
       userPicture = userRes.data?.picture || '';
     } catch (userErr) {
       console.warn('[OAuth 2.0] Could not fetch userinfo profile:', userErr.message);
     }
 
+    // MULTI-ACCOUNT MODE HANDLER
+    if (isMultiUserMode()) {
+      if (!userEmail) {
+        throw new Error('Could not determine user email from Google Profile');
+      }
+
+      let account = accountManager.getAccountByGoogleSub(userSub) || accountManager.getAccountByEmail(userEmail);
+
+      if (account) {
+        if (account.status === 'disabled') {
+          const errParam = encodeURIComponent('This account has been disabled by an administrator.');
+          if (oauthState.clientType === 'android') {
+            return res.redirect(`errorrtube://auth/callback?error=${errParam}`);
+          }
+          return res.redirect(`/?auth=error&message=${errParam}`);
+        }
+
+        accountManager.updateAccount(account.id, {
+          name: userName,
+          picture: userPicture,
+          googleSub: userSub,
+          lastLoginAt: Date.now(),
+          ...(tokenData.refresh_token ? { refreshToken: tokenData.refresh_token } : {})
+        });
+        account = accountManager.getAccountById(account.id);
+      } else {
+        const allAccounts = accountManager.listAccounts();
+        const isFirstAccount = allAccounts.length === 0;
+
+        if (!isFirstAccount && process.env.REQUIRE_INVITE !== 'false') {
+          const inviteValid = accountManager.validateInvite(oauthState.inviteCode);
+          if (!inviteValid.valid) {
+            const errParam = encodeURIComponent(inviteValid.reason === 'expired' ? 'Invite code expired' : 'Valid invite code required for registration');
+            if (oauthState.clientType === 'android') {
+              return res.redirect(`errorrtube://auth/callback?error=${errParam}`);
+            }
+            return res.redirect(`/?auth=error&message=${errParam}`);
+          }
+          accountManager.consumeInvite(oauthState.inviteCode, userEmail);
+        }
+
+        if (!tokenData.refresh_token) {
+          const errParam = encodeURIComponent('Google did not issue an offline refresh token. Remove this app from your Google Account security permissions and connect again.');
+          if (oauthState.clientType === 'android') {
+            return res.redirect(`errorrtube://auth/callback?error=${errParam}`);
+          }
+          return res.redirect(`/?auth=error&message=${errParam}`);
+        }
+
+        account = accountManager.createAccount({
+          googleSub: userSub,
+          email: userEmail,
+          name: userName,
+          picture: userPicture,
+          refreshToken: tokenData.refresh_token,
+          role: isFirstAccount ? 'owner' : 'member'
+        });
+      }
+
+      // Cache the access token in memory
+      authMiddleware.setCachedAccessToken(account.id, tokenData.access_token, (tokenData.expires_in || 3600) * 1000);
+
+      // Create durable device session
+      const userAgent = req.headers['user-agent'] || 'Browser';
+      const clientIp = getClientIp(req);
+      const sessionRecord = accountManager.createDeviceSession(account.id, {
+        userAgent,
+        ipAddress: clientIp,
+        deviceType: oauthState.clientType === 'android' ? 'android' : 'web'
+      });
+
+      // Android flow: handoff code returned via custom deep link
+      if (oauthState.clientType === 'android') {
+        const handoff = accountManager.createHandoff(account.id, sessionRecord.rawToken);
+        const handoffCode = handoff.handoffCode || handoff;
+        console.log(`[OAuth 2.0] Multi-account sign-in handoff created for Android user: ${account.email}`);
+        return res.redirect(`errorrtube://auth/callback?handoff=${encodeURIComponent(handoffCode)}`);
+      }
+
+      // Web flow: Set HttpOnly session cookie
+      res.cookie('errorrtube_session', sessionRecord.rawToken, {
+        path: '/',
+        maxAge: DEVICE_SESSION_TTL_MS,
+        sameSite: 'lax',
+        httpOnly: true,
+        secure: isHttpsRequest(req)
+      });
+
+      console.log(`[OAuth 2.0] Multi-account sign-in success: ${account.email} (${sessionRecord.sessionId})`);
+      return res.redirect('/?auth=success');
+    }
+
+    // SINGLE-USER LEGACY HANDLER
     const existingEmail = (sharedSession.userEmail || '').trim().toLowerCase();
     const authorizedEmail = (userEmail || '').trim().toLowerCase();
     const refreshToken = tokenData.refresh_token || (
@@ -1414,9 +1590,168 @@ app.get('/api/auth/google/callback', async (req, res) => {
     console.log(`[OAuth 2.0] Authorization complete for user: ${userEmail || 'authenticated user'}`);
     res.redirect('/?auth=success');
   } catch (exchangeErr) {
-    console.error('[OAuth 2.0] Token exchange error:', exchangeErr.response?.data?.error || exchangeErr.message);
-    res.redirect(`/?auth=error&message=${encodeURIComponent(exchangeErr.message || 'Token exchange failed')}`);
+    console.error('[OAuth 2.0] Token exchange error:', exchangeErr.stack || exchangeErr.message);
+    const errParam = encodeURIComponent(exchangeErr.message || 'Token exchange failed');
+    if (oauthState?.clientType === 'android') {
+      return res.redirect(`errorrtube://auth/callback?error=${errParam}`);
+    }
+    res.redirect(`/?auth=error&message=${errParam}`);
   }
+});
+
+// Single-use handoff exchange endpoint for Android Custom Tabs / system browser return
+app.post('/api/auth/handoff/exchange', (req, res) => {
+  const { handoffCode } = req.body || {};
+  if (!handoffCode || typeof handoffCode !== 'string') {
+    return res.status(400).json({ error: 'Missing handoffCode' });
+  }
+
+  const handoff = accountManager.consumeHandoff(handoffCode);
+  if (!handoff) {
+    return res.status(400).json({ error: 'Invalid or expired handoff code' });
+  }
+
+  const account = accountManager.getAccountById(handoff.accountId);
+  if (!account || account.status === 'disabled') {
+    return res.status(403).json({ error: 'Account disabled or not found' });
+  }
+
+  // Issue server-validated HttpOnly session cookie into Android WebView CookieManager
+  res.cookie('errorrtube_session', handoff.sessionToken, {
+    path: '/',
+    maxAge: DEVICE_SESSION_TTL_MS,
+    sameSite: 'lax',
+    httpOnly: true,
+    secure: isHttpsRequest(req)
+  });
+
+  res.json({
+    success: true,
+    account: {
+      id: account.id,
+      email: account.email,
+      name: account.name,
+      picture: account.picture,
+      role: account.role
+    }
+  });
+});
+
+// Explicit user logout
+app.post('/api/auth/logout', (req, res) => {
+  if (isMultiUserMode()) {
+    const cookies = authMiddleware.parseCookies(req.headers?.cookie);
+    const sessionToken = cookies['errorrtube_session'] || cookies['errorrtube_device'];
+    if (sessionToken) {
+      accountManager.revokeSession(sessionToken);
+    }
+    res.clearCookie('errorrtube_session', { path: '/', sameSite: 'lax', httpOnly: true, secure: isHttpsRequest(req) });
+    res.clearCookie('errorrtube_device', { path: '/', sameSite: 'lax', httpOnly: true, secure: isHttpsRequest(req) });
+    return res.json({ success: true, message: 'Logged out successfully' });
+  }
+
+  const devToken = getDeviceTokenFromRequest(req);
+  if (devToken) {
+    delete persistentDeviceSessions[hashDeviceToken(devToken)];
+    saveDeviceSessionsNow();
+  }
+  res.clearCookie('errorrtube_device', { path: '/', sameSite: 'lax', httpOnly: true, secure: isHttpsRequest(req) });
+  res.json({ success: true, message: 'Logged out successfully' });
+});
+
+// Device sessions management for authenticated user
+app.get('/api/auth/devices', authMiddleware.requireAuth, (req, res) => {
+  if (isMultiUserMode() && req.accountId) {
+    const sessions = accountManager.listSessionsForAccount(req.accountId).map(s => ({
+      id: s.id,
+      createdAt: s.createdAt,
+      lastUsedAt: s.lastUsedAt,
+      deviceType: s.deviceType,
+      userAgent: s.userAgent,
+      isCurrent: req.session && req.session.id === s.id
+    }));
+    return res.json({ success: true, devices: sessions });
+  }
+  res.json({ success: true, devices: [] });
+});
+
+app.post('/api/auth/devices/revoke', authMiddleware.requireAuth, (req, res) => {
+  const { sessionId } = req.body || {};
+  if (!sessionId) return res.status(400).json({ error: 'sessionId required' });
+
+  if (isMultiUserMode() && req.accountId) {
+    const revoked = accountManager.revokeDeviceById(req.accountId, sessionId);
+    if (req.session && req.session.id === sessionId) {
+      res.clearCookie('errorrtube_session', { path: '/', sameSite: 'lax', httpOnly: true, secure: isHttpsRequest(req) });
+    }
+    return res.json({ success: true, revoked });
+  }
+  res.json({ success: false });
+});
+
+// Admin accounts management
+app.get('/api/admin/accounts', authMiddleware.requireAdmin, (req, res) => {
+  if (isMultiUserMode()) {
+    const accounts = accountManager.listAccounts().map(acc => {
+      const sessions = accountManager.listSessionsForAccount(acc.id);
+      return {
+        id: acc.id,
+        email: acc.email,
+        name: acc.name,
+        picture: acc.picture,
+        role: acc.role,
+        status: acc.status,
+        createdAt: acc.createdAt,
+        lastLoginAt: acc.lastLoginAt,
+        sessionCount: sessions.length
+      };
+    });
+    return res.json({ success: true, accounts });
+  }
+  res.json({ success: true, accounts: [] });
+});
+
+app.post('/api/admin/accounts/status', authMiddleware.requireAdmin, (req, res) => {
+  const { accountId, status } = req.body || {};
+  if (!accountId || !['active', 'disabled'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid accountId or status' });
+  }
+  const acc = accountManager.getAccountById(accountId);
+  if (!acc) return res.status(404).json({ error: 'Account not found' });
+  if (acc.role === 'owner' && status === 'disabled') {
+    return res.status(400).json({ error: 'Cannot disable the owner account' });
+  }
+  accountManager.setAccountStatus(accountId, status);
+  if (status === 'disabled') {
+    accountManager.revokeAllSessionsForAccount(accountId);
+  }
+  res.json({ success: true, accountId, status });
+});
+
+app.post('/api/admin/accounts/revoke-sessions', authMiddleware.requireAdmin, (req, res) => {
+  const { accountId } = req.body || {};
+  if (!accountId) return res.status(400).json({ error: 'accountId required' });
+  const count = accountManager.revokeAllSessionsForAccount(accountId);
+  res.json({ success: true, revokedCount: count });
+});
+
+app.get('/api/admin/invites', authMiddleware.requireAdmin, (req, res) => {
+  res.json({ success: true, invites: accountManager.listInvites() });
+});
+
+app.post('/api/admin/invites', authMiddleware.requireAdmin, (req, res) => {
+  const { maxUses, expiresAt } = req.body || {};
+  const invite = accountManager.createInvite({
+    createdBy: req.userEmail || 'admin',
+    maxUses: Number(maxUses) || 1,
+    expiresAt: expiresAt ? Number(expiresAt) : null
+  });
+  res.json({ success: true, invite });
+});
+
+app.delete('/api/admin/invites/:code', authMiddleware.requireAdmin, (req, res) => {
+  const revoked = accountManager.revokeInvite(req.params.code);
+  res.json({ success: true, revoked });
 });
 
 app.post('/api/auth/refresh', (req, res, next) => {
@@ -1464,6 +1799,59 @@ app.post('/api/auth/revoke', requireHostAdmin, async (req, res) => {
 
 // 3. Shared Session (Sanitized for client consumption - never leaks raw tokens or secrets)
 app.get('/api/session', async (req, res) => {
+  if (isMultiUserMode()) {
+    if (req.account && req.session) {
+      let activeToken = await authMiddleware.getAccountAccessToken(req.rawAccount);
+      const isOwner = req.account.role === 'owner';
+      const userHistory = (persistentHistory.accounts && persistentHistory.accounts[req.account.id]) || {};
+      return res.json({
+        isAuthenticated: true,
+        isMultiUser: true,
+        isPaired: true,
+        isLocalhost: isDirectLocalRequest(req),
+        hasToken: Boolean(activeToken),
+        hasOAuth: Boolean(activeToken),
+        hasApiKey: false,
+        hasRefreshToken: Boolean(req.rawAccount?.encryptedRefreshToken),
+        canRefreshOAuth: true,
+        targetFolderId: req.account.folderSettings?.targetFolderId || DEFAULT_FOLDER_ID,
+        userEmail: req.account.email,
+        userName: req.account.name,
+        userPicture: req.account.picture,
+        role: req.account.role,
+        isAdmin: isOwner,
+        accountId: req.account.id,
+        deviceId: req.session.id,
+        tokenTimestamp: req.session.createdAt,
+        updatedAt: req.account.updatedAt,
+        googleClientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
+        watchHistory: userHistory
+      });
+    }
+
+    return res.json({
+      isAuthenticated: false,
+      isMultiUser: true,
+      isPaired: false,
+      isLocalhost: isDirectLocalRequest(req),
+      hasToken: false,
+      hasOAuth: false,
+      hasApiKey: false,
+      hasRefreshToken: false,
+      canRefreshOAuth: false,
+      targetFolderId: DEFAULT_FOLDER_ID,
+      userEmail: '',
+      userName: '',
+      userPicture: '',
+      role: '',
+      isAdmin: false,
+      accountId: null,
+      deviceId: null,
+      googleClientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
+      watchHistory: {}
+    });
+  }
+
   if (!requireDeviceOrLocal(req, res)) return;
   const authState = isAuthorizedDeviceOrLocal(req);
   let activeToken = (sharedSession.accessToken && !expiredTokens.has(sharedSession.accessToken)) ? sharedSession.accessToken : '';
@@ -1500,7 +1888,40 @@ app.get('/api/session', async (req, res) => {
   });
 });
 
-app.post('/api/session', requireHostAdmin, (req, res) => {
+app.post('/api/session', (req, res, next) => {
+  if (isMultiUserMode()) {
+    if (!req.account) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    const { targetFolderId, watchHistory } = req.body;
+    if (targetFolderId && typeof targetFolderId === 'string') {
+      accountManager.updateAccount(req.account.id, {
+        folderSettings: {
+          ...(req.account.folderSettings || {}),
+          targetFolderId: targetFolderId.trim()
+        }
+      });
+    }
+    if (watchHistory && typeof watchHistory === 'object') {
+      if (!persistentHistory.accounts) persistentHistory.accounts = {};
+      if (!persistentHistory.accounts[req.account.id]) persistentHistory.accounts[req.account.id] = {};
+      for (const [fileId, item] of Object.entries(watchHistory)) {
+        const mergedItem = mergeWatchRecord(persistentHistory.accounts[req.account.id][fileId] || {}, item);
+        persistentHistory.accounts[req.account.id][fileId] = mergedItem;
+      }
+      saveWatchHistoryDebounced();
+    }
+    const acc = accountManager.getAccountById(req.account.id);
+    return res.json({
+      success: true,
+      message: 'Account settings saved',
+      targetFolderId: acc?.folderSettings?.targetFolderId || DEFAULT_FOLDER_ID,
+      watchHistory: persistentHistory.accounts?.[req.account.id] || {}
+    });
+  }
+
+  requireHostAdmin(req, res, next);
+}, (req, res) => {
   const {
     token,
     apiKey,
@@ -1575,6 +1996,17 @@ app.post('/api/session', requireHostAdmin, (req, res) => {
 // Supports cross-device synchronization for the same Gmail account
 app.get('/api/history', (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
+
+  if (isMultiUserMode()) {
+    const accountId = req.accountId;
+    const accountHistory = (persistentHistory.accounts && persistentHistory.accounts[accountId]) || {};
+    return res.json({
+      success: true,
+      watchHistory: accountHistory,
+      userEmail: req.userEmail
+    });
+  }
+
   // Authoritative email bound to the server's session, rejecting spoofed email queries from LAN clients
   const sessionEmail = (sharedSession.userEmail || '').trim().toLowerCase();
   const reqEmail = (req.query.userEmail || req.query.email || '').trim().toLowerCase();
@@ -1597,6 +2029,30 @@ app.post('/api/history', (req, res) => {
   const safeDuration = Number.isFinite(Number(duration)) ? Math.max(0, Number(duration)) : 0;
   const safeProgress = Number.isFinite(Number(progress)) ? Math.max(0, Math.min(100, Math.round(Number(progress)))) : 0;
   const safeWatched = Boolean(watched || safeProgress >= 90 || (safeDuration > 0 && safeCurrentTime >= safeDuration - 15));
+
+  if (isMultiUserMode()) {
+    const accountId = req.accountId;
+    if (!persistentHistory.accounts) persistentHistory.accounts = {};
+    if (!persistentHistory.accounts[accountId]) persistentHistory.accounts[accountId] = {};
+
+    const existingItem = persistentHistory.accounts[accountId][fileId] || {};
+    const updatedRecord = mergeWatchRecord(existingItem, {
+      currentTime: safeCurrentTime,
+      duration: safeDuration,
+      progress: safeWatched ? 100 : safeProgress,
+      watched: safeWatched
+    });
+
+    persistentHistory.accounts[accountId][fileId] = updatedRecord;
+    saveWatchHistoryDebounced();
+
+    return res.json({
+      success: true,
+      userEmail: req.userEmail,
+      watchHistory: persistentHistory.accounts[accountId],
+      record: updatedRecord
+    });
+  }
 
   // Authoritative email bound to the server's session, rejecting spoofed email bodies from LAN clients
   const authState = isAuthorizedDeviceOrLocal(req);
@@ -1702,13 +2158,38 @@ const DEFAULT_ROOT_FOLDERS = [
 // 5. Google Drive Files & Folders (Strictly Separated: Folders as Folders, Videos as Videos)
 app.get('/api/drive/files', async (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
-  const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  const token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
-  const apiKey = sharedSession.apiKey;
-  const folderId = req.query.folderId || sharedSession.targetFolderId;
-  const search = req.query.search;
 
-  const isRoot = !folderId || folderId === 'root' || folderId === sharedSession.targetFolderId || folderId === DEFAULT_FOLDER_ID;
+  let token = null;
+  let apiKey = null;
+  let folderId = req.query.folderId;
+
+  if (isMultiUserMode()) {
+    if (!req.account) {
+      return res.status(401).json({
+        error: 'Not authenticated with Google Drive',
+        sessionExpired: true,
+        message: 'Sign in with your Google account to access your library.'
+      });
+    }
+    token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+    if (!token) {
+      return res.status(401).json({
+        error: 'Google Drive session expired',
+        sessionExpired: true,
+        message: 'Your Google Drive connection has expired. Please sign in again.'
+      });
+    }
+    const userTargetFolderId = req.account.folderSettings?.targetFolderId || DEFAULT_FOLDER_ID;
+    folderId = folderId || userTargetFolderId;
+  } else {
+    const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
+    apiKey = sharedSession.apiKey;
+    folderId = folderId || sharedSession.targetFolderId;
+  }
+
+  const search = req.query.search;
+  const isRoot = !folderId || folderId === 'root' || folderId === (isMultiUserMode() ? (req.account?.folderSettings?.targetFolderId || DEFAULT_FOLDER_ID) : sharedSession.targetFolderId) || folderId === DEFAULT_FOLDER_ID;
 
   if (!token && !apiKey) {
     if (isRoot) {
@@ -1722,7 +2203,7 @@ app.get('/api/drive/files', async (req, res) => {
     return res.status(401).json({
       error: 'Not authenticated with Google Drive',
       sessionExpired: true,
-      message: 'Sign in with Google on your PC or enter your access token/API key in settings.'
+      message: 'Sign in with Google or enter your access token/API key in settings.'
     });
   }
 
@@ -1981,16 +2462,26 @@ app.get('/api/drive/metadata/:fileId', async (req, res) => {
     });
   }
 
-  const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  const token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
-  const apiKey = sharedSession.apiKey;
+  let token = null;
+  let apiKey = null;
+
+  if (isMultiUserMode()) {
+    if (req.account) {
+      token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+    }
+  } else {
+    const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
+    apiKey = sharedSession.apiKey;
+  }
 
   if (!token && !apiKey) {
     return res.status(401).json({ code: 'UNAUTHORIZED', error: 'Authentication required' });
   }
 
-  // Check in-memory metadata cache
-  const cached = metadataCache.get(fileId);
+  // Check in-memory metadata cache with scoped key
+  const scopedKey = getScopedCacheKey(req, fileId);
+  const cached = metadataCache.get(scopedKey);
   if (cached && (Date.now() - cached.timestamp < METADATA_TTL_MS)) {
     return res.json(cached.data);
   }
@@ -2028,9 +2519,9 @@ app.get('/api/drive/metadata/:fileId', async (req, res) => {
 
     const data = metaRes.data;
     if (data.size) {
-      fileSizeCache.set(fileId, parseInt(data.size, 10));
+      fileSizeCache.set(scopedKey, parseInt(data.size, 10));
     }
-    metadataCache.set(fileId, { data, timestamp: Date.now() });
+    metadataCache.set(scopedKey, { data, timestamp: Date.now() });
     res.json(data);
   } catch (err) {
     const mapped = mapDriveError(err, `get_metadata:${fileId}`);
@@ -2045,8 +2536,17 @@ const resolvedThumbCache = new Map();
 app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
   const { fileId } = req.params;
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  const apiKey = sharedSession.apiKey;
+  let token = null;
+  let apiKey = null;
+
+  if (isMultiUserMode()) {
+    if (req.account) {
+      token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+    }
+  } else {
+    token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    apiKey = sharedSession.apiKey;
+  }
 
   // Handle Demo videos
   if (fileId.startsWith('demo-')) {
@@ -2073,7 +2573,8 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
     const headers = {};
     if (token) headers.Authorization = `Bearer ${token}`;
 
-    let thumbUrl = req.query.thumbUrl || resolvedThumbCache.get(fileId);
+    const scopedKey = getScopedCacheKey(req, fileId);
+    let thumbUrl = req.query.thumbUrl || resolvedThumbCache.get(scopedKey);
     let fileName = req.query.name || 'Video';
 
     // If thumbnail URL not provided by client, query Google Drive metadata
@@ -2093,7 +2594,8 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
       } catch (metaErr) {
         if (metaErr.response?.status === 401 && apiKey && token) {
           metaRes = await axios.get(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
-            params: metaParams
+            params,
+            headers: {}
           });
         } else {
           throw metaErr;
@@ -2104,7 +2606,7 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
       thumbUrl = file.thumbnailLink;
       fileName = file.name || fileName;
       if (thumbUrl) {
-        resolvedThumbCache.set(fileId, thumbUrl);
+        resolvedThumbCache.set(scopedKey, thumbUrl);
       }
     }
 
@@ -2154,8 +2656,17 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
 app.get('/api/drive/subtitles/:fileId', async (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
   const { fileId } = req.params;
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  const apiKey = sharedSession.apiKey;
+  let token = null;
+  let apiKey = null;
+
+  if (isMultiUserMode()) {
+    if (req.account) {
+      token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+    }
+  } else {
+    token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    apiKey = sharedSession.apiKey;
+  }
 
   if (!token && !apiKey) {
     return res.status(401).send('Missing authorization for subtitle stream');
@@ -2195,12 +2706,25 @@ app.get('/api/drive/subtitles/:fileId', async (req, res) => {
 // 8. Google Drive Folders Listing
 app.get('/api/drive/folders', async (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
-  const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  const token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
-  const apiKey = sharedSession.apiKey;
-  let parentId = req.query.parentId || sharedSession.targetFolderId || DEFAULT_FOLDER_ID;
+  let token = null;
+  let apiKey = null;
+  let defaultFolder = DEFAULT_FOLDER_ID;
+
+  if (isMultiUserMode()) {
+    if (req.account) {
+      token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+      defaultFolder = req.account.folderSettings?.targetFolderId || DEFAULT_FOLDER_ID;
+    }
+  } else {
+    const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
+    apiKey = sharedSession.apiKey;
+    defaultFolder = sharedSession.targetFolderId || DEFAULT_FOLDER_ID;
+  }
+
+  let parentId = req.query.parentId || defaultFolder;
   if (parentId === 'root' && !token && apiKey) {
-    parentId = sharedSession.targetFolderId || DEFAULT_FOLDER_ID;
+    parentId = defaultFolder;
   }
 
   if (!token && !apiKey) {
@@ -2666,16 +3190,31 @@ app.get('/api/drive-stream-proxy/:fileId', async (req, res) => {
   }
 
   const { fileId } = req.params;
-  const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  let token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
-  const apiKey = sharedSession.apiKey;
+  let token = null;
+  let apiKey = null;
 
-  if (!token && sharedSession.refreshToken) {
-    try {
-      const refreshed = await refreshAccessTokenWithGoogle();
-      if (refreshed) token = refreshed;
-    } catch (e) {
-      console.warn('Auto-refresh token in drive-stream-proxy failed:', e.message);
+  if (isMultiUserMode()) {
+    const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '');
+    if (rawToken && !expiredTokens.has(rawToken)) {
+      token = rawToken;
+    } else if (req.headers['x-account-id']) {
+      const account = accountManager.getAccountById(req.headers['x-account-id']);
+      if (account) {
+        token = await authMiddleware.getAccountAccessToken(account);
+      }
+    }
+  } else {
+    const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
+    apiKey = sharedSession.apiKey;
+
+    if (!token && sharedSession.refreshToken) {
+      try {
+        const refreshed = await refreshAccessTokenWithGoogle();
+        if (refreshed) token = refreshed;
+      } catch (e) {
+        console.warn('Auto-refresh token in drive-stream-proxy failed:', e.message);
+      }
     }
   }
 
@@ -2759,27 +3298,37 @@ app.get('/api/drive-stream-proxy/:fileId', async (req, res) => {
 app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
   const { fileId } = req.params;
+  const scopedKey = getScopedCacheKey(req, fileId);
 
-  const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  const token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
-  const apiKey = sharedSession.apiKey;
+  let token = null;
+  let apiKey = null;
 
-  const cachedMediaInfo = mediaInfoCache.get(fileId);
+  if (isMultiUserMode()) {
+    if (req.account) {
+      token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+    }
+  } else {
+    const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
+    apiKey = sharedSession.apiKey;
+  }
+
+  const cachedMediaInfo = mediaInfoCache.get(scopedKey);
   if (cachedMediaInfo && cachedMediaInfo.videoCodec && cachedMediaInfo.videoCodec !== 'unknown') {
     return res.json(cachedMediaInfo);
   }
   if (cachedMediaInfo) {
     // Older probe failures were cached as unknown media and could mask a later
     // successful probe after Drive credentials became available.
-    mediaInfoCache.delete(fileId);
-    audioTrackCache.delete(fileId);
+    mediaInfoCache.delete(scopedKey);
+    audioTrackCache.delete(scopedKey);
     saveMediaCacheDebounced();
   }
 
   // If another probe is already running for this fileId (e.g. background pre-probe), await it
-  if (inFlightProbes.has(fileId)) {
+  if (inFlightProbes.has(scopedKey)) {
     try {
-      const data = await inFlightProbes.get(fileId);
+      const data = await inFlightProbes.get(scopedKey);
       return res.json(data);
     } catch {}
   }
@@ -2803,7 +3352,7 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
       canDirectStream: true,
       duration: (Number.isFinite(demoDuration) && demoDuration > 0) ? demoDuration : null
     };
-    mediaInfoCache.set(fileId, demoData);
+    mediaInfoCache.set(scopedKey, demoData);
     return res.json(demoData);
   }
 
@@ -2824,20 +3373,24 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
   const probePromise = new Promise((resolve) => {
     try {
       // Check if authoritative Google Drive metadata is already cached
-      const cachedDriveMeta = metadataCache.get(fileId)?.data;
+      const cachedDriveMeta = metadataCache.get(scopedKey)?.data;
       const cachedMetaDuration = cachedDriveMeta?.videoMediaMetadata?.durationMillis
         ? parseInt(cachedDriveMeta.videoMediaMetadata.durationMillis, 10) / 1000
         : null;
       const authDuration = (Number.isFinite(cachedMetaDuration) && cachedMetaDuration > 0) ? cachedMetaDuration : null;
 
       const proxyProbeUrl = `http://127.0.0.1:${PORT}/api/drive-stream-proxy/${fileId}`;
+      const probeHeaders = [`X-ErrorrTube-Internal: ${internalStreamToken}`];
+      if (token) probeHeaders.push(`Authorization: Bearer ${token}`);
+      if (req.accountId) probeHeaders.push(`X-Account-Id: ${req.accountId}`);
+
       const args = [
         '-v', 'error',
         '-probesize', '524288',
         '-analyzeduration', '500000',
         '-show_entries', 'stream=index,codec_type,codec_name,channels,channel_layout,duration:format=duration:stream_tags=language,title',
         '-of', 'json',
-        '-headers', `X-ErrorrTube-Internal: ${internalStreamToken}\r\n`,
+        '-headers', probeHeaders.join('\r\n') + '\r\n',
         proxyProbeUrl
       ];
 
@@ -2846,7 +3399,7 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
           const errMsg = String(err.message || '');
           if (token && (errMsg.includes('401') || errMsg.includes('403') || errMsg.includes('Forbidden') || errMsg.includes('Unauthorized'))) {
             expiredTokens.add(token);
-            if (sharedSession.accessToken === token) {
+            if (!isMultiUserMode() && sharedSession.accessToken === token) {
               sharedSession.accessToken = null;
               saveSession();
             }
@@ -2931,8 +3484,8 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
           }
 
           const mediaData = { audioTracks: tracks, videoCodec, needsVideoTranscode, canDirectStream, duration: duration || null };
-          audioTrackCache.set(fileId, tracks);
-          mediaInfoCache.set(fileId, mediaData);
+          audioTrackCache.set(scopedKey, tracks);
+          mediaInfoCache.set(scopedKey, mediaData);
           saveMediaCacheDebounced();
           resolve(mediaData);
         } catch {
@@ -2945,12 +3498,12 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
     }
   });
 
-  inFlightProbes.set(fileId, probePromise);
+  inFlightProbes.set(scopedKey, probePromise);
   try {
     const finalResult = await probePromise;
     res.json(finalResult);
   } finally {
-    inFlightProbes.delete(fileId);
+    inFlightProbes.delete(scopedKey);
   }
 });
 
@@ -2972,11 +3525,11 @@ app.head('/api/stream/:fileId', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   if (!requireDeviceOrLocal(req, res)) return;
   const { fileId } = req.params;
-  if (!fileId || !/^[a-zA-Z0-9_\\-]+$/.test(fileId)) return res.status(400).end();
+  if (!fileId || !/^[a-zA-Z0-9_\-]+$/.test(fileId)) return res.status(400).end();
 
   let driveUrl;
-  let apiKey = sharedSession.apiKey;
-  let token = sharedSession.accessToken && !expiredTokens.has(sharedSession.accessToken) ? sharedSession.accessToken : null;
+  let apiKey = null;
+  let token = null;
   if (fileId.startsWith('demo-')) {
     const demo = DEMO_VIDEOS.find(item => item.id === fileId);
     if (!demo) return res.status(404).end();
@@ -2984,10 +3537,18 @@ app.head('/api/stream/:fileId', async (req, res) => {
     apiKey = null;
     token = null;
   } else {
-    if (!token && !apiKey && sharedSession.refreshToken) token = await refreshAccessTokenWithGoogle();
+    if (isMultiUserMode()) {
+      if (req.account) {
+        token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+      }
+    } else {
+      apiKey = sharedSession.apiKey;
+      token = sharedSession.accessToken && !expiredTokens.has(sharedSession.accessToken) ? sharedSession.accessToken : null;
+      if (!token && !apiKey && sharedSession.refreshToken) token = await refreshAccessTokenWithGoogle();
+    }
     if (!token && !apiKey) {
       res.setHeader('X-ErrorrTube-Auth-Error', 'DRIVE_SESSION_REQUIRED');
-      return res.status(401).json({ code: 'DRIVE_SESSION_REQUIRED', message: 'The host PC is not signed in to Google Drive. Sign in on the host PC, then retry.' });
+      return res.status(401).json({ code: 'DRIVE_SESSION_REQUIRED', message: 'Google Drive authentication required.' });
     }
     driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&supportsAllDrives=true`;
     if (apiKey) driveUrl += `&key=${apiKey}`;
@@ -3042,8 +3603,27 @@ app.get('/api/stream/:fileId', async (req, res) => {
   // Native media requests authenticate through the same HttpOnly cookie as APIs.
   if (!requireDeviceOrLocal(req, res)) return;
 
-  let token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
-  const apiKey = sharedSession.apiKey;
+  let token = null;
+  let apiKey = null;
+
+  if (isMultiUserMode()) {
+    if (req.account) {
+      token = await authMiddleware.getAccountAccessToken(req.rawAccount);
+    }
+  } else {
+    token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+    apiKey = sharedSession.apiKey;
+
+    // Auto-refresh token if needed before Google Drive stream
+    if ((!token || expiredTokens.has(token)) && sharedSession.refreshToken) {
+      try {
+        const refreshed = await refreshAccessTokenWithGoogle();
+        if (refreshed) token = refreshed;
+      } catch (e) {
+        console.warn('Auto-refresh token during stream setup failed:', e.message);
+      }
+    }
+  }
   const range = req.headers.range;
 
   // Audio Transcoder / Converter Mode
@@ -3143,25 +3723,14 @@ app.get('/api/stream/:fileId', async (req, res) => {
     }
   }
 
-  // Auto-refresh token if needed before Google Drive stream
-  if ((!token || expiredTokens.has(token)) && sharedSession.refreshToken) {
-    try {
-      const refreshed = await refreshAccessTokenWithGoogle();
-      if (refreshed) token = refreshed;
-    } catch (e) {
-      console.warn('Auto-refresh token during stream setup failed:', e.message);
-    }
-  }
-
   // Google Drive Video Stream credentials check (not required for demo videos)
   if (!fileId.startsWith('demo-') && !token && !apiKey) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-ErrorrTube-Auth-Error', 'DRIVE_SESSION_REQUIRED');
     return res.status(401).json({
       code: 'DRIVE_SESSION_REQUIRED',
-      code: 'DRIVE_SESSION_REQUIRED',
       error: 'Missing Drive Credentials',
-      message: 'The host PC is not authenticated with Google Drive. Please sign in on the host PC.'
+      message: 'Not authenticated with Google Drive. Please sign in.'
     });
   }
 
@@ -3171,7 +3740,7 @@ app.get('/api/stream/:fileId', async (req, res) => {
 
     const fileName = (req.query.name || '').toLowerCase();
     const isAviByName = fileName.endsWith('.avi') || fileName.endsWith('.wmv');
-    const cachedMedia = mediaInfoCache.get(fileId);
+    const cachedMedia = mediaInfoCache.get(getScopedCacheKey(req, fileId));
     const isLegacyUnsupported = cachedMedia && ['mpeg4', 'msmpeg4', 'msmpeg4v2', 'msmpeg4v3', 'wmv3', 'vc1', 'flv1'].includes(cachedMedia.videoCodec);
     const shouldTranscodeVideo = req.query.transcodeVideo === 'true' || isAviByName || isLegacyUnsupported;
     const isHevc = (cachedMedia?.videoCodec === 'hevc') || fileName.includes('x265') || fileName.includes('hevc') || fileName.includes('10bit');
@@ -3217,9 +3786,12 @@ app.get('/api/stream/:fileId', async (req, res) => {
       }
 
       const proxyInputUrl = `http://127.0.0.1:${PORT}/api/drive-stream-proxy/${fileId}`;
+      const ffmpegHeaders = [`X-ErrorrTube-Internal: ${internalStreamToken}`];
+      if (token) ffmpegHeaders.push(`Authorization: Bearer ${token}`);
+      if (req.accountId) ffmpegHeaders.push(`X-Account-Id: ${req.accountId}`);
 
       ffmpegArgs.push(
-        '-headers', `X-ErrorrTube-Internal: ${internalStreamToken}\r\n`,
+        '-headers', ffmpegHeaders.join('\r\n') + '\r\n',
         '-i', proxyInputUrl,
         '-map', '0:v:0',
         '-map', `0:a:${audioTrack}?`,

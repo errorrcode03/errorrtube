@@ -25,6 +25,12 @@ export function DriveProvider({ children }) {
     return safeStorage.getJSON('drivestream_user', null, (v) => v && typeof v === 'object' && !Array.isArray(v) && (typeof v.email === 'string' || typeof v.name === 'string'));
   });
 
+  const [isMultiUser, setIsMultiUser] = useState(false);
+  const [userRole, setUserRole] = useState('');
+  const [activeSessions, setActiveSessions] = useState([]);
+  const [invites, setInvites] = useState([]);
+  const [accounts, setAccounts] = useState([]);
+
   const [deviceToken, setDeviceToken] = useState('');
   const [isPaired, setIsPaired] = useState(false);
   const [pairingState, setPairingState] = useState(() => {
@@ -392,6 +398,40 @@ export function DriveProvider({ children }) {
     try {
       const sessionRes = await axios.get(`${getServerUrl()}/api/session`, { withCredentials: true });
       const data = sessionRes.data;
+
+      if (data.isMultiUser) {
+        setIsMultiUser(true);
+        setUserRole(data.role || '');
+        if (data.isAuthenticated) {
+          const syncedUser = {
+            id: data.accountId,
+            email: data.userEmail,
+            name: data.userName || data.userEmail,
+            picture: data.userPicture || '',
+            role: data.role || 'member'
+          };
+          setUser(syncedUser);
+          safeStorage.setJSON('drivestream_user', syncedUser);
+          setServerOAuthSession(true);
+          setIsPaired(true);
+          setPairingState('paired');
+          if (data.targetFolderId) setTargetFolderId(data.targetFolderId);
+          if (data.watchHistory && typeof data.watchHistory === 'object') {
+            setWatchHistory(data.watchHistory);
+            flushWatchHistoryToStorage(data.watchHistory);
+          }
+          setIsSessionExpired(false);
+          setError(null);
+          return { success: true, user: data.userEmail, isPaired: true };
+        } else {
+          setUser(null);
+          safeStorage.removeItem('drivestream_user');
+          setServerOAuthSession(false);
+          setIsPaired(false);
+          setPairingState('unpaired');
+          return { success: false, isMultiUser: true };
+        }
+      }
 
       if (data.isPaired) {
         setIsPaired(true);
@@ -925,6 +965,11 @@ export function DriveProvider({ children }) {
   // Google OAuth Login Handler
   const handleGoogleLogin = async () => {
     silentRenewalFailedRef.current = false;
+    if (isMultiUser) {
+      window.location.assign(`${getServerUrl()}/api/auth/google`);
+      return;
+    }
+
     // Remote browsers authenticate by pairing with the already signed-in host.
     // GIS JavaScript origins and backend OAuth redirects must be pre-registered;
     // an ephemeral Quick Tunnel host cannot safely bypass those checks.
@@ -1048,6 +1093,9 @@ export function DriveProvider({ children }) {
 
   // Disconnect Google Account (clears OAuth session while preserving Public API Key mode)
   const disconnectGoogleAccount = async () => {
+    if (isMultiUser) {
+      return logout();
+    }
     setToken('');
     setServerOAuthSession(false);
     setUser(null);
@@ -1072,12 +1120,16 @@ export function DriveProvider({ children }) {
     loadContent(true);
   };
 
-  // Logout (clears all credentials)
+  // Logout (clears session and cookie)
   const logout = async () => {
+    try {
+      await axios.post(`${getServerUrl()}/api/auth/logout`, {}, { withCredentials: true });
+    } catch {}
     setToken('');
     setServerOAuthSession(false);
     setApiKey('');
     setUser(null);
+    setIsPaired(false);
     setFiles([]);
     setFolders([]);
     safeStorage.removeItem('drivestream_token');
@@ -1090,7 +1142,115 @@ export function DriveProvider({ children }) {
       const headers = storedAdminToken ? { 'x-admin-token': storedAdminToken } : {};
       await axios.delete(`${getServerUrl()}/api/session`, { headers });
     } catch {}
+    showToast('Signed out successfully', 'info');
+    await syncWithHost(false);
   };
+
+  // Multi-device and invite management methods
+  const fetchDevices = useCallback(async () => {
+    try {
+      const res = await axios.get(`${getServerUrl()}/api/auth/devices`, { withCredentials: true });
+      if (res.data?.devices) {
+        setActiveSessions(res.data.devices);
+      }
+      return res.data?.devices || [];
+    } catch (err) {
+      console.warn('Could not fetch connected devices:', err.message);
+      return [];
+    }
+  }, []);
+
+  const revokeDevice = useCallback(async (sessionId) => {
+    try {
+      const res = await axios.post(`${getServerUrl()}/api/auth/devices/revoke`, { sessionId }, { withCredentials: true });
+      if (res.data?.success) {
+        setActiveSessions(prev => prev.filter(s => s.id !== sessionId));
+        showToast('Device session revoked', 'info');
+      }
+      return res.data?.success;
+    } catch (err) {
+      showToast('Failed to revoke device: ' + (err.response?.data?.error || err.message), 'error');
+      return false;
+    }
+  }, [showToast]);
+
+  const fetchInvites = useCallback(async () => {
+    try {
+      const res = await axios.get(`${getServerUrl()}/api/admin/invites`, { withCredentials: true });
+      if (res.data?.invites) setInvites(res.data.invites);
+      return res.data?.invites || [];
+    } catch (err) {
+      console.warn('Failed to fetch invites:', err.message);
+      return [];
+    }
+  }, []);
+
+  const createInvite = useCallback(async ({ maxUses, expiresAt } = {}) => {
+    try {
+      const res = await axios.post(`${getServerUrl()}/api/admin/invites`, { maxUses, expiresAt }, { withCredentials: true });
+      if (res.data?.invite) {
+        setInvites(prev => [res.data.invite, ...prev]);
+        showToast('Invite link generated', 'success');
+      }
+      return res.data?.invite;
+    } catch (err) {
+      showToast('Failed to create invite: ' + (err.response?.data?.error || err.message), 'error');
+      return null;
+    }
+  }, [showToast]);
+
+  const revokeInvite = useCallback(async (code) => {
+    try {
+      const res = await axios.delete(`${getServerUrl()}/api/admin/invites/${encodeURIComponent(code)}`, { withCredentials: true });
+      if (res.data?.success) {
+        setInvites(prev => prev.filter(i => i.code !== code));
+        showToast('Invite revoked', 'info');
+      }
+      return res.data?.success;
+    } catch (err) {
+      showToast('Failed to revoke invite: ' + (err.response?.data?.error || err.message), 'error');
+      return false;
+    }
+  }, [showToast]);
+
+  const fetchAccounts = useCallback(async () => {
+    try {
+      const res = await axios.get(`${getServerUrl()}/api/admin/accounts`, { withCredentials: true });
+      if (res.data?.accounts) setAccounts(res.data.accounts);
+      return res.data?.accounts || [];
+    } catch (err) {
+      console.warn('Failed to fetch accounts:', err.message);
+      return [];
+    }
+  }, []);
+
+  const setAccountStatus = useCallback(async (accountId, status) => {
+    try {
+      const res = await axios.post(`${getServerUrl()}/api/admin/accounts/status`, { accountId, status }, { withCredentials: true });
+      if (res.data?.success) {
+        setAccounts(prev => prev.map(a => a.id === accountId ? { ...a, status } : a));
+        showToast(`Account status updated to ${status}`, 'info');
+      }
+      return res.data?.success;
+    } catch (err) {
+      showToast('Failed to update account: ' + (err.response?.data?.error || err.message), 'error');
+      return false;
+    }
+  }, [showToast]);
+
+  const revokeAccountSessions = useCallback(async (accountId) => {
+    try {
+      const res = await axios.post(`${getServerUrl()}/api/admin/accounts/revoke-sessions`, { accountId }, { withCredentials: true });
+      if (res.data?.success) {
+        showToast(`Revoked ${res.data.revokedCount} device sessions`, 'info');
+        fetchAccounts();
+      }
+      return res.data?.success;
+    } catch (err) {
+      showToast('Failed to revoke sessions: ' + (err.response?.data?.error || err.message), 'error');
+      return false;
+    }
+  }, [showToast, fetchAccounts]);
 
   const navigateToFolder = (folder) => {
     setFolderStack((prev) => [...prev, folder]);
@@ -1210,6 +1370,19 @@ export function DriveProvider({ children }) {
         unpairDevice,
         logout,
         disconnectGoogleAccount,
+        isMultiUser,
+        userRole,
+        activeSessions,
+        fetchDevices,
+        revokeDevice,
+        invites,
+        fetchInvites,
+        createInvite,
+        revokeInvite,
+        accounts,
+        fetchAccounts,
+        setAccountStatus,
+        revokeAccountSessions,
         files: sortedFiles,
         rawFiles: files,
         folders: sortedFolders,
