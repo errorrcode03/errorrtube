@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    errorrTube is commonly served over HTTP on a private LAN address such as
+    http://192.168.1.20:5000. Android's network security config cannot express
+    arbitrary RFC1918/Tailscale ranges, so cleartext is permitted at the platform
+    layer. The app itself restricts http:// to private/link-local/CGNAT/LAN hosts
+    in ServerTargetParser and blocks public cleartext subresources in the WebView.
+    Public remote servers must use HTTPS. Only system trust anchors are accepted;
+    certificate errors are cancelled by the WebView.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    DEBUG-ONLY network security config.
+
+    This file shadows src/main/res/xml/network_security_config.xml for debug
+    builds only. It exists so the isolated test server's self-signed CA can be
+    installed in the emulator's user certificate store and trusted during local
+    integration tests (see android-app/test-artifacts and the "HTTPS" section of
+    README.md).
+
+    Release builds keep the strict main config: system trust anchors only, no
+    user CAs, no certificate-error bypass. Trusting user-installed CAs in a
+    debuggable build is the standard Android development configuration and does
+    not affect release behaviour.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

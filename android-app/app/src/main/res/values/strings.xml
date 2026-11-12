@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">errorrTube</string>
+    <string name="close">Close</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="setup_title">Connect to your server</string>
+    <string name="setup_subtitle">This app is a client for your self-hosted errorrTube server. It loads the existing website and never hosts or copies your video library.</string>
+    <string name="setup_label">Server address or pairing link</string>
+    <string name="setup_hint">http://192.168.1.20:5000</string>
+    <string name="setup_field_help">Include the port shown by the server (usually 5000). On your phone, localhost means this phone, not your PC. Use the PC’s LAN address or the current HTTPS tunnel URL.</string>
+    <string name="setup_paste">Paste</string>
+    <string name="setup_connect">Connect</string>
+    <string name="setup_scan">Scan pairing QR code</string>
+    <string name="setup_pairing_hint">A pairing link is one-time and is not saved by the app. Scan the QR code from Stream on Mobile, or paste the link here.</string>
+    <string name="setup_forget">Forget saved server</string>
+    <string name="setup_security">Pairing is enforced by the errorrTube server. The app never stores Google credentials, API keys, device secrets, or admin tokens. The paired session stays in the WebView’s HttpOnly cookie store.</string>
+    <string name="setup_logo">errorrTube logo</string>
+    <string name="setup_optional_note">HTTP is only accepted for private LAN, link-local, or Tailscale addresses. Public remote servers must use HTTPS.</string>
+
+    <string name="loading_title">Connecting…</string>
+    <string name="loading_message">Contacting the server. Pairing still happens on the website after the page opens.</string>
+    <string name="loading_cancel">Cancel</string>
+
+    <string name="error_title">Connection problem</string>
+    <string name="error_retry">Retry</string>
+    <string name="error_change_server">Change server</string>
+    <string name="error_open_browser">Open in browser</string>
+
+    <string name="menu_reconnect">Reconnect</string>
+    <string name="menu_change_server">Change server</string>
+    <string name="menu_scan_pair">Scan pairing QR code</string>
+    <string name="menu_pairing_help">Pairing help</string>
+    <string name="menu_open_browser">Open in browser</string>
+    <string name="menu_about">About</string>
+
+    <string name="pairing_help_title">Pair this phone</string>
+    <string name="pairing_help_message">On the host PC, open errorrTube and choose Stream on Mobile. Create a LAN or Remote link. Each phone needs its own one-time link.\n\nTap Scan pairing QR code below, or copy the link and paste it into Change server.\n\nKeep the same LAN IP or tunnel hostname for playback: the device cookie belongs to that hostname. An unused link expires when the server restarts. Do not share the link.</string>
+    <string name="pairing_help_scan">Scan QR code</string>
+
+    <string name="about_title">About errorrTube</string>
+    <string name="about_message">errorrTube Android client %1$s\n\nThis app is a secure WebView shell for your self-hosted errorrTube server. It does not host videos, store Google credentials, or bypass server pairing. Video seeking, subtitles, audio tracks, fullscreen playback, and the paired HttpOnly session are handled by the server’s existing website.\n\nServer access and device revocation remain under the host’s control.</string>
+
+    <string name="scan_prompt">Scan the errorrTube pairing QR code</string>
+    <string name="scan_empty">No pairing link was found in that QR code.</string>
+    <string name="clipboard_empty">The clipboard is empty or does not contain text.</string>
+    <string name="downloads_unsupported">Downloads are not supported in this app. Use the website on the host or a browser.</string>
+
+    <string name="camera_permission_title">Camera access</string>
+    <string name="camera_permission_message">Camera access is only used to scan an errorrTube pairing QR code. You can paste the link instead.</string>
+    <string name="camera_permission_settings">Open settings</string>
+    <string name="camera_permission_paste">Paste instead</string>
+
+    <string name="forget_title">Forget saved server?</string>
+    <string name="forget_message">This clears the saved address for %1$s and this app’s pairing cookie for that server. The host can also revoke this device under Stream on Mobile. You will need a new one-time pairing link to reconnect.</string>
+    <string name="forget_confirm">Forget</string>
+    <string name="forget_done">Saved server and local pairing cookie cleared.</string>
+
+    <string name="no_app_for_link">No app is available to open this link.</string>
+    <string name="health_sign_in_continuing">The server may require a sign-in. Complete it in the app.</string>
+
+    <string name="error_wrong_app_title">Not an errorrTube server</string>
+    <string name="error_wrong_app_message">The address %1$s responded, but it does not look like errorrTube. Check the address, port, and that the server is running.</string>
+    <string name="error_http_404_title">Server address not found</string>
+    <string name="error_http_404_message">The server responded, but /api/health was not found. Use the root address shown by the server, including its port.</string>
+    <string name="error_http_5xx_title">Server error</string>
+    <string name="error_http_5xx_message">The server is not ready to serve the app. Check the server log, then retry.</string>
+    <string name="error_http_other_title">Unexpected server response</string>
+    <string name="error_http_other_message">The server responded with an unexpected status. Check the address and the server log.</string>
+    <string name="error_detail_http">HTTP %1$d</string>
+    <string name="error_detail_network">Checked %1$s</string>
+    <string name="error_detail_weberror">WebView error %1$d</string>
+
+    <string name="error_network_unknown_host_title">Server name not found</string>
+    <string name="error_network_unknown_host_message">The address %1$s could not be resolved. Check the spelling, or use the PC’s LAN IP address shown in the server log.</string>
+    <string name="error_network_connect_title">Connection refused</string>
+    <string name="error_network_connect_message">The server at %1$s refused the connection. Is errorrTube running? Is the port correct? Is the PC firewall allowing the connection?</string>
+    <string name="error_network_timeout_title">Connection timed out</string>
+    <string name="error_network_timeout_message">The server at %1$s did not answer in time. Check that the phone and PC are on the same Wi-Fi or Tailscale network, then retry.</string>
+    <string name="error_network_tls_title">Untrusted HTTPS certificate</string>
+    <string name="error_network_tls_message">The HTTPS certificate for %1$s could not be verified. The app does not bypass certificate errors. Use a trusted certificate, or use a private LAN address over HTTP.</string>
+    <string name="error_network_io_title">Server unreachable</string>
+    <string name="error_network_io_message">The server at %1$s could not be reached. Check the network, the address, and the server log. For remote access, use the current HTTPS tunnel URL.</string>
+    <string name="error_network_other_title">Server unreachable</string>
+    <string name="error_network_other_message">The server at %1$s could not be reached. Check the address and retry.</string>
+
+    <string name="page_timeout_title">The page took too long</string>
+    <string name="page_timeout_message">The server at %1$s accepted the connection but did not finish loading the page. Check the server log and retry.</string>
+    <string name="page_timeout_detail">The page load did not finish within 30 seconds.</string>
+    <string name="error_ssl_title">Secure connection failed</string>
+    <string name="error_ssl_message">The HTTPS certificate for %1$s is not trusted. The app cancels certificate errors instead of weakening the connection. Use a trusted certificate or a private LAN address over HTTP.</string>
+    <string name="error_ssl_detail">The certificate was rejected.</string>
+    <string name="error_http_title">Page request failed</string>
+    <string name="error_http_page_message">The server returned HTTP %1$d while loading the page. Check the server log, then retry.</string>
+
+    <string name="error_weberror_host_lookup_title">Server name not found</string>
+    <string name="error_weberror_host_lookup_message">The server name could not be resolved. Check the address or use the PC’s LAN IP.</string>
+    <string name="error_weberror_connect_title">Connection refused</string>
+    <string name="error_weberror_connect_message">The server refused the connection. Is errorrTube running? Is the port correct?</string>
+    <string name="error_weberror_timeout_title">Page timed out</string>
+    <string name="error_weberror_timeout_message">The server did not answer in time. Check the Wi-Fi or Tailscale connection.</string>
+    <string name="error_weberror_ssl_title">Secure connection failed</string>
+    <string name="error_weberror_ssl_message">The secure connection to the server could not be established. The app does not bypass certificate errors.</string>
+    <string name="error_weberror_scheme_title">Unsupported address</string>
+    <string name="error_weberror_scheme_message">The address uses a scheme that the app cannot open.</string>
+    <string name="error_weberror_generic_title">Page could not be loaded</string>
+    <string name="error_weberror_generic_message">The page could not be loaded. Check that the server is running and the address is correct.</string>
+
+    <string name="parse_error_empty">Enter the server address or paste a pairing link.</string>
+    <string name="parse_error_invalid_url">That address is not valid. Enter a complete address such as http://192.168.1.20:5000.</string>
+    <string name="parse_error_unsupported_scheme">Use an http:// or https:// address.</string>
+    <string name="parse_error_userinfo">Do not include a username or password in the address.</string>
+    <string name="parse_error_path">Use the server’s root address, without a path. Example: http://192.168.1.20:5000</string>
+    <string name="parse_error_loopback">localhost and 127.0.0.1 mean this phone, not your PC. Use the PC’s LAN IP address (for example 192.168.1.20) or the current HTTPS tunnel URL.</string>
+    <string name="parse_error_cleartext">HTTP is only allowed for private LAN, link-local, or Tailscale addresses. For a public remote address, use HTTPS.</string>
+    <string name="parse_error_invalid_host">Use a real LAN IP, Tailscale address, or HTTPS hostname. The unspecified address 0.0.0.0 and IPv6 scope IDs are not supported.</string>
+    <string name="parse_error_pair_code">That pairing code is not valid. It must be the 32-character code from a current link. Ask the host for a new link.</string>
+    <string name="parse_error_pair_without_server">Paste the full pairing link, or enter your server address first. The app does not know the server for a bare code.</string>
+</resources>

@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Deep Cinematic Obsidian Radial Gradient Background -->
+    <radialGradient id="et_bg" cx="50%" cy="42%" r="76%">
+      <stop offset="0%" stop-color="#19060b" />
+      <stop offset="42%" stop-color="#0b0b10" />
+      <stop offset="100%" stop-color="#030305" />
+    </radialGradient>
+
+    <!-- Vivid Cinema Red Gradient for "eT" Monogram -->
+    <linearGradient id="et_red" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#FF2438" />
+      <stop offset="42%" stop-color="#E50914" />
+      <stop offset="100%" stop-color="#99000D" />
+    </linearGradient>
+
+    <!-- Crisp Top Crest Highlight (Cinematic Sheen) -->
+    <linearGradient id="et_sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFBDC5" stop-opacity="0.85" />
+      <stop offset="30%" stop-color="#FF2438" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- Subtle Ambient Theater Glow Filter -->
+    <filter id="et_glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#000000" flood-opacity="0.92" />
+      <feDropShadow dx="0" dy="2" stdDeviation="22" flood-color="#E50914" flood-opacity="0.36" />
+    </filter>
+  </defs>
+
+  <!-- Near-Black Badge Container (84px squircle for premium desktop/extension presence) -->
+  <rect width="512" height="512" rx="84" fill="url(#et_bg)" />
+  <!-- Subtle 1px rim outline for definition on pure-black system surfaces -->
+  <rect width="510" height="510" x="1" y="1" rx="83" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="2" />
+
+  <!-- The "eT" Monogram Group -->
+  <g filter="url(#et_glow)">
+    <!-- Lowercase 'e' (Bold, geometric, razor-sharp aperture and eye) -->
+    <!-- Bounds: X: 48 to 248 (width 200), Y: 172 to 436 (height 264) -->
+    <path fill="url(#et_red)" fill-rule="evenodd" d="
+      M 148 172
+      C 214 172 248 212 248 272
+      L 248 316
+      L 114 316
+      C 116 354 136 374 172 374
+      C 198 374 218 364 234 348
+      L 248 386
+      C 224 416 190 436 148 436
+      C 86 436 48 388 48 304
+      C 48 222 86 172 148 172
+      Z
+      M 114 270
+      L 194 270
+      C 192 238 176 218 148 218
+      C 124 218 116 238 114 270
+      Z
+    " />
+
+    <!-- Uppercase 'T' (Heroic 68px crossbar and stem, rock-solid architectural anchor) -->
+    <!-- Bounds: X: 272 to 464 (width 192), Y: 76 to 436 (height 360) -->
+    <path fill="url(#et_red)" d="
+      M 272 76
+      L 464 76
+      L 464 144
+      L 402 144
+      L 402 436
+      L 334 436
+      L 334 144
+      L 272 144
+      Z
+    " />
+
+    <!-- Cinematic Top Crest Gleam (Gives tactile streaming badge feel) -->
+    <!-- 'T' crossbar gleam -->
+    <path fill="url(#et_sheen)" d="
+      M 272 76
+      L 464 76
+      L 464 88
+      L 272 88
+      Z
+    " />
+    <!-- 'e' arch gleam -->
+    <path fill="url(#et_sheen)" d="
+      M 148 172
+      C 190 172 224 190 242 218
+      C 236 206 208 180 148 180
+      C 106 180 74 212 56 256
+      C 64 214 96 172 148 172
+      Z
+    " />
+  </g>
+</svg>

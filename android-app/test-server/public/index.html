@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>errorrTube</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">errorr<span>Tube</span></div>
+    <div class="tag">isolated test harness</div>
+  </header>
+
+  <main class="page">
+    <section class="card" id="session-card">
+      <h1>Android WebView test server</h1>
+      <p class="muted">
+        Fake media, fake pairing, and no Google Drive access. This page is only
+        used by the local Android test harness.
+      </p>
+      <div id="status" class="status status-checking" role="status">Checking session...</div>
+      <p class="hint" id="session-detail">
+        Pairing uses a one-time local code. No real errorrTube data or session is involved.
+      </p>
+    </section>
+
+    <section class="card" id="player-card">
+      <h2>Video &amp; player checks</h2>
+      <div class="player-wrap">
+        <video id="video" controls playsinline preload="metadata">
+          <track kind="subtitles" src="/api/video/sample.en.vtt" srclang="en" label="English" default>
+          <track kind="subtitles" src="/api/video/sample.es.vtt" srclang="es" label="Español">
+        </video>
+      </div>
+
+      <div class="button-grid">
+        <button id="play" type="button">Play</button>
+        <button id="pause" type="button">Pause</button>
+        <button id="seek-back" type="button">Seek -10s</button>
+        <button id="seek-fwd" type="button">Seek +10s</button>
+        <button id="seek-half" type="button">Seek to 50%</button>
+        <button id="fs-dom" type="button">Fullscreen (DOM)</button>
+        <button id="fs-native" type="button">Fullscreen (native)</button>
+        <button id="cc-en" type="button">Captions: English</button>
+        <button id="cc-es" type="button">Captions: Español</button>
+        <button id="cc-off" type="button">Captions: off</button>
+        <button id="audio-1" type="button">Audio 1</button>
+        <button id="audio-2" type="button">Audio 2</button>
+      </div>
+
+      <label class="select-row" for="media-select">
+        <span>Media file</span>
+        <select id="media-select">
+          <option value="sample.mp4">sample.mp4 (short, 2 audio tracks)</option>
+          <option value="long.mp4">long.mp4 (5 min)</option>
+          <option value="large.mp4">large.mp4 (large file)</option>
+        </select>
+      </label>
+
+      <details class="diagnostics" open>
+        <summary>Live diagnostics</summary>
+        <pre id="diagnostics">waiting for session...</pre>
+      </details>
+    </section>
+
+    <section class="card" id="nav-card">
+      <h2>Navigation and session</h2>
+      <p class="muted">
+        Open the next page to test WebView history and the Android back button.
+      </p>
+      <p><a id="next-page" href="/other">Open next page</a></p>
+      <p class="mono" id="session-meta">session: checking</p>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

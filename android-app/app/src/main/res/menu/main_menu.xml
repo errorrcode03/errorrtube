@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/action_reconnect"
+        android:title="@string/menu_reconnect"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_change_server"
+        android:title="@string/menu_change_server"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_scan_pair"
+        android:title="@string/menu_scan_pair"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_pairing_help"
+        android:title="@string/menu_pairing_help"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_open_browser"
+        android:title="@string/menu_open_browser"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_about"
+        android:title="@string/menu_about"
+        app:showAsAction="never" />
+</menu>
