@@ -261,6 +261,7 @@ function mapDriveError(err, context = 'drive_operation') {
 }
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 const internalStreamToken = crypto.randomBytes(32).toString('hex');
 
@@ -326,7 +327,14 @@ function isTrustedInternalLoopbackRequest(req) {
 }
 
 function isHttpsRequest(req) {
-  return req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https') return true;
+  if (req.headers['cf-visitor'] && String(req.headers['cf-visitor']).includes('https')) return true;
+  if (req.headers['cf-ray']) return true;
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').toLowerCase();
+  if (host.endsWith('.trycloudflare.com') || host.endsWith('.cloudflare.com')) return true;
+  return false;
 }
 
 function hashDeviceToken(token) {
@@ -1332,12 +1340,12 @@ app.post('/api/pair/unpair', (req, res) => {
 
 function getGoogleRedirectUri(req) {
   if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI.trim();
-  const rawHost = req.get('host') || `localhost:${PORT}`;
+  const rawHost = req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`;
   const host = rawHost.startsWith('127.0.0.1') ? rawHost.replace('127.0.0.1', 'localhost') : rawHost;
   if (isDirectLocalRequest(req) || isLocalhostIp(getClientIp(req)) || ['localhost', '127.0.0.1'].includes(host.split(':')[0])) {
     return `http://${host}/api/auth/google/callback`;
   }
-  if (isHttpsRequest(req)) {
+  if (isHttpsRequest(req) || req.headers['cf-ray'] || host.endsWith('.trycloudflare.com') || host.endsWith('.cloudflare.com')) {
     return `https://${host}/api/auth/google/callback`;
   }
   if (activeCloudflareUrl) {
@@ -1345,6 +1353,9 @@ function getGoogleRedirectUri(req) {
       const parsed = new URL(activeCloudflareUrl);
       return `${parsed.origin}/api/auth/google/callback`;
     } catch {}
+  }
+  if (host && !host.startsWith('192.168.') && !host.startsWith('10.') && !host.startsWith('172.') && !host.includes(':')) {
+    return `https://${host}/api/auth/google/callback`;
   }
   return null;
 }
@@ -1415,29 +1426,46 @@ app.get('/api/auth/google', (req, res, next) => {
 app.get('/api/auth/google/callback', async (req, res) => {
   const { code, state, error: authError, error_description } = req.query;
 
+  const hasState = Boolean(state && oauthStates.has(state));
+  const oauthState = hasState ? oauthStates.get(state) : null;
+  const isAndroidFlow = oauthState?.clientType === 'android';
+
+  const redirectAuthError = (message) => {
+    const errParam = encodeURIComponent(message || 'Google sign-in failed');
+    if (isAndroidFlow) {
+      return res.redirect(`errorrtube://auth/callback?error=${errParam}`);
+    }
+    return res.redirect(`/?auth=error&message=${errParam}`);
+  };
+
+  // Google cancellation and consent errors include the original state. Route
+  // Android users back to the app instead of stranding them in the browser.
   if (authError) {
+    if (hasState) oauthStates.delete(state);
     console.warn(`[OAuth 2.0] Authorization denied: ${authError} - ${error_description || ''}`);
-    return res.redirect(`/?auth=error&message=${encodeURIComponent(authError)}`);
+    const message = authError === 'access_denied'
+      ? 'Sign-in was cancelled'
+      : (error_description || authError);
+    return redirectAuthError(message);
   }
 
-  if (!state || !oauthStates.has(state)) {
+  if (!hasState) {
     console.warn('[OAuth 2.0] CSRF State validation failed: missing or unrecognized state.');
     return res.status(400).json({ error: 'CSRF validation failed: invalid state parameter' });
   }
 
-  const oauthState = oauthStates.get(state);
   oauthStates.delete(state);
   const stateAge = Date.now() - oauthState.createdAt;
   const callbackUri = getGoogleRedirectUri(req);
   if (!callbackUri || callbackUri !== oauthState.redirectUri) {
-    return res.status(400).json({ error: 'OAuth redirect URI changed during authorization. Start sign-in again from the registered host.' });
+    return redirectAuthError('OAuth redirect URI changed during authorization. Start sign-in again from the registered host.');
   }
   if (stateAge > 10 * 60 * 1000) {
-    return res.status(400).json({ error: 'OAuth state has expired. Please initiate login again.' });
+    return redirectAuthError('OAuth state has expired. Please initiate login again.');
   }
 
   if (!code) {
-    return res.status(400).json({ error: 'Missing authorization code in callback' });
+    return redirectAuthError('Missing authorization code in callback');
   }
 
   const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '';
@@ -1515,7 +1543,14 @@ app.get('/api/auth/google/callback', async (req, res) => {
         if (!isFirstAccount && process.env.REQUIRE_INVITE !== 'false') {
           const inviteValid = accountManager.validateInvite(oauthState.inviteCode);
           if (!inviteValid.valid) {
-            const errParam = encodeURIComponent(inviteValid.reason === 'expired' ? 'Invite code expired' : 'Valid invite code required for registration');
+            const inviteMessage = {
+              expired: 'Invite code expired. Ask the owner for a new invite link.',
+              exhausted: 'Invite code has already been used. Ask the owner for a new invite link.',
+              email_mismatch: 'This invite is for a different Google account.',
+              invalid_or_revoked: 'Invite code is invalid or was revoked.',
+              missing_code: 'A valid invite code is required for registration.'
+            }[inviteValid.reason] || 'A valid invite code is required for registration.';
+            const errParam = encodeURIComponent(inviteMessage);
             if (oauthState.clientType === 'android') {
               return res.redirect(`errorrtube://auth/callback?error=${errParam}`);
             }
