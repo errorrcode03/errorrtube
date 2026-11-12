@@ -1583,10 +1583,12 @@ app.get('/api/auth/google/callback', async (req, res) => {
       // Create durable device session
       const userAgent = req.headers['user-agent'] || 'Browser';
       const clientIp = getClientIp(req);
+      const deviceType = oauthState.clientType === 'android' ? 'android' : 'web';
       const sessionRecord = accountManager.createDeviceSession(account.id, {
+        deviceName: deviceType === 'android' ? 'Android App' : userAgent,
         userAgent,
         ipAddress: clientIp,
-        deviceType: oauthState.clientType === 'android' ? 'android' : 'web'
+        deviceType
       });
 
       // Android flow: handoff code returned via custom deep link
@@ -1706,13 +1708,20 @@ app.post('/api/auth/logout', (req, res) => {
 // Device sessions management for authenticated user
 app.get('/api/auth/devices', authMiddleware.requireAuth, (req, res) => {
   if (isMultiUserMode() && req.accountId) {
+    const currentSessionId = req.session?.sessionId;
     const sessions = accountManager.listSessionsForAccount(req.accountId).map(s => ({
-      id: s.id,
+      id: s.sessionId,
+      sessionId: s.sessionId,
+      deviceId: s.deviceId,
+      deviceName: s.deviceName,
+      deviceType: s.clientType,
+      userAgent: s.deviceName,
+      ip: s.ip,
       createdAt: s.createdAt,
       lastUsedAt: s.lastUsedAt,
-      deviceType: s.deviceType,
-      userAgent: s.userAgent,
-      isCurrent: req.session && req.session.id === s.id
+      lastSeenAt: s.lastUsedAt,
+      expiresAt: s.expiresAt,
+      isCurrent: Boolean(currentSessionId && currentSessionId === s.sessionId)
     }));
     return res.json({ success: true, devices: sessions });
   }
@@ -1720,15 +1729,28 @@ app.get('/api/auth/devices', authMiddleware.requireAuth, (req, res) => {
 });
 
 app.post('/api/auth/devices/revoke', authMiddleware.requireAuth, (req, res) => {
-  const { sessionId } = req.body || {};
-  if (!sessionId) return res.status(400).json({ error: 'sessionId required' });
+  const { sessionId, deviceId } = req.body || {};
+  if (!sessionId && !deviceId) {
+    return res.status(400).json({ error: 'sessionId or deviceId required' });
+  }
 
   if (isMultiUserMode() && req.accountId) {
-    const revoked = accountManager.revokeDeviceById(req.accountId, sessionId);
-    if (req.session && req.session.id === sessionId) {
+    let revoked = sessionId
+      ? accountManager.revokeSessionById(req.accountId, sessionId)
+      : false;
+    if (!revoked && deviceId) {
+      revoked = accountManager.revokeDeviceById(req.accountId, deviceId);
+    }
+    const revokingCurrent = Boolean(
+      req.session && (
+        (sessionId && req.session.sessionId === sessionId) ||
+        (deviceId && req.session.deviceId === deviceId)
+      )
+    );
+    if (revokingCurrent) {
       res.clearCookie('errorrtube_session', { path: '/', sameSite: 'lax', httpOnly: true, secure: isHttpsRequest(req) });
     }
-    return res.json({ success: true, revoked });
+    return res.json({ success: true, revoked, signedOutCurrentDevice: revokingCurrent });
   }
   res.json({ success: false });
 });
@@ -1865,7 +1887,8 @@ app.get('/api/session', async (req, res) => {
         role: req.account.role,
         isAdmin: isOwner,
         accountId: req.account.id,
-        deviceId: req.session.id,
+        deviceId: req.session.deviceId,
+        sessionId: req.session.sessionId,
         tokenTimestamp: req.session.createdAt,
         updatedAt: req.account.updatedAt,
         googleClientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',

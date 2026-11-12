@@ -368,6 +368,19 @@ class AccountManager {
     return false;
   }
 
+  revokeSessionById(accountId, sessionId) {
+    if (!accountId || !sessionId) return false;
+    const sessions = this._loadDeviceSessions();
+    for (const [hash, s] of Object.entries(sessions)) {
+      if (s.accountId === accountId && s.sessionId === sessionId) {
+        delete sessions[hash];
+        this._saveDeviceSessions(sessions);
+        return true;
+      }
+    }
+    return false;
+  }
+
   revokeAllSessionsForAccount(accountId, exceptRawToken = null) {
     if (!accountId) return 0;
     const exceptHash = exceptRawToken ? cryptoUtils.hashToken(exceptRawToken) : null;

@@ -57,8 +57,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
+import javax.net.ssl.SSLException
 
 class MainActivity : AppCompatActivity() {
 
@@ -70,6 +75,10 @@ class MainActivity : AppCompatActivity() {
     private var currentTarget: ServerTarget? = null
     private var pendingTarget: ServerTarget? = null
     private var connectJob: Job? = null
+    private var authExchangeJob: Job? = null
+    private var authExchangeInFlight = false
+    private var pendingHandoffCode: String? = null
+    private var lastAuthEntryUrl: String? = null
     private var connectGeneration = 0
     private var isSetupVisible = false
     private var isResumed = false
@@ -159,70 +168,237 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
-        val uri = intent?.data ?: return
-        if (uri.scheme.equals("errorrtube", ignoreCase = true) && uri.host.equals("auth", ignoreCase = true)) {
-            val error = uri.getQueryParameter("error")
-            if (!error.isNullOrBlank()) {
-                Toast.makeText(this, "Sign-in error: $error", Toast.LENGTH_LONG).show()
-                return
+        val raw = intent?.data?.toString() ?: return
+        when (val callback = AndroidAuth.parseCallback(raw)) {
+            is AuthCallback.Ignore -> Unit
+            is AuthCallback.Error -> handleAuthCallbackError(callback.message)
+            is AuthCallback.Handoff -> beginHandoff(callback.code)
+        }
+    }
+
+    private fun handleAuthCallbackError(message: String) {
+        pendingHandoffCode = null
+        authExchangeInFlight = false
+        val text = message.ifBlank { getString(R.string.auth_error_generic) }
+        refreshWebsiteAfterAuthFailure()
+        showAuthErrorDialog(text)
+    }
+
+    private fun beginHandoff(handoffCode: String) {
+        if (authExchangeInFlight) {
+            Toast.makeText(this, R.string.auth_in_progress, Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingHandoffCode = handoffCode
+
+        val origin = currentTarget?.origin ?: preferences.serverOrigin
+        if (origin.isNullOrBlank()) {
+            pendingHandoffCode = null
+            showSetup(null)
+            showAuthErrorDialog(getString(R.string.auth_error_no_server))
+            return
+        }
+        val parsed = ServerTargetParser.parse(origin, null)
+        if (parsed !is ParseResult.Success) {
+            pendingHandoffCode = null
+            showSetup(origin)
+            showAuthErrorDialog(getString(R.string.auth_error_no_server))
+            return
+        }
+
+        hideError()
+        hideSetup()
+        val target = currentTarget
+        if (target != null && webView != null) {
+            // The library is already open. Verify the handoff before loading a
+            // clean home page so no signed-out or previous-account UI is shown.
+            exchangePendingHandoff(target)
+        } else {
+            connectTo(parsed.target)
+        }
+    }
+
+    private fun exchangePendingHandoff(target: ServerTarget) {
+        val code = pendingHandoffCode ?: return
+        if (authExchangeInFlight) return
+        authExchangeInFlight = true
+        authExchangeJob?.cancel()
+        hideError()
+        binding.loading.root.visibility = View.VISIBLE
+        binding.loading.loadingHost.text = target.hostPort
+
+        authExchangeJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                performHandoffExchange(target.origin, code)
             }
-            val handoff = uri.getQueryParameter("handoff")
-            if (!handoff.isNullOrBlank()) {
-                exchangeHandoffCode(handoff)
+            authExchangeInFlight = false
+            if (isFinishing || isDestroyed) return@launch
+
+            when (result) {
+                is HandoffExchangeResult.Success -> {
+                    pendingHandoffCode = null
+                    lastAuthEntryUrl = null
+                    storeSessionCookies(target.origin, result.cookies)
+                    currentTarget = target
+                    preferences.serverOrigin = target.origin
+                    supportActionBar?.subtitle = target.hostPort
+                    hideLoading()
+                    Toast.makeText(this@MainActivity, R.string.auth_success, Toast.LENGTH_SHORT).show()
+                    loadTargetPage(target)
+                }
+                is HandoffExchangeResult.Failure -> {
+                    // Keep a handoff only for failures that did not consume it
+                    // server-side (network/5xx). The server guarantees single use.
+                    if (!result.retryable) pendingHandoffCode = null
+                    hideLoading()
+                    showError(
+                        getString(R.string.auth_error_title),
+                        result.message,
+                        null,
+                        target
+                    )
+                }
             }
         }
     }
 
-    private fun exchangeHandoffCode(handoffCode: String) {
-        val serverOrigin = currentTarget?.origin ?: preferences.serverOrigin
-        if (serverOrigin.isNullOrBlank()) {
-            Toast.makeText(this, "Cannot complete sign-in: server URL not found", Toast.LENGTH_LONG).show()
-            return
-        }
+    private fun performHandoffExchange(
+        serverOrigin: String,
+        handoffCode: String
+    ): HandoffExchangeResult {
+        var connection: java.net.HttpURLConnection? = null
+        return try {
+            val url = java.net.URL("$serverOrigin/api/auth/handoff/exchange")
+            connection = url.openConnection() as java.net.HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("Cache-Control", "no-store")
+            connection.setRequestProperty(
+                "User-Agent",
+                "errorrTubeAndroid/${BuildConfig.VERSION_NAME}"
+            )
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 10_000
+            connection.doOutput = true
 
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val url = java.net.URL("$serverOrigin/api/auth/handoff/exchange")
-                val conn = url.openConnection() as java.net.HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.setRequestProperty("Accept", "application/json")
-                conn.connectTimeout = 10000
-                conn.readTimeout = 10000
-                conn.doOutput = true
+            val payload = JSONObject().put("handoffCode", handoffCode).toString()
+            connection.outputStream.use { output ->
+                output.write(payload.toByteArray(Charsets.UTF_8))
+            }
 
-                val payload = """{"handoffCode":"$handoffCode"}"""
-                conn.outputStream.use { os ->
-                    os.write(payload.toByteArray(Charsets.UTF_8))
-                }
-
-                val responseCode = conn.responseCode
-                if (responseCode == 200) {
-                    val cookieHeaders = conn.headerFields["Set-Cookie"] ?: conn.headerFields["set-cookie"]
-                    if (cookieHeaders != null) {
-                        val cookieManager = CookieManager.getInstance()
-                        for (cookie in cookieHeaders) {
-                            cookieManager.setCookie(serverOrigin, cookie)
-                        }
-                        cookieManager.flush()
-                    }
-
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "Signed in successfully", Toast.LENGTH_SHORT).show()
-                        webView?.reload()
-                    }
+            val statusCode = connection.responseCode
+            if (statusCode == 200) {
+                val cookies = readSetCookieHeaders(connection)
+                if (cookies.isEmpty()) {
+                    HandoffExchangeResult.Failure(
+                        message = getString(R.string.auth_error_no_cookie),
+                        retryable = true,
+                        statusCode = statusCode
+                    )
                 } else {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "Sign-in exchange failed ($responseCode)", Toast.LENGTH_LONG).show()
-                    }
+                    HandoffExchangeResult.Success(cookies)
                 }
-                conn.disconnect()
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Sign-in exchange network error: ${e.message}", Toast.LENGTH_LONG).show()
+            } else {
+                val message = when (statusCode) {
+                    400 -> getString(R.string.auth_error_expired)
+                    403 -> getString(R.string.auth_error_disabled)
+                    404 -> getString(R.string.auth_error_unsupported)
+                    in 500..599 -> getString(R.string.auth_error_server, statusCode)
+                    else -> getString(R.string.auth_error_http, statusCode)
+                }
+                HandoffExchangeResult.Failure(
+                    message = message,
+                    retryable = statusCode == 408 || statusCode == 429 || statusCode >= 500,
+                    statusCode = statusCode
+                )
+            }
+        } catch (_: UnknownHostException) {
+            HandoffExchangeResult.Failure(getString(R.string.auth_error_network), true)
+        } catch (_: ConnectException) {
+            HandoffExchangeResult.Failure(getString(R.string.auth_error_network), true)
+        } catch (_: SocketTimeoutException) {
+            HandoffExchangeResult.Failure(getString(R.string.auth_error_timeout), true)
+        } catch (_: SSLException) {
+            HandoffExchangeResult.Failure(getString(R.string.auth_error_tls), false)
+        } catch (_: Exception) {
+            HandoffExchangeResult.Failure(getString(R.string.auth_error_network), true)
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun readSetCookieHeaders(connection: java.net.HttpURLConnection): List<String> {
+        val cookies = mutableListOf<String>()
+        for ((name, values) in connection.headerFields) {
+            if (name.equals("Set-Cookie", ignoreCase = true) && values != null) {
+                cookies.addAll(values)
+            }
+        }
+        return cookies
+    }
+
+    private fun storeSessionCookies(origin: String, cookies: List<String>) {
+        val manager = CookieManager.getInstance()
+        for (cookie in cookies) {
+            manager.setCookie(origin, cookie)
+        }
+        manager.flush()
+    }
+
+    private fun showAuthErrorDialog(message: String) {
+        if (isFinishing || isDestroyed) return
+        val target = currentTarget ?: pendingTarget
+        val origin = target?.origin ?: preferences.serverOrigin
+        val retryUrl = lastAuthEntryUrl
+            ?: origin?.let { AndroidAuth.authEntryUrl(it, currentInviteCode()) }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(R.string.auth_error_title)
+            .setMessage(message)
+            .setNegativeButton(R.string.close, null)
+        if (!retryUrl.isNullOrBlank()) {
+            builder.setPositiveButton(R.string.auth_try_again) { _, _ ->
+                lastAuthEntryUrl = retryUrl
+                if (!openExternally(Uri.parse(retryUrl))) {
+                    showSetup(origin)
                 }
             }
         }
+        builder.show()
+    }
+
+    private fun currentInviteCode(): String? {
+        val current = webView?.url ?: return null
+        return try {
+            Uri.parse(current).getQueryParameter("invite")?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun refreshWebsiteAfterAuthFailure() {
+        val target = currentTarget ?: return
+        if (webView == null) return
+        hideError()
+        hideSetup()
+        binding.loading.root.visibility = View.VISIBLE
+        binding.loading.loadingHost.text = target.hostPort
+        mainFrameFailed = false
+        pageHadHttpError = false
+        awaitingPageLoad = true
+        removePageLoadTimeout()
+        ensureWebView()
+        resumeWebView()
+        webView?.loadUrl("${target.origin}/")
+    }
+
+    private fun abortAuthExchange() {
+        authExchangeJob?.cancel()
+        authExchangeJob = null
+        authExchangeInFlight = false
+        pendingHandoffCode = null
     }
 
     private fun setupViews() {
@@ -371,6 +547,23 @@ class MainActivity : AppCompatActivity() {
         // The setup screen pauses the existing WebView. Resume it before a new
         // load, otherwise a page loaded from Change server can sit paused past
         // the page-load timeout and never run the website's pairing effect.
+        resumeWebView()
+
+        // An OAuth return can arrive while the app is still connecting (for
+        // example after Android killed and restored the activity). Exchange
+        // before the first page load so the website opens authenticated.
+        if (pendingHandoffCode != null) {
+            exchangePendingHandoff(target)
+            return
+        }
+        loadTargetPage(target)
+    }
+
+    private fun loadTargetPage(target: ServerTarget) {
+        hideError()
+        binding.loading.root.visibility = View.VISIBLE
+        binding.loading.loadingHost.text = target.hostPort
+        ensureWebView()
         resumeWebView()
         mainFrameFailed = false
         pageHadHttpError = false
@@ -663,7 +856,15 @@ class MainActivity : AppCompatActivity() {
         if (popup.tag == true) return
         popup.tag = true
         popup.stopLoading()
-        openExternally(uri)
+        val preparedAuthUrl = AndroidAuth.prepareOAuthUrl(uri.toString())
+        if (preparedAuthUrl != null) {
+            if (uri.path.orEmpty() == "/api/auth/google") {
+                lastAuthEntryUrl = preparedAuthUrl
+            }
+            openExternally(Uri.parse(preparedAuthUrl))
+        } else {
+            openExternally(uri)
+        }
         popup.post { destroyPopup(popup) }
     }
 
@@ -756,17 +957,16 @@ class MainActivity : AppCompatActivity() {
         when (scheme) {
             "about" -> return false
             "http", "https" -> {
-                // Intercept Google OAuth entry: Google blocks authentication inside embedded WebViews.
-                // Always launch Google OAuth flow in external system browser with client=android handoff.
-                val host = uri.host?.lowercase(Locale.US).orEmpty()
-                val path = uri.path.orEmpty()
-                if (path.startsWith("/api/auth/google") || host == "accounts.google.com" || host.endsWith(".google.com")) {
-                    val authUri = if (path.startsWith("/api/auth/google") && uri.getQueryParameter("client") == null) {
-                        uri.buildUpon().appendQueryParameter("client", "android").build()
-                    } else {
-                        uri
+                // Intercept Google OAuth entry: Google blocks authentication
+                // inside embedded WebViews. Launch the server's auth entry in
+                // the system browser with client=android, preserving invite
+                // and every other query parameter.
+                val preparedAuthUrl = AndroidAuth.prepareOAuthUrl(uri.toString())
+                if (preparedAuthUrl != null) {
+                    if (uri.path.orEmpty() == "/api/auth/google") {
+                        lastAuthEntryUrl = preparedAuthUrl
                     }
-                    openExternally(authUri)
+                    openExternally(Uri.parse(preparedAuthUrl))
                     return true
                 }
 
@@ -962,6 +1162,7 @@ class MainActivity : AppCompatActivity() {
     private fun cancelConnection() {
         val failedOrigin = pendingTarget?.origin
         abortPendingConnection()
+        abortAuthExchange()
         if (!isSetupVisible && currentTarget == null) {
             showSetup(failedOrigin)
         }
@@ -981,6 +1182,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSetup(prefill: String?) {
         abortPendingConnection()
+        abortAuthExchange()
         isSetupVisible = true
         binding.toolbar.visibility = View.GONE
         binding.error.root.visibility = View.GONE
@@ -1247,7 +1449,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun forgetServer() {
         // This is an explicit local reset. Remove every cookie that belongs to
-        // the WebView profile, including the HttpOnly device cookie, then flush.
+        // the WebView profile, including the HttpOnly device/session cookie,
+        // then flush.
+        abortAuthExchange()
         CookieManager.getInstance().removeAllCookies {
             CookieManager.getInstance().flush()
         }
@@ -1361,6 +1565,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         connectGeneration++
         connectJob?.cancel()
+        authExchangeJob?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         customView?.let { binding.fullscreenContainer.removeView(it) }
         customView = null
@@ -1392,6 +1597,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private sealed class HandoffExchangeResult {
+        data class Success(val cookies: List<String>) : HandoffExchangeResult()
+        data class Failure(
+            val message: String,
+            val retryable: Boolean,
+            val statusCode: Int? = null
+        ) : HandoffExchangeResult()
     }
 
     private companion object {
