@@ -73,6 +73,11 @@ function runTests() {
     assert.notStrictEqual(mgr.validateSession(dev2.rawToken), null, 'Dev2 must remain valid!');
     assert.notStrictEqual(mgr.validateSession(dev3.rawToken), null, 'Dev3 must remain valid!');
 
+    // Revoke by session id (the identifier the Devices UI uses), scoped to account.
+    assert.strictEqual(mgr.revokeSessionById(acc2.id, dev2.sessionId), false, 'Another account cannot revoke this session');
+    assert.strictEqual(mgr.revokeSessionById(acc1.id, dev2.sessionId), true);
+    assert.strictEqual(mgr.validateSession(dev2.rawToken), null, 'Dev2 must now be invalid after session-id revocation');
+
     // 6. Revoking all sessions for Account 1 must NOT affect Account 2
     mgr.revokeAllSessionsForAccount(acc1.id);
     assert.strictEqual(mgr.validateSession(dev2.rawToken), null, 'Dev2 must now be invalid');

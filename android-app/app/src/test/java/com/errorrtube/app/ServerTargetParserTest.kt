@@ -90,6 +90,29 @@ class ServerTargetParserTest {
     }
 
     @Test
+    fun inviteLinkPreservesTheInviteQueryWithoutPersistingItInTheOrigin() {
+        val target = success("https://movies.example.com/?invite=inv_abc123")
+        assertEquals("https://movies.example.com", target.origin)
+        assertEquals("https://movies.example.com/?invite=inv_abc123", target.loadUrl)
+        assertFalse(target.isPairing)
+        assertFalse(target.origin.contains("invite"))
+    }
+
+    @Test
+    fun inviteLinkIsPreservedWhenItAlsoContainsAnAuthMessage() {
+        val target = success("https://movies.example.com/?auth=error&message=Invite%20expired&invite=inv_x")
+        assertEquals("https://movies.example.com", target.origin)
+        assertTrue(target.loadUrl.contains("invite=inv_x"))
+        assertTrue(target.loadUrl.contains("message=Invite%20expired"))
+    }
+
+    @Test
+    fun unrelatedQueryParametersAreNotLoadedForAPlainServerAddress() {
+        val target = success("https://movies.example.com/?utm_source=chat")
+        assertEquals("https://movies.example.com/", target.loadUrl)
+    }
+
+    @Test
     fun pairingLinkPreservesTheFragmentButNotInOrigin() {
         val target = success("http://192.168.1.20:5000/#pair=${"a".repeat(32)}&network=lan")
         assertEquals("http://192.168.1.20:5000", target.origin)

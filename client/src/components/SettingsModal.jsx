@@ -606,13 +606,14 @@ export default function SettingsModal() {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-neutral-200 truncate max-w-[200px]">
-                            {session.userAgent ? (
-                              session.userAgent.includes('errorrTubeAndroid') ? 'Android App' :
-                              session.userAgent.includes('Mobile') ? 'Mobile Browser' :
-                              session.userAgent.includes('Windows') ? 'Windows PC' :
-                              session.userAgent.includes('Mac') ? 'Mac' :
-                              session.userAgent.includes('Linux') ? 'Linux' : 'Web Browser'
-                            ) : 'Unknown Device'}
+                            {session.deviceType === 'android' ? 'Android App' :
+                              session.userAgent ? (
+                                session.userAgent.includes('errorrTubeAndroid') ? 'Android App' :
+                                session.userAgent.includes('Mobile') ? 'Mobile Browser' :
+                                session.userAgent.includes('Windows') ? 'Windows PC' :
+                                session.userAgent.includes('Mac') ? 'Mac' :
+                                session.userAgent.includes('Linux') ? 'Linux' : 'Web Browser'
+                              ) : 'Unknown Device'}
                           </span>
                           {session.isCurrent && (
                             <span className="text-[10px] bg-emerald-950/80 text-emerald-400 border border-emerald-800/40 px-1.5 py-0.2 rounded font-bold">
@@ -734,7 +735,7 @@ export default function SettingsModal() {
                       >
                         <div className="font-mono text-neutral-200">{inv.code}</div>
                         <div className="text-neutral-400">
-                          Uses: <span className="text-neutral-200">{inv.usedCount}/{inv.maxUses}</span>
+                          Uses: <span className="text-neutral-200">{inv.usesCount ?? inv.usedCount ?? 0}/{inv.maxUses}</span>
                         </div>
                         <button
                           type="button"

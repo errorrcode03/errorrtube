@@ -294,6 +294,19 @@ async function runAllTests() {
     await aliceClientDev2.get(`/api/auth/google/callback?code=alice_code&state=${dev2Auth.json.state}`);
     assert(aliceClientDev2.getCookies()['errorrtube_session']);
 
+    // Android cancellation must return through the app deep link, not the web page.
+    const cancelAuth = await aliceClientDev3.get('/api/auth/google?format=json&client=android');
+    const cancelCb = await aliceClientDev3.get(`/api/auth/google/callback?error=access_denied&state=${cancelAuth.json.state}`);
+    assert.strictEqual(cancelCb.statusCode, 302);
+    assert(
+      (cancelCb.headers['location'] || '').startsWith('errorrtube://auth/callback?error='),
+      `Expected Android cancellation deep link, got: ${cancelCb.headers['location']}`
+    );
+    assert(
+      decodeURIComponent(cancelCb.headers['location']).includes('Sign-in was cancelled'),
+      'Expected a clear cancellation message in the Android deep link'
+    );
+
     // Device 3 Login (Android flow via handoff)
     const dev3Auth = await aliceClientDev3.get('/api/auth/google?format=json&client=android');
     const dev3Cb = await aliceClientDev3.get(`/api/auth/google/callback?code=alice_code&state=${dev3Auth.json.state}`);
@@ -319,7 +332,34 @@ async function runAllTests() {
     const devListRes = await aliceClientDev1.get('/api/auth/devices');
     assert.strictEqual(devListRes.statusCode, 200);
     assert.strictEqual(devListRes.json.devices.length, 3, 'Alice should have exactly 3 active device sessions');
-    console.log('  ✓ Alice has 3 simultaneously active, distinct device sessions');
+    for (const device of devListRes.json.devices) {
+      assert(device.id && device.sessionId && device.deviceId, 'Device records must expose stable identifiers');
+      assert(device.deviceName, 'Device records must expose a display name');
+      assert(device.deviceType, 'Device records must expose a device type');
+      assert(device.lastSeenAt, 'Device records must expose lastSeenAt for the Devices UI');
+      assert.strictEqual(device.userAgent, device.deviceName, 'userAgent must be a UI-compatible alias of deviceName');
+    }
+    assert(
+      devListRes.json.devices.some(d => d.deviceType === 'android' && d.deviceName === 'Android App'),
+      'Android handoff session must be labeled as an Android App'
+    );
+
+    // Revoking by the session id shown in the Devices UI must work and only
+    // affect that one session.
+    const tempClient = createHttpClient(baseUrl);
+    const tempAuth = await tempClient.get('/api/auth/google?format=json&client=web');
+    await tempClient.get(`/api/auth/google/callback?code=alice_code&state=${tempAuth.json.state}`);
+    const tempSessionInfo = await tempClient.get('/api/session');
+    const tempSessionId = tempSessionInfo.json.sessionId;
+    assert(tempSessionId, 'Expected the temporary device to expose its session id');
+    const revokeOne = await aliceClientDev1.post('/api/auth/devices/revoke', { sessionId: tempSessionId });
+    assert.strictEqual(revokeOne.statusCode, 200);
+    assert.strictEqual(revokeOne.json.revoked, true, 'Session-id revocation must succeed');
+    const tempSession = await tempClient.get('/api/session');
+    assert.strictEqual(tempSession.json.isAuthenticated, false, 'Revoked device must be signed out');
+    const afterRevoke = await aliceClientDev1.get('/api/auth/devices');
+    assert.strictEqual(afterRevoke.json.devices.length, 3, 'Only the revoked session should be removed');
+    console.log('  ✓ Alice has 3 simultaneously active, distinct device sessions with working revocation');
 
     // -------------------------------------------------------------
     // Criterion 3: Logging out on one device does not sign out other devices

@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildGoogleAuthUrl,
+  getInviteCodeFromSearch,
+  normalizeInviteCode
+} from './oauth.js';
+
+test('invite query parameter is read and trimmed', () => {
+  assert.equal(getInviteCodeFromSearch('?invite=inv_abc123'), 'inv_abc123');
+  assert.equal(getInviteCodeFromSearch('?auth=success&invite=%20inv_abc123%20'), 'inv_abc123');
+  assert.equal(getInviteCodeFromSearch('?auth=success'), '');
+  assert.equal(getInviteCodeFromSearch(''), '');
+});
+
+test('invite code is forwarded to the server OAuth entry', () => {
+  const url = new URL(buildGoogleAuthUrl('https://movies.example.com', {
+    inviteCode: ' inv_abc123 '
+  }));
+  assert.equal(url.origin, 'https://movies.example.com');
+  assert.equal(url.pathname, '/api/auth/google');
+  assert.equal(url.searchParams.get('invite'), 'inv_abc123');
+});
+
+test('OAuth entry remains valid without an invite', () => {
+  const url = new URL(buildGoogleAuthUrl('http://192.168.1.20:5000'));
+  assert.equal(url.pathname, '/api/auth/google');
+  assert.equal(url.searchParams.has('invite'), false);
+});
+
+test('invite codes with URL-sensitive characters are encoded once', () => {
+  const url = new URL(buildGoogleAuthUrl('https://movies.example.com', {
+    inviteCode: 'invite with space&value'
+  }));
+  assert.equal(url.searchParams.get('invite'), 'invite with space&value');
+  assert.match(url.search, /invite=invite\+with\+space%26value/);
+});
+
+test('normalizeInviteCode only accepts strings', () => {
+  assert.equal(normalizeInviteCode('  inv_x  '), 'inv_x');
+  assert.equal(normalizeInviteCode(null), '');
+  assert.equal(normalizeInviteCode(undefined), '');
+  assert.equal(normalizeInviteCode(42), '');
+});

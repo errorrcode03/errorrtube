@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import axios from 'axios';
 import { getServerUrl, mergeWatchHistories } from '../utils/helpers';
 import safeStorage from '../utils/storage';
+import { buildGoogleAuthUrl, getInviteCodeFromSearch, normalizeInviteCode } from '../utils/oauth';
 
 const DEFAULT_TARGET_FOLDER_ID = import.meta.env?.VITE_DEFAULT_FOLDER_ID || '1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z';
 const DEFAULT_GOOGLE_CLIENT_ID = import.meta.env?.VITE_GOOGLE_CLIENT_ID || '';
@@ -426,8 +427,24 @@ export function DriveProvider({ children }) {
           setError(null);
           return { success: true, user: data.userEmail, isPaired: true };
         } else {
+          // Multi-user sign-out/session revocation must not leave another
+          // account's library, history, or favorites visible in this app.
           setUser(null);
+          setToken('');
+          setApiKey('');
+          setFiles([]);
+          setFolders([]);
+          setWatchHistory({});
+          setFavorites([]);
+          setActiveSessions([]);
+          setInvites([]);
+          setAccounts([]);
           safeStorage.removeItem('drivestream_user');
+          safeStorage.removeItem('drivestream_token');
+          safeStorage.removeItem('drivestream_token_time');
+          safeStorage.removeItem('drivestream_api_key');
+          safeStorage.removeItem('drivestream_history');
+          safeStorage.removeItem('drivestream_favorites');
           setServerOAuthSession(false);
           setIsPaired(false);
           setPairingState('unpaired');
@@ -932,12 +949,22 @@ export function DriveProvider({ children }) {
     loadContent();
   }, [loadContent]);
 
+  // Resolve an invite from the current URL first, then from the short-lived
+  // storage entry. This keeps the code available when the auth query string
+  // changes during navigation without putting it in app preferences.
+  const resolveInviteCode = useCallback(() => {
+    const fromUrl = getInviteCodeFromSearch(window.location.search);
+    if (fromUrl) return fromUrl;
+    return normalizeInviteCode(safeStorage.getItem('errorrtube_invite_code', ''));
+  }, []);
+
   // Handle invite parameter on page load
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const inviteParam = params.get('invite');
-    if (inviteParam) {
-      safeStorage.setItem('errorrtube_invite_code', inviteParam.trim());
+    const inviteParam = getInviteCodeFromSearch(window.location.search);
+    if (!inviteParam) return;
+    const previous = normalizeInviteCode(safeStorage.getItem('errorrtube_invite_code', ''));
+    safeStorage.setItem('errorrtube_invite_code', inviteParam);
+    if (previous !== inviteParam) {
       showToast('Invite code applied! Sign in with Google to create your account.', 'info');
     }
   }, [showToast]);
@@ -979,13 +1006,9 @@ export function DriveProvider({ children }) {
   const handleGoogleLogin = async () => {
     silentRenewalFailedRef.current = false;
     if (isMultiUser || !isLocalhost) {
-      const params = new URLSearchParams(window.location.search);
-      const inviteCode = params.get('invite') || safeStorage.getItem('errorrtube_invite_code', '');
-      const authUrl = new URL(`${getServerUrl()}/api/auth/google`);
-      if (inviteCode) {
-        authUrl.searchParams.set('invite', inviteCode);
-      }
-      window.location.assign(authUrl.toString());
+      window.location.assign(buildGoogleAuthUrl(getServerUrl(), {
+        inviteCode: resolveInviteCode()
+      }));
       return;
     }
 
@@ -1018,7 +1041,9 @@ export function DriveProvider({ children }) {
       setServerOAuthSession(false);
       safeStorage.removeItem('drivestream_token');
       safeStorage.removeItem('drivestream_token_time');
-      window.location.assign(`${getServerUrl()}/api/auth/google`);
+      window.location.assign(buildGoogleAuthUrl(getServerUrl(), {
+        inviteCode: resolveInviteCode()
+      }));
       return;
     }
 
@@ -1151,10 +1176,19 @@ export function DriveProvider({ children }) {
     setIsPaired(false);
     setFiles([]);
     setFolders([]);
+    setWatchHistory({});
+    setFavorites([]);
+    setActiveSessions([]);
+    setInvites([]);
+    setAccounts([]);
+    setIsSessionExpired(false);
     safeStorage.removeItem('drivestream_token');
     safeStorage.removeItem('drivestream_token_time');
     safeStorage.removeItem('drivestream_api_key');
     safeStorage.removeItem('drivestream_user');
+    safeStorage.removeItem('drivestream_history');
+    safeStorage.removeItem('drivestream_favorites');
+    safeStorage.removeItem('errorrtube_invite_code');
     silentRenewalFailedRef.current = true;
     try {
       const storedAdminToken = safeStorage.getItem('errorrtube_admin_token', '');

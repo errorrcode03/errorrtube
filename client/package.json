@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node --test src/utils/pairingState.test.js",
+    "test": "node --test src/utils/pairingState.test.js src/utils/oauth.test.js",
     "preview": "vite preview"
   },
   "dependencies": {
