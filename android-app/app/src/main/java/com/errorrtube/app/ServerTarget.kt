@@ -176,21 +176,13 @@ object ServerTargetParser {
             )
         }
 
-        // Multi-user invite links use /?invite=<code>. Keep that query so the
-        // website can store the code and forward it to /api/auth/google when
-        // the user signs in. The invite is not part of the persisted origin.
-        val loadUrl = buildString {
-            append(origin).append('/')
-            if (shouldPreserveQuery(rawQuery)) append('?').append(rawQuery)
-        }
-
         return ParseResult.Success(
             ServerTarget(
                 origin = origin,
                 host = host,
                 port = effectivePort,
                 isPairing = false,
-                loadUrl = loadUrl
+                loadUrl = "$origin/"
             )
         )
     }
@@ -273,16 +265,6 @@ object ServerTargetParser {
             .lowercase(Locale.US)
             .removeSuffix(".")
         return parseIpLiteral(host)?.isAnyLocalAddress == true
-    }
-
-    private fun shouldPreserveQuery(rawQuery: String?): Boolean {
-        if (rawQuery.isNullOrEmpty()) return false
-        for (part in rawQuery.split('&')) {
-            val equals = part.indexOf('=')
-            val key = decode(if (equals >= 0) part.substring(0, equals) else part)
-            if (key == "invite" || key == "auth" || key == "message") return true
-        }
-        return false
     }
 
     private fun findPair(raw: String?): String? {

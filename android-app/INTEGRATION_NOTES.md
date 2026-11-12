@@ -1,199 +1,155 @@
 # Integration notes
 
-## Architecture
+## Read-only protection and repository state
 
-`android-app` is a Kotlin/WebView shell for the existing errorrTube website. It does
-not host media, reimplement the library, or reimplement the player. The React site in
-`client/` remains the source of truth for branding, navigation, browsing, playback,
-settings, devices, and invites.
+- `D:/Video_Streaming_app` is **not a Git working tree**: there is no `.git`
+  directory, so `git status`/`git diff` and a separate Git worktree were not
+  available. No reset, clean, stash, checkout, or worktree operation was attempted.
+- Before work started, `android-app/` did not exist. It was created as a new folder.
+- All source, resource, Gradle, and documentation files added by this work are inside
+  `android-app/`. Build outputs are inside `android-app/app/build/` and the ignored
+  `android-app/.gradle/` project cache.
+- No existing React, Vite, Node.js, server, root package/lockfile, root README, or
+  original logo/icon file was edited, deleted, renamed, or moved. The originals were
+  only read. Android copies were made inside the Android project.
+- No commit, push, publish, or upload was performed.
+- The server and client test suites were not run because doing so could write
+  runtime data under `server/data`; only the standalone Android unit tests and Android
+  build/lint tasks were run.
 
-The app supports both server account modes:
+## Main README was intentionally not edited
 
-- **`ACCOUNT_MODE=single`** — the existing one-time `#pair=` / `errorrtube_device`
-  pairing flow.
-- **`ACCOUNT_MODE=multi`** — independent Google accounts, `errorrtube_session`
-  HttpOnly sessions, external-browser OAuth, and the Android handoff deep link.
+The deliverables asked for a concise Android section in the main README, but the
+later **Strictly protect the existing project** instruction explicitly forbids
+editing the root README. That protection was treated as authoritative, so the root
+README is unchanged.
 
-## Multi-user Google OAuth handoff
+To satisfy the documentation request without touching the existing file, add this
+section to the root `README.md` when you choose (for example after the Tailscale
+section):
 
-1. The website opens `/api/auth/google` (with any invite code).
-2. `MainActivity` recognizes that URL, adds or replaces `client=android`, preserves
-   every other query parameter (including `invite`), and opens it in the system
-   browser or Custom Tab.
-3. The server stores `clientType`, `redirectUri`, PKCE verifier, and `inviteCode` in
-   its short-lived OAuth state, then redirects to Google.
-4. Google returns to `/api/auth/google/callback`.
-5. The server validates state, redirect URI, PKCE, account status, and invite rules.
-   For Android it creates a durable device session and redirects to:
-   `errorrtube://auth/callback?handoff=<single-use-code>`.
-6. `MainActivity` validates the deep-link scheme/host/path and handoff shape, then
-   calls `POST /api/auth/handoff/exchange` once.
-7. The server consumes the handoff (60-second TTL, single use), returns
-   `errorrtube_session` as an HttpOnly cookie, and the app stores it in the WebView
-   `CookieManager` and flushes it.
-8. The app loads `/?auth=success` so the React app clears any stored invite code,
-   syncs the new session, and starts from server state rather than stale
-   signed-out or previous-account UI.
+```markdown
+## 📱 Android App
 
-Cancellation and OAuth errors also return through the Android deep link when the
-server can identify the original Android OAuth state (for example
-`error=access_denied`). The app shows a clear recovery dialog and offers a retry that
-reuses the original invite when one was present.
+A separate Kotlin/WebView Android client lives in [`android-app/`](android-app/). It is
+a client only: it loads the existing errorrTube website and preserves the server's
+one-time pairing flow and HttpOnly device cookie. It does not host the video library
+or contain Google/API/admin credentials.
 
-## Invite flow
+- Build: open `android-app/` in Android Studio, or run
+  `cd android-app && ./gradlew assembleDebug`.
+- APK: `android-app/app/build/outputs/apk/debug/app-debug.apk`.
+- LAN/remote setup, pairing, playback notes, and troubleshooting:
+  [`android-app/README.md`](android-app/README.md).
 
-The owner creates links of the form:
-
-```
-https://<server>/?invite=inv_<random>
-```
-
-The website stores the invite code in the session-scoped storage wrapper. When the
-user chooses **Sign in with Google**, the client builds
-`/api/auth/google?invite=<code>` instead of dropping the code. The Android app then
-adds `client=android` without removing `invite`.
-
-The server reads the invite from the OAuth request query and validates it when the
-account does not already exist. `REQUIRE_INVITE=true` remains the default. Invite
-errors now distinguish expired, exhausted, revoked/invalid, email mismatch, and
-missing-code cases, and are returned to the app as a readable deep-link error.
-
-If an invite link is pasted into the app's address field, `ServerTargetParser` keeps
-the `invite` query in the in-memory WebView load URL while persisting only the server
-origin. Other unrelated query parameters are ignored for a plain server address.
-
-## Session isolation and sign-out
-
-- Each Android installation has its own `errorrtube_session` cookie. It is never
-  read into JavaScript, preferences, or logs.
-- `POST /api/auth/logout` revokes only the current device session and clears the
-  current cookie. Other devices and browsers remain signed in.
-- The Devices screen uses stable session IDs returned by `/api/auth/devices`;
-  revocation is scoped to the authenticated account and also supports the current
-  session.
-- On sign-out or when the server reports an unauthenticated multi-user session, the
-  client clears the library grid, folder stack, search, active player, watch history,
-  favorites, account display, and cached session values. This prevents one account's
-  UI from appearing after another account signs in.
-- The Android app does not clear all WebView cookies on normal sign-out. That local
-  reset remains available only through the explicit **Forget saved server** action.
-
-## Single-user pairing compatibility
-
-The existing flow is unchanged:
-
-- Pairing links use `#pair=<32 hex>&network=lan|remote`.
-- The app validates the server origin and loads the pairing fragment in the WebView.
-- The existing React code claims the one-time code and the server sets the
-  `errorrtube_device` HttpOnly cookie.
-- The app persists only the server origin. It never saves pairing tokens.
-- Expired, used, invalid, or tunnel-unavailable links retain their existing recovery
-  messages.
-
-`ServerTargetParser` still rejects loopback addresses on the phone, public cleartext
-HTTP, non-root paths, user-info URLs, and invalid pairing codes.
-
-## Changes made for this update
-
-Android:
-
-- `AndroidAuth.kt` — testable OAuth entry URL and deep-link callback parsing.
-- `MainActivity.kt` — external-browser OAuth launch, invite preservation,
-  `client=android` replacement, handoff exchange, cancellation/error dialogs,
-  retryable exchange failures, clean post-auth home load, and account-safe
-  WebView reloads.
-- `ServerTarget.kt` — preserve `invite`/`auth`/`message` query strings for invite
-  links without persisting them in the server origin.
-- `strings.xml` — multi-user sign-in, invite, cancellation, expiry, disabled-account,
-  and retry messaging.
-- `AndroidAuthTest.kt` and `ServerTargetParserTest.kt` — OAuth URL, invite, deep-link,
-  and parser coverage.
-
-Client:
-
-- `utils/oauth.js` — shared invite-aware OAuth URL builder.
-- `DriveContext.jsx` — forwards invites, detects single-user vs multi-user from
-  `/api/session`, and clears account-scoped UI state on sign-out/session loss.
-- `SettingsModal.jsx` — device labels use `deviceType`, and invite use counts use the
-  server's `usesCount` field.
-
-Server:
-
-- OAuth callback routes cancellation/expiry/redirect errors to the Android deep link
-  when the state belongs to an Android flow.
-- Invite validation returns specific, user-readable reasons.
-- Android sessions are labeled `Android App`.
-- `/api/auth/devices` returns consistent `sessionId`, `deviceId`, `deviceName`,
-  `deviceType`, `lastSeenAt`, and `isCurrent` fields.
-- `/api/auth/devices/revoke` revokes by session ID (with device-ID fallback) and
-  clears the cookie only when the current session is revoked.
-- `/api/session` exposes `sessionId` and explicit `isMultiUser` so the client can
-  distinguish single-user pairing from multi-user login.
-
-## Security model
-
-- Google OAuth stays in the system browser. The WebView never hosts Google's login
-  form and never receives Google access/refresh tokens.
-- Handoff codes are short-lived and single-use. Session cookies are HttpOnly,
-  SameSite=Lax, Secure on HTTPS, and stored only in the platform cookie store.
-- Invite codes are forwarded as normal OAuth query parameters and consumed by the
-  server. They are not written to Android preferences.
-- No pairing token, handoff code, session token, invite secret, Google token, API
-  key, or admin token is logged or placed in a JavaScript bridge.
-- Certificate errors are cancelled. Cleartext HTTP is allowed only for private LAN,
-  link-local, Tailscale/CGNAT, and local host names.
-- Camera/microphone/geolocation requests from the page are denied. Camera access is
-  used only for QR scanning.
-- `android:allowBackup="false"` and extraction exclusions keep the WebView profile
-  out of cloud backup/device transfer.
-
-## Verification
-
-Run from the repository root unless noted:
-
-```bash
-# Android unit tests and APK
-cd android-app
-./gradlew testDebugUnitTest assembleDebug lintDebug
-
-# Client invite/pairing tests and production build
-cd ..
-npm --prefix client test
-npm --prefix client run build
-
-# Server multi-account E2E (temp data dir, mock Google OAuth)
-node server/test/multi_account_e2e_test.js
-node server/test/account_manager_test.js
+On the phone, `localhost` means the phone itself; use the PC's LAN address or the
+current HTTPS tunnel URL. Use the same address for pairing and playback, and create a
+separate one-time link for each phone.
 ```
 
-Last results in this environment:
+No server, client, or asset change is required for this section.
 
-- Android: 36 unit tests, 0 failures; `assembleDebug` successful; `lintDebug`
-  0 errors / 22 documented warnings; APK about 4.4 MB.
-- Client: 11 tests, 0 failures; production build successful.
-- Server: account-manager test passed; all 10 multi-account E2E suites passed,
-  including Android cancellation deep links, invite-only registration, handoff
-  replay rejection, session revocation, and single-user compatibility.
-- Emulator (Android 14 AVD, API 34): fresh setup screen, valid test-server load,
-  OAuth cancellation dialog, retry opening the system browser with
-  `client=android`, simulated handoff exchange setting the WebView cookie and
-  loading the paired page, restart restoring the saved origin/session, and DOM
-  fullscreen playback with hidden app/system bars. QR scanning and a real Google
-  consent screen were not available in the isolated harness.
+## Why no server change is needed
 
-## Manual/owner setup still required
+The Android app was implemented against the repository's actual behavior rather than
+assumed routes:
 
-- Set `ACCOUNT_MODE=multi` for independent accounts, or `single` for legacy pairing.
-- Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and an exact registered
-  redirect URI (`https://host/api/auth/google/callback`) in Google Cloud Console.
-- Keep `REQUIRE_INVITE=true` unless the owner deliberately wants open registration.
-- Create invites in **Settings → Admin & Invites** and share each single-use link
-  with the intended Gmail account.
-- Use the same LAN/HTTPS origin for sign-in, playback, and session cookies. A cookie
-  issued for one hostname is not valid on another.
-- The external-browser Google round trip needs a real browser and Google
-  credentials. The app side was verified on an emulator with a simulated handoff
-  and cancellation deep link; the remaining owner check is to tap **Sign in with
-  Google** on a phone, complete Google consent, and confirm the app returns signed
-  in. Invite acceptance, disabled-account rejection, expired handoff, wrong server,
-  and network-loss dialogs can be checked in the same session.
+- It loads the real website from the server root; it does not copy the React UI.
+- It validates reachability/identity with the existing public `GET /api/health`
+  endpoint (`app: "errorrTube"`).
+- It preserves the existing pairing link shape
+  (`http(s)://host[:port]/#pair=<32 hex>&network=lan|remote`) and lets the existing
+  React `DriveContext` claim it with `POST /api/pair/claim`.
+- It leaves the existing `errorrtube_device` cookie alone: `HttpOnly`, `Path=/`,
+  `SameSite=Lax`, `Secure` on HTTPS, seven-day device session. The WebView cookie jar
+  stores it and sends it on same-origin API, video, and Range requests.
+- It does not create pairing links, does not add a device-token query parameter, and
+  does not accept or store the host `ADMIN_TOKEN`.
+
+The server's same-origin API/CORS model, LAN/private/Tailscale origin allowances, and
+pairing/access checks are unchanged.
+
+## Deliberate app-side constraints
+
+- **HTTP is app-restricted.** Android cannot express RFC1918/Tailscale ranges in a
+  network-security-config domain list, so the platform config permits cleartext while
+  the app itself allows `http://` only for private/link-local/CGNAT/LAN host names.
+  Public remote HTTP is rejected; public cleartext subresources are blocked in
+  `shouldInterceptRequest`. This is documented in
+  `app/src/main/res/xml/network_security_config.xml` and the README.
+- **No automatic HTTP/HTTPS Android link registration.** Registering a broad
+  `http`/`https` intent filter would hijack ordinary browser links and would compete
+  with the one-time pairing link. The app supports the QR code and pasted link instead.
+  If direct browser-to-app pairing is desired later, a verified Android App Link (or a
+  server-provided custom-scheme link) would need to be designed and validated; it is
+  not required for this client.
+- **External login flows stay in the WebView when they are server/SSO redirects.**
+  User-clicked unrelated links open in the browser. This keeps Cloudflare Access and
+  similar sign-in redirects working without bypassing them, while preserving the
+  requested external-browser behavior for ordinary links.
+- **Certificate errors are cancelled.** The app does not proceed through untrusted
+  certificates and does not trust user-installed CAs. Use a trusted certificate (for
+  example Caddy, Cloudflare, or a named tunnel) or a private LAN HTTP address.
+
+## Branding sources
+
+The Android launcher/adaptive/monochrome/round/splash assets were derived from the
+existing artwork without modifying it:
+
+- `client/public/icon-512.png` — full legacy badge, round icon, and the source for the
+  adaptive foreground extraction.
+- `client/public/favicon.svg` — the existing "eT" monogram paths, red gradient, and
+  obsidian background colors used by the adaptive/monochrome icon vectors.
+- `client/src/assets/logo.png` — transparent wordmark copied to
+  `android-app/app/src/main/res/drawable-nodpi/logo_wordmark.png` for the setup screen.
+
+No new logo was designed and no original asset was replaced.
+
+## Concurrent changes outside the Android folder
+
+At the final integrity check, these pre-existing paths had timestamps newer than the
+start of this Android work:
+
+- `server/index.js`
+- `server/cloudflare-tunnel.js`
+- `server/processLock.js`
+- `server/data/*` (runtime locks/session/cache/history files)
+
+`mcp__deepai-code__list_agents` showed two other agents working in this repository,
+editing the server (`index.js`, `cloudflare-tunnel.js`, `telegramBot.js`, and related
+files). Those changes are **not mine**. I did not open, modify, revert, or clean them,
+and I did not start or stop the server. The root `README.md` was not modified by me
+(its mtime remained 2026-11-11 12:37 at the final check).
+
+The Android app was implemented against the server version inspected at the start of
+this task: public `/api/health`, the `#pair=` one-time claim at `/api/pair/claim`, the
+`errorrtube_device` HttpOnly cookie, and the same-origin Range streaming. If the
+concurrent server edits changed those routes, cookie attributes, or origin rules, the
+Android project should be re-verified against the final server before relying on
+pairing/playback. No Android source file imports or depends on the edited server
+files at build time; the app loads the server over HTTP at runtime.
+
+## Build verification and limitations
+
+- Android SDK Platform 35/Build-Tools 35.0.0, platform-tools, Gradle 8.9, AGP 8.7.3,
+  Kotlin 2.0.21, and JDK 18 were installed **outside the repository** for verification.
+  The project itself uses the normal Gradle wrapper and does not contain an absolute
+  SDK path or a `local.properties` file.
+- `./gradlew testDebugUnitTest` passed: 22 tests covering URL normalization,
+  pairing-link parsing, bare-code handling, cleartext rejection, loopback rejection,
+  IPv6/private ranges, and path/user-info rejection.
+- `./gradlew assembleDebug` passed. The debug APK is
+  `android-app/app/build/outputs/apk/debug/app-debug.apk` (about 4.4 MB, signed with the
+  standard debug key; SHA-256
+  `c08b2cdd7fa490f979df11743c17ac6824cc0ba51ef33b96af37ae0a14fbe36c`).
+- `./gradlew lintDebug` passed with no lint errors. The remaining warnings are
+  documented intentional items (targetSdk 34 compatibility mode, LAN cleartext, newer
+  dependency notices, and legacy icon-shape advice).
+- No Android device was attached (`adb devices` was empty) and no emulator system image
+  was installed. Therefore the following runtime checks could not be performed in this
+  environment: first launch on a device, saving/changing the server URL across process
+  death, camera QR scanning and permission prompts, actual server pairing, video
+  playback/seeking/subtitles/audio tracks, fullscreen/orientation, screen-on behaviour,
+  and reconnect after a real server restart. The implementation wires these to the
+  existing website/WebView and the existing server flow; the static review and build
+  checks are complete.

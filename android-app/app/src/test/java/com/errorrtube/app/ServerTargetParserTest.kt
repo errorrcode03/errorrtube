@@ -90,29 +90,6 @@ class ServerTargetParserTest {
     }
 
     @Test
-    fun inviteLinkPreservesTheInviteQueryWithoutPersistingItInTheOrigin() {
-        val target = success("https://movies.example.com/?invite=inv_abc123")
-        assertEquals("https://movies.example.com", target.origin)
-        assertEquals("https://movies.example.com/?invite=inv_abc123", target.loadUrl)
-        assertFalse(target.isPairing)
-        assertFalse(target.origin.contains("invite"))
-    }
-
-    @Test
-    fun inviteLinkIsPreservedWhenItAlsoContainsAnAuthMessage() {
-        val target = success("https://movies.example.com/?auth=error&message=Invite%20expired&invite=inv_x")
-        assertEquals("https://movies.example.com", target.origin)
-        assertTrue(target.loadUrl.contains("invite=inv_x"))
-        assertTrue(target.loadUrl.contains("message=Invite%20expired"))
-    }
-
-    @Test
-    fun unrelatedQueryParametersAreNotLoadedForAPlainServerAddress() {
-        val target = success("https://movies.example.com/?utm_source=chat")
-        assertEquals("https://movies.example.com/", target.loadUrl)
-    }
-
-    @Test
     fun pairingLinkPreservesTheFragmentButNotInOrigin() {
         val target = success("http://192.168.1.20:5000/#pair=${"a".repeat(32)}&network=lan")
         assertEquals("http://192.168.1.20:5000", target.origin)
@@ -152,6 +129,78 @@ class ServerTargetParserTest {
         val target = success("https://tunnel.example.com/?pair=${"b".repeat(32)}&network=remote")
         assertTrue(target.isPairing)
         assertTrue(target.loadUrl.contains("pair=${"b".repeat(32)}"))
+    }
+
+    @Test
+    fun remoteCloudflarePairingLinkKeepsTheTunnelHostname() {
+        val code = "f".repeat(32)
+        val target = success("https://current-tunnel.trycloudflare.com/#pair=$code&network=remote")
+        assertEquals("https://current-tunnel.trycloudflare.com", target.origin)
+        assertEquals("current-tunnel.trycloudflare.com", target.host)
+        assertEquals(443, target.port)
+        assertTrue(target.isPairing)
+        assertEquals("https://current-tunnel.trycloudflare.com/#pair=$code&network=remote", target.loadUrl)
+
+        val fresh = target.freshPairingLoadUrl(4242L)
+        assertEquals(
+            "https://current-tunnel.trycloudflare.com/?__rt_pair_refresh=4242#pair=$code&network=remote",
+            fresh
+        )
+        assertTrue(fresh.startsWith("https://current-tunnel.trycloudflare.com/"))
+    }
+
+    @Test
+    fun newRemotePairingLinkDoesNotFallBackToASavedLanOrigin() {
+        val code = "1".repeat(32)
+        val target = success(
+            "https://new-current-tunnel.trycloudflare.com/#pair=$code&network=remote",
+            "http://192.168.1.20:5000"
+        )
+        assertEquals("https://new-current-tunnel.trycloudflare.com", target.origin)
+        assertTrue(target.loadUrl.startsWith("https://new-current-tunnel.trycloudflare.com/"))
+        assertFalse(target.loadUrl.contains("192.168.1.20"))
+    }
+
+    @Test
+    fun cloudflarePairingLinksRequireHttps() {
+        assertEquals(
+            ParseError.CLEARTEXT,
+            failure("http://current-tunnel.trycloudflare.com/#pair=22222222222222222222222222222222&network=remote")
+        )
+    }
+
+    @Test
+    fun pairingLinkWithMixedQueryAndFragmentKeepsTheRemoteHostAndCode() {
+        val code = "3".repeat(32)
+        val target = success("https://tunnel.example.com/?network=remote#pair=$code")
+        assertEquals("https://tunnel.example.com", target.origin)
+        assertEquals("https://tunnel.example.com/?network=remote#pair=$code", target.loadUrl)
+        val fresh = target.freshPairingLoadUrl(7L)
+        assertEquals(
+            "https://tunnel.example.com/?network=remote&__rt_pair_refresh=7#pair=$code",
+            fresh
+        )
+    }
+
+    @Test
+    fun localhostPairingLinkIsStillRejectedWithGuidance() {
+        assertEquals(
+            ParseError.LOOPBACK,
+            failure("http://localhost:5000/#pair=44444444444444444444444444444444&network=lan")
+        )
+        assertEquals(
+            ParseError.LOOPBACK,
+            failure("http://127.0.0.1:5000/?pair=55555555555555555555555555555555&network=lan")
+        )
+    }
+
+    @Test
+    fun barePairCodeOnSavedRemoteOriginKeepsTheTunnelHostname() {
+        val code = "6".repeat(32)
+        val target = success(code, "https://saved-tunnel.trycloudflare.com")
+        assertEquals("https://saved-tunnel.trycloudflare.com", target.origin)
+        assertEquals("https://saved-tunnel.trycloudflare.com/#pair=$code&network=remote", target.loadUrl)
+        assertTrue(target.freshPairingLoadUrl(1L).startsWith("https://saved-tunnel.trycloudflare.com/"))
     }
 
     @Test

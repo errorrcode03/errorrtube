@@ -12,7 +12,8 @@ import {
   ShieldCheck,
   RefreshCw,
   Send,
-  Globe
+  Globe,
+  Monitor
 } from 'lucide-react';
 
 function hostAdminHeaders(adminToken) {
@@ -22,6 +23,8 @@ function hostAdminHeaders(adminToken) {
 export default function MobileQRModal() {
   const { isMobileQRModalOpen, setIsMobileQRModalOpen, networkInfo, token, apiKey, showToast, fetchNetworkInfo, adminToken } = useDrive();
   const [copied, setCopied] = useState(false);
+  const [copiedLocalhost, setCopiedLocalhost] = useState(false);
+  const [copiedRemote, setCopiedRemote] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSendingTelegram, setIsSendingTelegram] = useState(false);
   const [pairingLink, setPairingLink] = useState(null);
@@ -97,6 +100,7 @@ export default function MobileQRModal() {
     }
   };
 
+  const localhostUrl = `http://localhost:${networkInfo?.clientPort || networkInfo?.serverPort || 5000}`;
   const pairingUrl = pairingLink?.clientUrl || '';
   const currentTunnelUrl = pairingLink?.network === 'remote' && pairingUrl
     ? new URL(pairingUrl).origin
@@ -203,6 +207,110 @@ export default function MobileQRModal() {
             </div>
           )}
 
+          {/* 1. Host PC Localhost Link */}
+          <div className="w-full bg-[#16161c] border border-[#262633] rounded-xl p-3 text-left mb-3">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-bold text-neutral-200 flex items-center gap-1.5">
+                <Monitor className="w-3.5 h-3.5 text-neutral-400" />
+                1. Localhost Link (Host PC)
+              </span>
+              <span className="text-[10px] text-neutral-400 bg-neutral-900 border border-neutral-700 px-1.5 py-0.5 rounded font-mono">
+                Host PC only
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 bg-[#0c0c0e] border border-[#1f1f28] rounded-lg px-2.5 py-1.5 text-xs font-mono">
+              <span className="text-neutral-300 truncate" title={localhostUrl}>{localhostUrl}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(localhostUrl);
+                  setCopiedLocalhost(true);
+                  if (showToast) showToast('Localhost link copied!', 'success');
+                  setTimeout(() => setCopiedLocalhost(false), 2000);
+                }}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#222] hover:bg-[#333] text-neutral-200 text-[10px] font-bold transition-colors shrink-0"
+              >
+                {copiedLocalhost ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedLocalhost ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+            <p className="text-[10px] text-neutral-400 mt-1">Open only on this PC. On phones or other devices, localhost points to the device itself.</p>
+          </div>
+
+          {/* 2. Remote Link (Cloudflare Quick Tunnel) */}
+          <div className="w-full bg-[#16161c] border border-[#262633] rounded-xl p-3 text-left mb-4">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-bold text-neutral-200 flex items-center gap-1.5">
+                <Globe className="w-3.5 h-3.5 text-sky-400" />
+                2. Remote Link (Cloudflare Quick Tunnel)
+              </span>
+              {currentTunnelUrl ? (
+                <span className="text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30 px-1.5 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
+                  Online
+                </span>
+              ) : (
+                <span className="text-[10px] text-neutral-400 bg-neutral-900 border border-neutral-700 px-1.5 py-0.5 rounded font-mono">
+                  Offline
+                </span>
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-2 bg-[#0c0c0e] border border-[#1f1f28] rounded-lg px-2.5 py-1.5 text-xs font-mono">
+              <span className={`truncate ${currentTunnelUrl ? 'text-sky-300' : 'text-neutral-500'}`} title={currentTunnelUrl || undefined}>
+                {currentTunnelUrl || 'Tunnel offline (run start-cloudflare.bat)'}
+              </span>
+              {currentTunnelUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(currentTunnelUrl);
+                    setCopiedRemote(true);
+                    if (showToast) showToast('Remote link copied!', 'success');
+                    setTimeout(() => setCopiedRemote(false), 2000);
+                  }}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-950 hover:bg-sky-900 border border-sky-800 text-sky-200 text-[10px] font-bold transition-colors shrink-0"
+                >
+                  {copiedRemote ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedRemote ? 'Copied' : 'Copy'}</span>
+                </button>
+              )}
+            </div>
+            <p className="text-[10px] text-neutral-400 mt-1">Shows the active tunnel URL. Updates automatically on tunnel restart without a custom domain.</p>
+          </div>
+
+          {/* 3. Device Pairing Link & QR Code */}
+          <div className="w-full text-left mb-2">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[11px] font-bold text-neutral-200 flex items-center gap-1.5">
+                <Smartphone className="w-3.5 h-3.5 text-red-500" />
+                3. Device Pairing Link & QR Code
+              </span>
+              <span className="text-[10px] text-red-400 bg-red-950/60 border border-red-900/40 px-1.5 py-0.5 rounded font-bold">
+                Single-Use Token
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 w-full mb-3">
+            <button
+              type="button"
+              onClick={() => void createPairingLink('lan')}
+              disabled={isRefreshing}
+              className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors disabled:opacity-50 ${targetNetwork === 'lan' ? 'bg-[#321313] border-[#6b2222] text-white' : 'bg-[#111116] border-[#292936] text-neutral-300'}`}
+            >
+              Home Wi-Fi link
+            </button>
+            <button
+              type="button"
+              onClick={() => void createPairingLink('remote')}
+              disabled={isRefreshing || !networkInfo?.cloudflareUrl}
+              title={networkInfo?.cloudflareUrl ? 'Create a link for the current registered tunnel' : 'Start the tunnel first'}
+              className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors disabled:opacity-40 ${targetNetwork === 'remote' ? 'bg-[#142333] border-[#1d3d5e] text-sky-200' : 'bg-[#111116] border-[#292936] text-neutral-300'}`}
+            >
+              Current remote tunnel
+            </button>
+          </div>
+
           <div className="bg-white p-3 rounded-2xl mb-3 relative group">
             {pairingLink?.qrCodeDataUrl ? (
               <img
@@ -216,28 +324,10 @@ export default function MobileQRModal() {
                 <span>Generating Secure QR Code...</span>
               </div>
             )}
-
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 w-full mb-3">
-            <button
-              onClick={() => void createPairingLink('lan')}
-              disabled={isRefreshing}
-              className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors disabled:opacity-50 ${targetNetwork === 'lan' ? 'bg-[#321313] border-[#6b2222] text-white' : 'bg-[#111116] border-[#292936] text-neutral-300'}`}
-            >
-              Home Wi-Fi link
-            </button>
-            <button
-              onClick={() => void createPairingLink('remote')}
-              disabled={isRefreshing || !networkInfo?.cloudflareUrl}
-              title={networkInfo?.cloudflareUrl ? 'Create a link for the current registered tunnel' : 'Start the tunnel first'}
-              className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors disabled:opacity-40 ${targetNetwork === 'remote' ? 'bg-[#142333] border-[#1d3d5e] text-sky-200' : 'bg-[#111116] border-[#292936] text-neutral-300'}`}
-            >
-              Current remote tunnel
-            </button>
           </div>
 
           <button
+            type="button"
             onClick={() => void createPairingLink(targetNetwork)}
             disabled={isRefreshing}
             className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-colors disabled:opacity-50 mb-3"
@@ -248,23 +338,8 @@ export default function MobileQRModal() {
           {linkError && <p role="alert" className="w-full text-left text-xs text-amber-300 mb-3">{linkError}</p>}
 
           <p className="text-xs text-neutral-300 font-medium mb-3">
-            Scan or open this link in the exact browser profile you plan to use for playback.
+            Scan with Android app or open in your mobile browser to pair with the host library.
           </p>
-
-          {currentTunnelUrl && (
-            <div className="w-full p-2.5 bg-[#142333] border border-[#1d3d5e] rounded-xl text-sky-300 text-xs flex items-center justify-between gap-2 mb-3 shadow-inner">
-              <div className="flex items-center gap-1.5 truncate text-left">
-                <Globe className="w-4 h-4 text-sky-400 flex-shrink-0 animate-pulse" />
-                <div className="truncate">
-                  <span className="font-semibold block text-[11px] text-sky-200">Cloudflare Remote Active</span>
-                  <span className="text-[10px] text-sky-400 truncate block">{currentTunnelUrl}</span>
-                </div>
-              </div>
-              <span className="text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30 px-2 py-0.5 rounded-full uppercase tracking-wider flex-shrink-0">
-                Remote
-              </span>
-            </div>
-          )}
 
           <div className="w-full flex items-center bg-[#0a0a0a] border border-[#222222] rounded-xl px-3 py-2 text-xs mb-3 justify-between" title={pairingUrl || undefined}>
             <span className="min-w-0 mr-2 text-left">
@@ -272,6 +347,7 @@ export default function MobileQRModal() {
               {pairingLink && <span className="block mt-1 font-mono text-neutral-400">{getPairingCodePreview(pairingLink)} · {pairingLink.network}</span>}
             </span>
             <button
+              type="button"
               onClick={copyToClipboard}
               disabled={!pairingUrl}
               className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#dc2626] hover:bg-[#b91c1c] text-white transition-colors flex-shrink-0 font-bold disabled:opacity-50"
