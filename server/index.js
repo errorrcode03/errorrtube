@@ -1394,8 +1394,8 @@ app.get('/api/auth/google', (req, res, next) => {
   authUrl.searchParams.append('access_type', 'offline');
   authUrl.searchParams.append('prompt', 'consent');
   authUrl.searchParams.append('state', state);
-  authUrl.searchParams.append('code_challenge', pkce.codeChallenge);
-  authUrl.searchParams.append('code_challenge_method', pkce.codeChallengeMethod);
+  authUrl.searchParams.append('code_challenge', pkce.codeChallenge || pkce.challenge);
+  authUrl.searchParams.append('code_challenge_method', pkce.codeChallengeMethod || 'S256');
 
   if (req.query.format === 'json') {
     return res.json({ url: authUrl.toString(), state });

@@ -30,6 +30,7 @@ function runTests() {
     assert(pkce.verifier && pkce.challenge, 'PKCE pair must contain verifier and challenge');
     assert.strictEqual(typeof pkce.verifier, 'string');
     assert.strictEqual(typeof pkce.challenge, 'string');
+    assert.strictEqual(pkce.codeChallengeMethod, 'S256');
 
     // 4. Token hashing
     const hash1 = cryptoUtils.hashToken('session_token_123');
