@@ -136,22 +136,24 @@ export default function Navbar() {
             <Search className="w-4 h-4" />
           </button>
 
-          {/* Mobile Phone Sync Action */}
-          <button
-            type="button"
-            onClick={() => setIsMobileQRModalOpen(true)}
-            title="Scan QR to stream on phone over local Wi-Fi"
-            aria-label="Scan QR to stream on mobile"
-            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-[#101015] hover:bg-[#15151c] border border-[#22222d] hover:border-[#30303e] text-xs font-semibold text-neutral-300 hover:text-white transition-all shadow-sm"
-          >
-            <Smartphone className="w-3.5 h-3.5 text-red-500" />
-            <span className="hidden sm:inline">Phone Sync</span>
-            {networkInfo?.ip && (
-              <span className="hidden md:inline text-[10px] text-red-400 bg-red-950/50 border border-red-900/40 px-1.5 py-0.2 rounded font-mono">
-                LAN
-              </span>
-            )}
-          </button>
+          {/* Mobile Phone Sync Action - Shown on desktop/host */}
+          {(isLocalhost || !isMultiUser) && (
+            <button
+              type="button"
+              onClick={() => setIsMobileQRModalOpen(true)}
+              title="Scan QR to stream on phone over local Wi-Fi"
+              aria-label="Scan QR to stream on mobile"
+              className="hidden sm:flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-[#101015] hover:bg-[#15151c] border border-[#22222d] hover:border-[#30303e] text-xs font-semibold text-neutral-300 hover:text-white transition-all shadow-sm"
+            >
+              <Smartphone className="w-3.5 h-3.5 text-red-500" />
+              <span>Phone Sync</span>
+              {networkInfo?.ip && (
+                <span className="hidden md:inline text-[10px] text-red-400 bg-red-950/50 border border-red-900/40 px-1.5 py-0.2 rounded font-mono">
+                  LAN
+                </span>
+              )}
+            </button>
+          )}
 
           {/* User Account / Auth Status Button */}
           {hasGoogleConnection ? (
@@ -190,7 +192,7 @@ export default function Navbar() {
               type="button"
               onClick={handleGoogleLogin}
               title="Click to reconnect your Google Drive session"
-              className="flex items-center gap-1.5 px-3.5 py-1.5 sm:py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-all shadow-md shadow-red-950/40 hover:scale-[1.02] active:scale-[0.98]"
+              className="flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-all shadow-md shadow-red-950/40 hover:scale-[1.02] active:scale-[0.98] shrink-0"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>Reconnect</span>
@@ -221,10 +223,11 @@ export default function Navbar() {
             <button
               type="button"
               onClick={handleGoogleLogin}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 sm:py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-all shadow-md shadow-red-950/40 hover:scale-[1.02] active:scale-[0.98]"
+              className="flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-all shadow-md shadow-red-950/40 hover:scale-[1.02] active:scale-[0.98] shrink-0"
             >
               <LogIn className="w-3.5 h-3.5" />
-              <span>{isMultiUser ? 'Sign in with Google' : (isLocalhost ? 'Connect Drive' : 'Sync PC')}</span>
+              <span className="hidden sm:inline">{isMultiUser ? 'Sign in with Google' : (isLocalhost ? 'Connect Drive' : 'Sync PC')}</span>
+              <span className="sm:hidden">{isMultiUser ? 'Sign In' : (isLocalhost ? 'Connect' : 'Sync')}</span>
             </button>
           )}
 

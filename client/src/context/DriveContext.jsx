@@ -25,7 +25,9 @@ export function DriveProvider({ children }) {
     return safeStorage.getJSON('drivestream_user', null, (v) => v && typeof v === 'object' && !Array.isArray(v) && (typeof v.email === 'string' || typeof v.name === 'string'));
   });
 
-  const [isMultiUser, setIsMultiUser] = useState(false);
+  const [isMultiUser, setIsMultiUser] = useState(() => {
+    return safeStorage.getJSON('drivestream_multiuser', true, (v) => typeof v === 'boolean');
+  });
   const [userRole, setUserRole] = useState('');
   const [activeSessions, setActiveSessions] = useState([]);
   const [invites, setInvites] = useState([]);
@@ -965,7 +967,7 @@ export function DriveProvider({ children }) {
   // Google OAuth Login Handler
   const handleGoogleLogin = async () => {
     silentRenewalFailedRef.current = false;
-    if (isMultiUser) {
+    if (isMultiUser || !isLocalhost) {
       window.location.assign(`${getServerUrl()}/api/auth/google`);
       return;
     }

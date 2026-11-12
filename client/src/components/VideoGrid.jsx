@@ -183,7 +183,9 @@ export default function VideoGrid({ onPlayVideo }) {
     sortBy,
     setSortBy,
     sortItems,
-    showToast
+    showToast,
+    isMultiUser,
+    user
   } = useDrive();
 
   const [activeTab, setActiveTab] = useState('all');
@@ -362,8 +364,8 @@ export default function VideoGrid({ onPlayVideo }) {
         </div>
       </div>
 
-      {/* Keep connection, claim, and recovery states distinct on remote browsers. */}
-      {!isLocalhost && !isPaired && !loading && (
+      {/* Legacy Host-Pairing Notice (Only shown in single-user mode for un-paired remote browsers) */}
+      {!isMultiUser && !isLocalhost && !isPaired && !loading && (
         <section role={pairingState === 'claiming' || pairingState === 'checking' ? 'status' : 'alert'} aria-live="polite" className="bg-[#160d0d] border border-red-800/50 rounded-3xl p-6 text-center max-w-xl mx-auto my-6 shadow-2xl">
           <div className="w-12 h-12 rounded-2xl bg-red-950/70 border border-red-800/50 text-red-400 flex items-center justify-center mx-auto mb-3">
             {pairingState === 'claiming' || pairingState === 'checking'
@@ -373,21 +375,25 @@ export default function VideoGrid({ onPlayVideo }) {
           <h2 className="text-base sm:text-lg font-bold text-white mb-1.5">{pairingNotice.title}</h2>
           <p className="text-xs sm:text-sm text-neutral-300 leading-relaxed">{pairingNotice.message}</p>
           {!pairingNotice.busy && !['server-unreachable', 'tunnel-unavailable'].includes(pairingState) && (
-            <p className="text-[11px] text-neutral-400 mt-3">The unused link stays valid only while the host server remains running. After pairing, this browser’s device session lasts 7 days. For remote use, open the current tunnel URL; a named tunnel or domain provides a stable address.</p>
+            <p className="text-[11px] text-neutral-400 mt-3">The unused link stays valid only while the host server remains running. After pairing, this browser’s device session lasts 7 days.</p>
           )}
         </section>
       )}
 
-      {/* Disconnected Drive State */}
-      {!isDriveConnected && !networkInfo?.hasSession && !loading && !hasAnyItems && (
+      {/* Disconnected Drive / Sign-In State */}
+      {(!isDriveConnected || (isMultiUser && !user)) && !loading && !hasAnyItems && (
         <section aria-label="Connect Google Drive" className="bg-[#0f0f14] border border-[#242432] rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
           <div className="w-14 h-14 rounded-2xl bg-red-950/60 border border-red-800/40 text-red-400 flex items-center justify-center mx-auto mb-4">
             <HardDrive className="w-7 h-7" />
           </div>
           <h2 className="text-lg sm:text-xl font-bold text-white mb-2">
-            {isLocalhost ? 'Connect Your Personal Drive' : 'Sync Phone with PC Library'}
+            {isMultiUser ? 'Sign In to errorrTube' : (isLocalhost ? 'Connect Your Personal Drive' : 'Sync Phone with PC Library')}
           </h2>
-          {isLocalhost ? (
+          {isMultiUser ? (
+            <p className="text-xs sm:text-sm text-neutral-400 mb-6 leading-relaxed">
+              Sign into errorrTube with your Google Account to stream your personal Google Drive video library directly to this device with high fidelity.
+            </p>
+          ) : isLocalhost ? (
             <p className="text-xs sm:text-sm text-neutral-400 mb-6 leading-relaxed">
               Connect your Google Drive to stream your private movie and video library directly over local Wi-Fi with high fidelity and zero cloud fees.
             </p>
@@ -408,14 +414,14 @@ export default function VideoGrid({ onPlayVideo }) {
             </div>
           )}
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3 mt-4">
-            {isLocalhost ? (
+            {(isMultiUser || isLocalhost) ? (
               <button
                 type="button"
                 onClick={handleGoogleLogin}
                 className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-950/40 cursor-pointer"
               >
                 <LogIn className="w-4 h-4" />
-                <span>Connect with Google</span>
+                <span>Sign in with Google</span>
               </button>
             ) : (
               <button
@@ -458,7 +464,7 @@ export default function VideoGrid({ onPlayVideo }) {
             Google access tokens expire after 1 hour for security. Click below to refresh your connection and resume instant playback.
           </p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
-            {isLocalhost ? (
+            {(isMultiUser || isLocalhost) ? (
               <button
                 type="button"
                 onClick={handleGoogleLogin}
@@ -559,17 +565,23 @@ export default function VideoGrid({ onPlayVideo }) {
       {!loading && !hasAnyItems && (
         <div className="text-center py-16 px-4">
           <div className="w-16 h-16 rounded-2xl bg-[#101015] text-neutral-500 flex items-center justify-center mx-auto mb-4 border border-[#20202c]">
-            {searchQuery ? <SearchX className="w-8 h-8" /> : <Film className="w-8 h-8" />}
+            {searchQuery ? <SearchX className="w-8 h-8" /> : (isMultiUser && !user) ? <LogIn className="w-8 h-8 text-red-500" /> : <Film className="w-8 h-8" />}
           </div>
           <h3 className="text-base font-semibold text-neutral-200 mb-1">
-            {searchQuery ? `No files matching "${searchQuery}"` : 'This directory has no video files'}
+            {searchQuery
+              ? `No files matching "${searchQuery}"`
+              : (isMultiUser && !user)
+                ? 'Sign in to access your video library'
+                : 'This directory has no video files'}
           </h3>
           <p className="text-xs text-neutral-400 max-w-sm mx-auto mb-4">
             {searchQuery
               ? 'Try searching with a different keyword, or clear the search input to view all files.'
-              : 'Add videos (.mp4, .mkv, .webm, .mov) or subdirectories to your Google Drive folder.'}
+              : (isMultiUser && !user)
+                ? 'Connect your personal Google account to start streaming your private Google Drive videos.'
+                : 'Add videos (.mp4, .mkv, .webm, .mov) or subdirectories to your Google Drive folder.'}
           </p>
-          {searchQuery && (
+          {searchQuery ? (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
@@ -577,7 +589,16 @@ export default function VideoGrid({ onPlayVideo }) {
             >
               Clear Search
             </button>
-          )}
+          ) : (isMultiUser && !user) ? (
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              className="px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-lg shadow-red-950/40 transition-all cursor-pointer"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>Sign in with Google</span>
+            </button>
+          ) : null}
         </div>
       )}
 

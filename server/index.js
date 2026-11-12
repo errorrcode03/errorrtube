@@ -80,7 +80,7 @@ const accountManager = new AccountManager({
   tokenEncryptionKey: process.env.TOKEN_ENCRYPTION_KEY
 });
 
-const isMultiUserMode = () => (process.env.ACCOUNT_MODE || 'single').toLowerCase() === 'multi';
+const isMultiUserMode = () => (process.env.ACCOUNT_MODE || 'multi').toLowerCase() !== 'single';
 
 function sanitizeForLog(str) {
   if (typeof str !== 'string') return str;
@@ -1336,6 +1336,15 @@ function getGoogleRedirectUri(req) {
   const host = rawHost.startsWith('127.0.0.1') ? rawHost.replace('127.0.0.1', 'localhost') : rawHost;
   if (isDirectLocalRequest(req) || isLocalhostIp(getClientIp(req)) || ['localhost', '127.0.0.1'].includes(host.split(':')[0])) {
     return `http://${host}/api/auth/google/callback`;
+  }
+  if (isHttpsRequest(req)) {
+    return `https://${host}/api/auth/google/callback`;
+  }
+  if (activeCloudflareUrl) {
+    try {
+      const parsed = new URL(activeCloudflareUrl);
+      return `${parsed.origin}/api/auth/google/callback`;
+    } catch {}
   }
   return null;
 }
