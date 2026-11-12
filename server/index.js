@@ -1393,9 +1393,19 @@ app.get('/api/auth/google', (req, res, next) => {
   }
   const redirectUri = getGoogleRedirectUri(req);
   if (!redirectUri) {
+    if (activeCloudflareUrl) {
+      // When accessed via a private LAN IP while the Cloudflare tunnel is running,
+      // transition the user to the active tunnel origin where Google OAuth can complete.
+      const queryStr = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+      return res.redirect(`${activeCloudflareUrl.replace(/\/+$/, '')}/api/auth/google${queryStr}`);
+    }
+    const errMsg = 'Google OAuth does not allow private LAN IPs (192.168.x.x). Start start-cloudflare.bat and sign in using your HTTPS Cloudflare link.';
+    if (req.headers.accept && req.headers.accept.includes('text/html')) {
+      return res.redirect(`/?auth=error&message=${encodeURIComponent(errMsg)}`);
+    }
     return res.status(400).json({
       code: 'OAUTH_REDIRECT_URI_REQUIRED',
-      error: 'Set GOOGLE_REDIRECT_URI to a URI registered in the Google OAuth client. A changing Quick Tunnel URL cannot be pre-registered reliably.'
+      error: errMsg
     });
   }
 
