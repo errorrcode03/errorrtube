@@ -78,6 +78,18 @@ class HealthCheckerTest {
     }
 
     @Test
+    fun rawHealthResponseIsReadable() {
+        withServer(200, """{"app":"errorrTube","ok":true}""") { target ->
+            val connection = java.net.URL("${target.origin}/api/health").openConnection() as java.net.HttpURLConnection
+            connection.connectTimeout = 2_000
+            connection.readTimeout = 2_000
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            System.out.println("RAW_HEALTH_BODY=[" + text + "]")
+            assertEquals("""{"app":"errorrTube","ok":true}""", text)
+        }
+    }
+
+    @Test
     fun healthyErrorrtubeServerIsAccepted() {
         withServer(200, """{"app":"errorrTube","ok":true}""") { target ->
             assertEquals(HealthResult.Ok, HealthChecker.check(target))
