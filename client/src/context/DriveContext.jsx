@@ -932,6 +932,16 @@ export function DriveProvider({ children }) {
     loadContent();
   }, [loadContent]);
 
+  // Handle invite parameter on page load
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const inviteParam = params.get('invite');
+    if (inviteParam) {
+      safeStorage.setItem('errorrtube_invite_code', inviteParam.trim());
+      showToast('Invite code applied! Sign in with Google to create your account.', 'info');
+    }
+  }, [showToast]);
+
   // Handle the return from Google's server-side authorization-code flow.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -948,6 +958,7 @@ export function DriveProvider({ children }) {
       setToken('');
       safeStorage.removeItem('drivestream_token');
       safeStorage.removeItem('drivestream_token_time');
+      safeStorage.removeItem('errorrtube_invite_code');
       syncWithHost(false).then((result) => {
         if (result.success) {
           setServerOAuthSession(true);
@@ -968,7 +979,13 @@ export function DriveProvider({ children }) {
   const handleGoogleLogin = async () => {
     silentRenewalFailedRef.current = false;
     if (isMultiUser || !isLocalhost) {
-      window.location.assign(`${getServerUrl()}/api/auth/google`);
+      const params = new URLSearchParams(window.location.search);
+      const inviteCode = params.get('invite') || safeStorage.getItem('errorrtube_invite_code', '');
+      const authUrl = new URL(`${getServerUrl()}/api/auth/google`);
+      if (inviteCode) {
+        authUrl.searchParams.set('invite', inviteCode);
+      }
+      window.location.assign(authUrl.toString());
       return;
     }
 
