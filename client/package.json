@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node --test src/utils/pairingState.test.js src/utils/oauth.test.js",
+    "test": "node --test src/utils/pairingState.test.js src/utils/oauth.test.js src/utils/nativeAuth.test.js src/utils/androidDetection.test.js src/utils/fireTvDetection.test.js src/utils/helpers.test.js src/utils/viewCountHelpers.test.js src/tv/focusModel.test.js src/tv/remoteContract.test.js src/tv/playbackClock.test.js src/tv/aspectFit.test.js src/tv/deviceCapability.test.js src/tv/playbackDiagnostics.test.js src/tv/narrowedSubscriptions.test.js src/tv/playbackRecovery.test.js src/tv/stallRecovery.test.js src/tv/screenAwake.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

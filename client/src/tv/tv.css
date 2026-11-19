@@ -1,0 +1,166 @@
+/*
+ * Fire TV (10-foot) presentation layer.
+ *
+ * Only active when <html class="tv-mode"> is set by TvProvider, so the desktop
+ * and mobile web experience keeps its existing visuals.
+ */
+
+:root {
+  --tv-safe-x: 3.5vw;
+  --tv-safe-y: 2.5vh;
+}
+
+/* --- Focus model ------------------------------------------------------- */
+
+/*
+ * Remote focus must be readable from a couch: a thick high-contrast ring plus a
+ * solid dark halo (so it survives bright thumbnails) and a small scale bump.
+ * The provider sets data-tv-focus-visible on focusin.
+ */
+.tv-mode [data-tv-focus-visible='true'] {
+  outline: 4px solid #f87171 !important;
+  outline-offset: 3px !important;
+  box-shadow:
+    0 0 0 2px rgba(0, 0, 0, 0.92),
+    0 0 26px rgba(239, 68, 68, 0.6) !important;
+  z-index: 30;
+  position: relative;
+}
+
+.tv-mode [data-tv-focus-visible='true']:not(input):not(select):not(textarea):not([type='range']) {
+  transform: scale(1.045);
+  transition: transform 90ms cubic-bezier(0, 0, 0.2, 1);
+}
+
+/* Keep focused controls clear of the sticky header and the screen edges. */
+.tv-mode :is(button, [role='button'], a[href], input, select, textarea, [tabindex='0']) {
+  scroll-margin-top: 7.5rem;
+  scroll-margin-bottom: 4.5rem;
+  scroll-margin-left: calc(var(--tv-safe-x) + 0.5rem);
+  scroll-margin-right: calc(var(--tv-safe-x) + 0.5rem);
+}
+
+/* Do not add tab stops or focus rings to non-controls. */
+.tv-mode [data-tv-skip],
+.tv-mode [inert] {
+  pointer-events: none;
+}
+
+/* --- Overscan-safe area ------------------------------------------------- */
+
+/*
+ * Overscan is applied to each edge-positioned element, never to <body>, so the
+ * video canvas keeps its full size and fixed overlays are inset correctly.
+ */
+.tv-mode .tv-safe-inline {
+  padding-left: calc(var(--tv-safe-x) + 0.25rem);
+  padding-right: calc(var(--tv-safe-x) + 0.25rem);
+}
+
+.tv-mode .tv-safe-overlay {
+  padding-top: calc(var(--tv-safe-y) + 0.5rem);
+  padding-bottom: calc(var(--tv-safe-y) + 0.5rem);
+  padding-left: calc(var(--tv-safe-x) + 0.5rem);
+  padding-right: calc(var(--tv-safe-x) + 0.5rem);
+}
+
+.player-safe-pad {
+  padding: 1rem;
+}
+
+.tv-mode .player-safe-pad {
+  padding-top: calc(var(--tv-safe-y) + 1rem);
+  padding-bottom: calc(var(--tv-safe-y) + 1rem);
+  padding-left: calc(var(--tv-safe-x) + 1rem);
+  padding-right: calc(var(--tv-safe-x) + 1rem);
+}
+
+.player-menu-safe {
+  right: 1rem;
+  bottom: 5rem;
+}
+
+.tv-mode .player-menu-safe {
+  right: calc(var(--tv-safe-x) + 1rem);
+  bottom: calc(var(--tv-safe-y) + 5rem);
+}
+
+.player-subtitles {
+  bottom: 5rem;
+  left: 1rem;
+  right: 1rem;
+}
+
+.tv-mode .player-subtitles {
+  bottom: calc(var(--tv-safe-y) + 6rem);
+  left: calc(var(--tv-safe-x) + 1rem);
+  right: calc(var(--tv-safe-x) + 1rem);
+}
+
+/* --- Frame-time budget -------------------------------------------------- */
+
+/*
+ * Backdrop blur, large ambient shadows and looping decorative animations are
+ * the most expensive parts of the web layout on Fire TV GPUs. They are purely
+ * cosmetic, so the TV layout renders the same hierarchy without them.
+ */
+.tv-mode [class*='backdrop-blur'] {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.tv-mode .animate-pulse,
+.tv-mode .animate-ping,
+.tv-mode .animate-bounce,
+.tv-mode .animate-shimmer {
+  animation: none !important;
+}
+
+.tv-mode .shadow-2xl,
+.tv-mode .shadow-xl,
+.tv-mode .shadow-lg {
+  box-shadow: none !important;
+}
+
+/* Hover-lift effects require a pointer; on TV they only cost paint time. */
+.tv-mode .group:hover {
+  transform: none !important;
+}
+
+.tv-mode .group:hover img,
+.tv-mode .group:hover .group-hover\:scale-\[1\.03\] {
+  transform: none !important;
+}
+
+/* Immediate D-pad remote navigation response without scroll animation queueing */
+.tv-mode html,
+.tv-mode body,
+.tv-mode * {
+  scroll-behavior: auto !important;
+}
+
+/* Limit transitions strictly to interactive controls to avoid full-tree layout thrashing */
+.tv-mode :is(button, [role='button'], a[href], input, select) {
+  transition-duration: 90ms;
+}
+
+.tv-mode .duration-300,
+.tv-mode .duration-500,
+.tv-mode .duration-700 {
+  transition-duration: 120ms !important;
+}
+
+/* Keep the scrollbar out of the 10-foot layout. */
+.tv-mode ::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.tv-mode .player-ripple {
+  left: calc(var(--tv-safe-x) + 2rem);
+}
+
+.tv-mode .player-ripple.right-12 {
+  left: auto;
+  right: calc(var(--tv-safe-x) + 2rem);
+}

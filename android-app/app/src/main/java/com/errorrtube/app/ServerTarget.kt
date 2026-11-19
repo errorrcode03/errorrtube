@@ -19,7 +19,8 @@ data class ServerTarget(
     val host: String,
     val port: Int,
     val isPairing: Boolean,
-    val loadUrl: String
+    val loadUrl: String,
+    val inviteCode: String? = null
 ) {
     val hostPort: String
         get() = origin.substringAfter("://")
@@ -54,7 +55,9 @@ enum class ParseError {
     CLEARTEXT,
     INVALID_HOST,
     PAIR_CODE,
-    PAIR_CODE_WITHOUT_SERVER
+    PAIR_CODE_WITHOUT_SERVER,
+    INVITE_CODE,
+    INVITE_CODE_WITHOUT_SERVER
 }
 
 sealed class ParseResult {
@@ -75,13 +78,33 @@ sealed class ParseResult {
  */
 object ServerTargetParser {
     private val PAIR_CODE = Regex("^[a-fA-F0-9]{32}$")
+    private val INVITE_CODE = Regex("^[A-Za-z0-9_-]{8,160}$")
     private val HAS_SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
     fun parse(rawInput: String, fallbackOrigin: String? = null): ParseResult {
         val raw = rawInput.trim()
         if (raw.isEmpty()) return ParseResult.Failure(ParseError.EMPTY)
 
-        // A bare code is only usable when a server origin was saved before.
+        // A bare invite code is only usable when a server origin was saved before.
+        if (INVITE_CODE.matches(raw) && raw.startsWith("inv_")) {
+            val fallback = fallbackOrigin?.trim().orEmpty()
+            if (fallback.isEmpty()) {
+                return ParseResult.Failure(ParseError.INVITE_CODE_WITHOUT_SERVER)
+            }
+            val base = parse(fallback, null)
+            if (base !is ParseResult.Success) {
+                return ParseResult.Failure(ParseError.INVITE_CODE_WITHOUT_SERVER)
+            }
+            return ParseResult.Success(
+                base.target.copy(
+                    isPairing = false,
+                    loadUrl = "${base.target.origin}/",
+                    inviteCode = raw
+                )
+            )
+        }
+
+        // A bare pairing code is only usable when a server origin was saved before.
         if (PAIR_CODE.matches(raw)) {
             val fallback = fallbackOrigin?.trim().orEmpty()
             if (fallback.isEmpty()) {
@@ -155,6 +178,23 @@ object ServerTargetParser {
 
         val rawQuery = uri.rawQuery
         val rawFragment = uri.rawFragment
+        val invite = findParam(rawQuery, "invite") ?: findParam(rawFragment, "invite")
+        if (invite != null) {
+            if (!INVITE_CODE.matches(invite)) {
+                return ParseResult.Failure(ParseError.INVITE_CODE)
+            }
+            return ParseResult.Success(
+                ServerTarget(
+                    origin = origin,
+                    host = host,
+                    port = effectivePort,
+                    isPairing = false,
+                    loadUrl = "$origin/",
+                    inviteCode = invite
+                )
+            )
+        }
+
         val pair = findPair(rawQuery) ?: findPair(rawFragment)
         if (pair != null) {
             if (!PAIR_CODE.matches(pair)) {
@@ -268,12 +308,16 @@ object ServerTargetParser {
     }
 
     private fun findPair(raw: String?): String? {
+        return findParam(raw, "pair") ?: findParam(raw, "pairCode")
+    }
+
+    private fun findParam(raw: String?, expected: String): String? {
         if (raw.isNullOrEmpty()) return null
         for (part in raw.split('&')) {
             val equals = part.indexOf('=')
             if (equals <= 0) continue
             val key = decode(part.substring(0, equals))
-            if (key != "pair" && key != "pairCode") continue
+            if (key != expected) continue
             return decode(part.substring(equals + 1))
         }
         return null

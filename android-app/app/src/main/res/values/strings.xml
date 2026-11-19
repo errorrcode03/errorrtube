@@ -4,22 +4,26 @@
     <string name="close">Close</string>
     <string name="cancel">Cancel</string>
 
-    <string name="setup_title">Connect to your server</string>
-    <string name="setup_subtitle">This app is a client for your self-hosted errorrTube server. It loads the existing website and never hosts or copies your video library.</string>
-    <string name="setup_label">Server address or pairing link</string>
-    <string name="setup_hint">http://192.168.1.20:5000</string>
-    <string name="setup_field_help">Include the port shown by the server (usually 5000). On your phone, localhost means this phone, not your PC. Use the PC’s LAN address or the current HTTPS Cloudflare pairing link.</string>
+    <string name="setup_title">Sign in to errorrTube</string>
+    <string name="setup_subtitle">Connect to your errorrTube server, then sign in with your Google account. The app never hosts or copies your video library.</string>
+    <string name="setup_label">Server address</string>
+    <string name="setup_hint">https://errorrtube.in</string>
+    <string name="setup_field_help">Use the HTTPS site URL (https://errorrtube.in) or a LAN address with its port (http://192.168.1.20:5000). On your phone, localhost means this phone, not your PC.</string>
     <string name="setup_paste">Paste</string>
-    <string name="setup_connect">Connect</string>
-    <string name="setup_scan">Scan pairing QR code</string>
-    <string name="setup_pairing_hint">A pairing link is one-time and is not saved by the app. Scan the QR code from Stream on Mobile, or paste the link here.</string>
+    <string name="setup_invite_label">Invitation link or code (new accounts)</string>
+    <string name="setup_invite_hint">https://errorrtube.in/?invite=… or inv_…</string>
+    <string name="setup_invite_help">Open the invitation the owner shared with you. Existing accounts can leave this blank.</string>
+    <string name="setup_connect">Connect to server</string>
+    <string name="setup_sign_in">Sign in with Google</string>
+    <string name="setup_scan">Scan invitation QR code</string>
+    <string name="setup_pairing_hint">Sign-in opens Google in your browser. errorrTube never embeds Google’s login page and never stores Google passwords or tokens in the app.</string>
     <string name="setup_forget">Forget saved server</string>
-    <string name="setup_security">Pairing is enforced by the errorrTube server. The app never stores Google credentials, API keys, device secrets, or admin tokens. The paired session stays in the WebView’s HttpOnly cookie store.</string>
+    <string name="setup_security">The server validates your Google identity. The app keeps only the server’s HttpOnly session cookie; it never stores Google credentials, API keys, admin secrets, or reusable session tokens in preferences or deep links.</string>
     <string name="setup_logo">errorrTube logo</string>
     <string name="setup_optional_note">HTTP is only accepted for private LAN, link-local, or Tailscale addresses. Public remote servers must use HTTPS.</string>
 
     <string name="loading_title">Connecting…</string>
-    <string name="loading_message">Contacting the server. Pairing still happens on the website after the page opens.</string>
+    <string name="loading_message">Contacting the server. Sign in with your Google account after the page opens.</string>
     <string name="loading_cancel">Cancel</string>
 
     <string name="error_title">Connection problem</string>
@@ -29,40 +33,44 @@
 
     <string name="menu_reconnect">Reconnect</string>
     <string name="menu_change_server">Change server</string>
-    <string name="menu_scan_pair">Scan pairing QR code</string>
-    <string name="menu_pairing_help">Pairing help</string>
+    <string name="menu_scan_invite">Scan invitation QR code</string>
+    <string name="menu_sign_in">Sign in with Google</string>
+    <string name="menu_sign_out">Sign out</string>
+    <string name="menu_switch_account">Switch Google account</string>
     <string name="menu_open_browser">Open in browser</string>
     <string name="menu_about">About</string>
 
-    <string name="pairing_help_title">Pair this phone</string>
-    <string name="pairing_help_message">On the host PC, open errorrTube and choose Stream on Mobile. Create a LAN or Remote link. Each phone needs its own one-time link.\n\nTap Scan pairing QR code below, or copy the link and paste it into Change server.\n\nKeep the same LAN IP or tunnel hostname for playback: the device cookie belongs to that hostname. An unused link expires when the server restarts. Do not share the link.</string>
-    <string name="pairing_help_scan">Scan QR code</string>
+    <string name="pairing_help_title">Sign-in help</string>
+    <string name="pairing_help_message">Open your errorrTube invitation link, or paste the invitation code in the app, then tap Sign in with Google. Google opens in your browser and returns you here.\n\nIf you are already registered, leave the invitation field blank and sign in with your existing Google account.</string>
+    <string name="pairing_help_scan">Scan invitation QR code</string>
 
     <string name="about_title">About errorrTube</string>
-    <string name="about_message">errorrTube Android client %1$s\n\nThis app is a secure WebView shell for your self-hosted errorrTube server. It does not host videos, store Google credentials, or bypass server pairing. Video seeking, subtitles, audio tracks, fullscreen playback, and the paired HttpOnly session are handled by the server’s existing website.\n\nServer access and device revocation remain under the host’s control.</string>
+    <string name="about_message">errorrTube Android client %1$s\n\nThis app is a secure WebView shell for your self-hosted errorrTube server. Google sign-in opens in the system browser; the app exchanges a short-lived, single-use handoff for an HttpOnly session cookie. It does not host videos, store Google credentials, or bypass server authentication. Video seeking, subtitles, audio tracks, and fullscreen playback are handled by the server’s website.</string>
 
-    <string name="scan_prompt">Scan the errorrTube pairing QR code</string>
-    <string name="scan_empty">No pairing link was found in that QR code.</string>
+    <string name="scan_prompt">Scan the errorrTube invitation QR code</string>
+    <string name="scan_empty">No invitation link was found in that QR code.</string>
     <string name="clipboard_empty">The clipboard is empty or does not contain text.</string>
     <string name="downloads_unsupported">Downloads are not supported in this app. Use the website on the host or a browser.</string>
 
     <string name="camera_permission_title">Camera access</string>
-    <string name="camera_permission_message">Camera access is only used to scan an errorrTube pairing QR code. You can paste the link instead.</string>
+    <string name="camera_permission_message">Camera access is only used to scan an errorrTube invitation QR code. You can paste the invitation link instead.</string>
     <string name="camera_permission_settings">Open settings</string>
     <string name="camera_permission_paste">Paste instead</string>
 
     <string name="forget_title">Forget saved server?</string>
-    <string name="forget_message">This clears the saved address for %1$s and this app’s pairing cookie for that server. The host can also revoke this device under Stream on Mobile. You will need a new one-time pairing link to reconnect.</string>
+    <string name="forget_message">This clears the saved address for %1$s and this app’s session cookie for that server. Other devices are not signed out. You will need to sign in with Google again to reconnect.</string>
     <string name="forget_confirm">Forget</string>
-    <string name="forget_done">Saved server and local pairing cookie cleared.</string>
+    <string name="forget_done">Saved server and local session cleared.</string>
 
     <string name="no_app_for_link">No app is available to open this link.</string>
-    <string name="health_sign_in_continuing">The server may require a sign-in. Complete it in the app.</string>
+    <string name="health_sign_in_continuing">The server may require a sign-in. Use Sign in with Google in the app.</string>
 
     <string name="error_wrong_app_title">Not an errorrTube server</string>
     <string name="error_wrong_app_message">The address %1$s responded, but it does not look like errorrTube. Check the address, port, and that the server is running.</string>
     <string name="error_http_404_title">Server address not found</string>
     <string name="error_http_404_message">The server responded, but /api/health was not found. Use the root address shown by the server, including its port.</string>
+    <string name="error_http_429_title">Too many requests</string>
+    <string name="error_http_429_message">The server has temporarily rate-limited connection attempts. Please wait a moment before retrying.</string>
     <string name="error_http_5xx_title">Server error</string>
     <string name="error_http_5xx_message">The server is not ready to serve the app. Check the server log, then retry.</string>
     <string name="error_http_other_title">Unexpected server response</string>
@@ -114,6 +122,17 @@
     <string name="parse_error_loopback">localhost and 127.0.0.1 mean this phone, not your PC. Use the PC’s LAN IP address (for example 192.168.1.20), or scan/paste the current Cloudflare pairing link from Stream on Mobile.</string>
     <string name="parse_error_cleartext">HTTP is only allowed for private LAN, link-local, or Tailscale addresses. For a public remote address, use HTTPS.</string>
     <string name="parse_error_invalid_host">Use a real LAN IP, Tailscale address, or HTTPS hostname. The unspecified address 0.0.0.0 and IPv6 scope IDs are not supported.</string>
-    <string name="parse_error_pair_code">That pairing code is not valid. It must be the 32-character code from a current link. Ask the host for a new link.</string>
-    <string name="parse_error_pair_without_server">Paste the full pairing link, or enter your server address first. The app does not know the server for a bare code.</string>
+    <string name="parse_error_pair_code">That link is not valid. Ask the host for a new invitation link.</string>
+    <string name="parse_error_pair_without_server">Paste the full invitation link, or enter your server address first.</string>
+    <string name="auth_in_progress">Sign-in is already open in your browser.</string>
+    <string name="auth_failed_title">Sign-in failed</string>
+    <string name="auth_failed_message">errorrTube could not complete Google sign-in. Please try again.</string>
+    <string name="auth_retry">Try again</string>
+    <string name="auth_nonce_mismatch">This sign-in response did not match the login this app started. Please start sign-in again from this app.</string>
+    <string name="auth_server_required">Connect to your errorrTube server first.</string>
+    <string name="auth_invite_invalid">That invitation code is not valid. Paste the full invitation link or ask the owner for a new one.</string>
+    <string name="auth_invite_without_server">Enter or connect to your errorrTube server first, then sign in with the invitation.</string>
+    <string name="auth_cookie_failed">The server signed you in, but the app could not store the session cookie. Please try again.</string>
+    <string name="auth_success">Signed in successfully</string>
+    <string name="auth_signed_out">Signed out of this device</string>
 </resources>

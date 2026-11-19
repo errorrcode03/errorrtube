@@ -1,5 +1,6 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { useDrive } from '../context/DriveContext';
+import { useTv } from '../tv/TvProvider';
 import VideoCard from './VideoCard';
 import FolderCard from './FolderCard';
 import FolderBreadcrumb from './FolderBreadcrumb';
@@ -19,35 +20,80 @@ import {
   ShieldCheck
 } from 'lucide-react';
 
+/** TV-friendly sort options: a single actionable button instead of a native
+ * <select>, whose popup cannot be reached by a Fire TV remote. */
+const SORT_OPTIONS = [
+  { value: 'date-desc', label: 'Newest', longLabel: 'Date Added (Newest)' },
+  { value: 'date-asc', label: 'Oldest', longLabel: 'Date Added (Oldest)' },
+  { value: 'name-asc', label: 'A \u2192 Z', longLabel: 'Title (A - Z)' },
+  { value: 'name-desc', label: 'Z \u2192 A', longLabel: 'Title (Z - A)' }
+];
+
+function computeColumns(width) {
+  if (typeof width !== 'number') return 4;
+  if (width >= 1900) return 6;
+  if (width >= 1536) return 5;
+  if (width >= 1024) return 4;
+  if (width >= 768) return 3;
+  if (width >= 640) return 2;
+  return 1;
+}
+
+/** Waits for a grid item to render without polling the whole document. */
+function waitForGridItem(gridElement, index, callback, timeoutMs = 400) {
+  const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const attempt = () => {
+    const found = gridElement.querySelector(`[data-tv-index="${index}"]`);
+    if (found) {
+      callback(found);
+      return;
+    }
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - started > timeoutMs) {
+      callback(null);
+      return;
+    }
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(attempt);
+    else setTimeout(attempt, 16);
+  };
+  attempt();
+}
+
 function VirtualizedGrid({
   items,
   renderItem,
   itemKey = (item) => item.id,
   estimatedRowHeight = 310,
-  overscanRows = 4,
+  overscanRows = 3,
   minItemsForVirtualization = 48,
-  className = "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 min-[1900px]:grid-cols-6 gap-4 sm:gap-5 lg:gap-6"
+  className = "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 min-[1900px]:grid-cols-6 gap-4 sm:gap-5 lg:gap-6",
+  gridRef,
+  scopeName,
+  tvKind = 'videos'
 }) {
   const containerRef = useRef(null);
   const measurerRef = useRef(null);
+  const { engine, isTv } = useTv();
   const [measuredRowHeight, setMeasuredRowHeight] = useState(0);
   const [containerTop, setContainerTop] = useState(0);
 
   const [columns, setColumns] = useState(() => {
     if (typeof window === 'undefined') return 4;
-    const w = window.innerWidth;
-    if (w < 640) return 1;
-    if (w < 768) return 2;
-    if (w < 1024) return 3;
-    if (w < 1536) return 4;
-    if (w < 1900) return 5;
-    return 6;
+    return computeColumns(window.innerWidth);
   });
 
   const [scrollY, setScrollY] = useState(() => (typeof window !== 'undefined' ? window.scrollY : 0));
   const [viewportHeight, setViewportHeight] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 800));
 
-  const updateContainerTop = React.useCallback(() => {
+  // Refs mirror render state so the imperative TV controller never needs to be
+  // re-registered (and focus never jumps) when the grid re-renders.
+  const columnsRef = useRef(columns);
+  const itemsRef = useRef(items);
+  const rowHeightRef = useRef(estimatedRowHeight);
+  columnsRef.current = columns;
+  itemsRef.current = items;
+
+  const updateContainerTop = useCallback(() => {
     if (containerRef.current) {
       const rect = containerRef.current.getBoundingClientRect();
       setContainerTop(rect.top + window.scrollY);
@@ -67,13 +113,7 @@ function VirtualizedGrid({
     };
 
     const handleResize = () => {
-      const w = window.innerWidth;
-      let cols = 1;
-      if (w >= 1900) cols = 6;
-      else if (w >= 1536) cols = 5;
-      else if (w >= 1024) cols = 4;
-      else if (w >= 768) cols = 3;
-      else if (w >= 640) cols = 2;
+      const cols = computeColumns(window.innerWidth);
       setColumns(cols);
       setViewportHeight(window.innerHeight);
       updateContainerTop();
@@ -89,7 +129,7 @@ function VirtualizedGrid({
     };
   }, [updateContainerTop]);
 
-  // Dynamically measure actual rendered card height to prevent spacer mismatch
+  // Dynamically measure a rendered card so the spacer math matches reality.
   useEffect(() => {
     if (measurerRef.current) {
       const h = measurerRef.current.offsetHeight;
@@ -99,10 +139,84 @@ function VirtualizedGrid({
     }
   });
 
-  // For collections below threshold, render standard stable grid without spacer calculations
-  if (items.length <= Math.max(columns * 6, minItemsForVirtualization)) {
+  const rowHeight = measuredRowHeight || estimatedRowHeight;
+  rowHeightRef.current = rowHeight;
+
+  const isVirtualized = items.length > Math.max(columns * 6, minItemsForVirtualization);
+  const totalRows = Math.ceil(items.length / columns);
+
+  // Attach the element that remote focus treats as the grid boundary.
+  const setGridElement = useCallback((node) => {
+    if (gridRef) gridRef.current = node;
+  }, [gridRef]);
+
+  /**
+   * Imperative API consumed by the TV focus engine when D-pad movement targets
+   * a row that is outside the rendered window. It scrolls instantly, lets the
+   * grid render that row, and only then focuses the card.
+   */
+  useEffect(() => {
+    if (!isTv || !engine) return undefined;
+    const gridElement = containerRef.current;
+    if (!gridElement) return undefined;
+    const gridApi = engine();
+    if (!gridApi) return undefined;
+
+    const controller = {
+      get columns() {
+        return columnsRef.current;
+      },
+      get count() {
+        return itemsRef.current.length;
+      },
+      ensureIndexVisible(index, done) {
+        const node = containerRef.current;
+        if (!node) {
+          done?.({ element: null });
+          return;
+        }
+        const grid = node.closest('[data-tv-grid]') || node;
+        const existing = grid.querySelector(`[data-tv-index="${index}"]`);
+        if (existing) {
+          done?.({ element: existing });
+          return;
+        }
+        gridApi.pendingGridMoves = (gridApi.pendingGridMoves || 0) + 1;
+        const finish = (element) => {
+          gridApi.pendingGridMoves = Math.max(0, (gridApi.pendingGridMoves || 1) - 1);
+          done?.({ element });
+        };
+        const cols = columnsRef.current;
+        const row = Math.floor(index / cols);
+        const height = rowHeightRef.current;
+        const rect = grid.getBoundingClientRect();
+        const absoluteTop = rect.top + window.scrollY;
+        const targetY = absoluteTop + row * height;
+        const headerOffset = gridApi.headerOffset?.() || 0;
+        const desired = Math.max(0, targetY - headerOffset - Math.min(160, window.innerHeight * 0.18));
+        const needsScroll = targetY < window.scrollY + headerOffset || targetY + height > window.scrollY + window.innerHeight;
+        if (needsScroll && Math.abs(window.scrollY - desired) > 4) {
+          window.scrollBy({ top: desired - window.scrollY, behavior: 'auto' });
+        }
+        waitForGridItem(grid, index, finish);
+      }
+    };
+    return gridApi.registerGrid(gridElement, controller);
+  }, [isTv, engine, isVirtualized, items.length]);
+
+  // For collections below the threshold, render a standard stable grid without
+  // spacer calculations; virtualization only exists for large libraries.
+  if (!isVirtualized) {
     return (
-      <div className={className}>
+      <div
+        ref={(node) => {
+          containerRef.current = node;
+          setGridElement(node);
+        }}
+        data-tv-grid={tvKind}
+        data-tv-scope={scopeName}
+        className={className}
+      >
         {items.map((item, idx) => (
           <React.Fragment key={itemKey(item) || idx}>
             {renderItem(item, idx)}
@@ -112,10 +226,7 @@ function VirtualizedGrid({
     );
   }
 
-  const rowHeight = measuredRowHeight || estimatedRowHeight;
-  const totalRows = Math.ceil(items.length / columns);
   const containerOffsetTop = containerTop || (containerRef.current ? containerRef.current.getBoundingClientRect().top + scrollY : 0);
-
   const relativeScroll = Math.max(0, scrollY - containerOffsetTop);
   const startRow = Math.max(0, Math.floor(relativeScroll / rowHeight) - overscanRows);
   const endRow = Math.min(
@@ -132,7 +243,15 @@ function VirtualizedGrid({
   const visibleItems = items.slice(startIndex, endIndex);
 
   return (
-    <div ref={containerRef} className="relative w-full">
+    <div
+      ref={(node) => {
+        containerRef.current = node;
+        setGridElement(node);
+      }}
+      data-tv-grid={tvKind}
+      data-tv-scope={scopeName}
+      className="relative w-full"
+    >
       {topSpacerHeight > 0 && (
         <div style={{ height: `${topSpacerHeight}px` }} aria-hidden="true" />
       )}
@@ -185,12 +304,32 @@ export default function VideoGrid({ onPlayVideo }) {
     sortItems,
     showToast,
     isMultiUser,
-    user
+    user,
+    userRole,
+    inviteCode,
+    setInviteCode,
+    authConfig,
+    authExpired,
+    libraryAvailable,
+    libraryMessage
   } = useDrive();
+  const { isTv, engine } = useTv();
+
+  const isProductionHost = typeof window !== 'undefined' && (
+    window.location.hostname === 'errorrtube.in' || window.location.hostname.endsWith('.errorrtube.in')
+  );
+  const isMultiUserEffective = isMultiUser || isProductionHost;
 
   const [activeTab, setActiveTab] = useState('all');
+  const [inviteInput, setInviteInput] = useState(inviteCode || '');
   const sentinelRef = useRef(null);
+  const videosGridRef = useRef(null);
+  const pendingPaginationFocusRef = useRef(-1);
   const pairingNotice = getPairingNotice(pairingState, networkInfo?.lanUrl);
+
+  useEffect(() => {
+    setInviteInput(inviteCode || '');
+  }, [inviteCode]);
 
   useEffect(() => {
     if (!hasMore || loadingMore || !sentinelRef.current) return;
@@ -250,8 +389,26 @@ export default function VideoGrid({ onPlayVideo }) {
 
   const hasAnyItems = sortedFolders.length > 0 || sortedFiles.length > 0;
 
+  // Remote pagination: load more, then put focus on the first newly appended
+  // card instead of leaving it on a button far above the new content.
+  const handleLoadMore = useCallback(() => {
+    pendingPaginationFocusRef.current = sortedFiles.length;
+    loadMoreContent();
+  }, [loadMoreContent, sortedFiles.length]);
+
+  useEffect(() => {
+    if (!isTv || loadingMore) return;
+    const target = pendingPaginationFocusRef.current;
+    if (target < 0 || sortedFiles.length <= target) return;
+    pendingPaginationFocusRef.current = -1;
+    const gridApi = engine();
+    const grid = videosGridRef.current;
+    if (!gridApi || !grid) return;
+    gridApi.focusGridIndex(grid, target);
+  }, [isTv, loadingMore, sortedFiles.length, engine]);
+
   return (
-    <div className="max-w-[1920px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-8">
+    <div data-tv-scope="library" className={`max-w-[1920px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-8 ${isTv ? 'tv-safe-inline' : ''}`}>
       {/* Folder Navigation Trail */}
       <FolderBreadcrumb />
 
@@ -277,12 +434,13 @@ export default function VideoGrid({ onPlayVideo }) {
         </div>
 
         {/* Tab Filters, Sort & Refresh */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 no-scrollbar max-w-full sm:flex-wrap">
+        <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 no-scrollbar max-w-full sm:flex-wrap" data-tv-scope="filters">
           {/* Segmented Filter Chips */}
-          <div className="flex items-center bg-[#101015] p-1 rounded-xl border border-[#20202c] text-xs font-semibold shrink-0">
+          <div className="flex items-center bg-[#101015] p-1 rounded-xl border border-[#20202c] text-xs font-semibold shrink-0" data-tv-wrap="horizontal">
             <button
               type="button"
               onClick={() => setActiveTab('all')}
+              aria-pressed={activeTab === 'all'}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
                 activeTab === 'all'
                   ? 'bg-[#dc2626] text-white shadow-sm'
@@ -298,6 +456,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={() => setActiveTab('continue')}
+              aria-pressed={activeTab === 'continue'}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all whitespace-nowrap cursor-pointer ${
                 activeTab === 'continue'
                   ? 'bg-[#dc2626] text-white shadow-sm'
@@ -316,6 +475,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={() => setActiveTab('favorites')}
+              aria-pressed={activeTab === 'favorites'}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all whitespace-nowrap cursor-pointer ${
                 activeTab === 'favorites'
                   ? 'bg-[#dc2626] text-white shadow-sm'
@@ -335,19 +495,35 @@ export default function VideoGrid({ onPlayVideo }) {
           {/* Sort By Option */}
           <div className="flex items-center gap-1.5 bg-[#101015] px-2.5 py-1.5 rounded-xl border border-[#20202c] hover:border-[#303040] transition-colors shrink-0">
             <ArrowUpDown className="w-3.5 h-3.5 text-red-500 shrink-0" />
-            <label htmlFor="sort-select" className="text-xs text-neutral-400 font-medium hidden sm:inline whitespace-nowrap">Sort:</label>
-            <select
-              id="sort-select"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
-              aria-label="Sort library files"
-              className="bg-transparent text-xs font-semibold text-neutral-200 hover:text-white focus:outline-none cursor-pointer pr-1"
-            >
-              <option value="date-desc" className="bg-[#101015] text-neutral-200">Date Added (Newest)</option>
-              <option value="date-asc" className="bg-[#101015] text-neutral-200">Date Added (Oldest)</option>
-              <option value="name-asc" className="bg-[#101015] text-neutral-200">Title (A - Z)</option>
-              <option value="name-desc" className="bg-[#101015] text-neutral-200">Title (Z - A)</option>
-            </select>
+            <label htmlFor="sort-select" className={`text-xs text-neutral-400 font-medium whitespace-nowrap ${isTv ? 'hidden' : 'hidden sm:inline'}`}>Sort:</label>
+            {isTv ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const index = SORT_OPTIONS.findIndex((option) => option.value === sortBy);
+                  const next = SORT_OPTIONS[(index + 1) % SORT_OPTIONS.length];
+                  setSortBy(next.value);
+                }}
+                aria-label={`Sort library: ${SORT_OPTIONS.find((option) => option.value === sortBy)?.label || 'Date added, newest first'}. Activate to change.`}
+                className="bg-transparent text-xs font-semibold text-neutral-200 hover:text-white cursor-pointer pr-1 whitespace-nowrap"
+              >
+                {SORT_OPTIONS.find((option) => option.value === sortBy)?.label || 'Newest'}
+              </button>
+            ) : (
+              <select
+                id="sort-select"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+                aria-label="Sort library files"
+                className="bg-transparent text-xs font-semibold text-neutral-200 hover:text-white focus:outline-none cursor-pointer pr-1"
+              >
+                {SORT_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value} className="bg-[#101015] text-neutral-200">
+                    {option.longLabel}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           {/* Refresh Library */}
@@ -365,7 +541,7 @@ export default function VideoGrid({ onPlayVideo }) {
       </div>
 
       {/* Legacy Host-Pairing Notice (Only shown in single-user mode for un-paired remote browsers) */}
-      {!isMultiUser && !isLocalhost && !isPaired && !loading && (
+      {!isMultiUserEffective && !isLocalhost && !isPaired && !loading && (
         <section role={pairingState === 'claiming' || pairingState === 'checking' ? 'status' : 'alert'} aria-live="polite" className="bg-[#160d0d] border border-red-800/50 rounded-3xl p-6 text-center max-w-xl mx-auto my-6 shadow-2xl">
           <div className="w-12 h-12 rounded-2xl bg-red-950/70 border border-red-800/50 text-red-400 flex items-center justify-center mx-auto mb-3">
             {pairingState === 'claiming' || pairingState === 'checking'
@@ -375,25 +551,93 @@ export default function VideoGrid({ onPlayVideo }) {
           <h2 className="text-base sm:text-lg font-bold text-white mb-1.5">{pairingNotice.title}</h2>
           <p className="text-xs sm:text-sm text-neutral-300 leading-relaxed">{pairingNotice.message}</p>
           {!pairingNotice.busy && !['server-unreachable', 'tunnel-unavailable'].includes(pairingState) && (
-            <p className="text-[11px] text-neutral-400 mt-3">The unused link stays valid only while the host server remains running. After pairing, this browser’s device session lasts 7 days.</p>
+            <p className="text-[11px] text-neutral-400 mt-3">The unused link stays valid only while the host server remains running. After pairing, this browser’s device session is permanent.</p>
           )}
         </section>
       )}
 
-      {/* Disconnected Drive / Sign-In State */}
-      {(!isDriveConnected || (isMultiUser && !user)) && !loading && !hasAnyItems && (
+      {/* Multi-user sign-in / invitation gate */}
+      {isMultiUserEffective && !user && !loading && (
+        <section aria-label="Sign in to errorrTube" className="bg-[#0f0f14] border border-[#242432] rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
+          <div className="w-14 h-14 rounded-2xl bg-red-950/60 border border-red-800/40 text-red-400 flex items-center justify-center mx-auto mb-4">
+            <ShieldCheck className="w-7 h-7" />
+          </div>
+          <h2 className="text-lg sm:text-xl font-bold text-white mb-2">
+            {authConfig?.ownerSetupRequired ? 'Owner setup required' : authExpired ? 'Your session expired' : 'Sign in to errorrTube'}
+          </h2>
+          <p className="text-xs sm:text-sm text-neutral-400 mb-5 leading-relaxed">
+            {authConfig?.ownerSetupRequired
+              ? 'The server owner must complete first-time Google sign-in before others can stream. If you are the owner, sign in with the Google account configured on the server.'
+              : authExpired
+                ? 'Your browser session was revoked or expired. Sign in again to continue. Other devices stay signed in.'
+                : 'Sign in directly with your Google account to access the shared video library. Registration is open to any Google account; each user has their own private watch history and preferences.'}
+          </p>
+
+          {!authConfig?.googleOAuthConfigured && (
+            <div className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+              Google sign-in is not configured on this server yet. The owner must set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.
+            </div>
+          )}
+
+          {userRole !== 'owner' && !libraryAvailable && (
+            <div className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+              {libraryMessage || 'The owner’s shared library source is not connected. Playback will be unavailable until the owner reconnects Google Drive.'}
+            </div>
+          )}
+
+          {authConfig?.requiresInvite && (
+            <div className="mb-4 text-left">
+              <label htmlFor="invite-code-input" className="block text-[11px] font-bold uppercase tracking-wider text-neutral-400 mb-1.5">
+                Invitation link or code (optional)
+              </label>
+              <input
+                id="invite-code-input"
+                type="text"
+                value={inviteInput}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setInviteInput(value);
+                  setInviteCode(value);
+                }}
+                placeholder="https://errorrtube.in/?invite=… or inv_…"
+                autoComplete="off"
+                spellCheck="false"
+                className="w-full bg-[#0a0a0e] text-xs sm:text-sm rounded-xl px-3.5 py-2.5 border border-[#262634] text-neutral-100 placeholder-neutral-600 focus:outline-none focus:border-red-500/80 focus:ring-1 focus:ring-red-500/40"
+              />
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 mt-5">
+            <button
+              type="button"
+              onClick={() => handleGoogleLogin(inviteInput)}
+              disabled={authConfig?.googleOAuthConfigured === false}
+              className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-950/40 cursor-pointer"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>Sign in with Google</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsSettingsModalOpen(true)}
+              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#14141b] hover:bg-[#1c1c26] border border-[#262634] text-neutral-300 text-xs sm:text-sm font-medium transition-colors cursor-pointer"
+            >
+              Account &amp; sessions
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Legacy single-user Drive / pairing state */}
+      {!isMultiUserEffective && !isDriveConnected && !loading && !hasAnyItems && (
         <section aria-label="Connect Google Drive" className="bg-[#0f0f14] border border-[#242432] rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
           <div className="w-14 h-14 rounded-2xl bg-red-950/60 border border-red-800/40 text-red-400 flex items-center justify-center mx-auto mb-4">
             <HardDrive className="w-7 h-7" />
           </div>
           <h2 className="text-lg sm:text-xl font-bold text-white mb-2">
-            {isMultiUser ? 'Sign In to errorrTube' : (isLocalhost ? 'Connect Your Personal Drive' : 'Sync Phone with PC Library')}
+            {isLocalhost ? 'Connect Your Personal Drive' : 'Sync Phone with PC Library'}
           </h2>
-          {isMultiUser ? (
-            <p className="text-xs sm:text-sm text-neutral-400 mb-6 leading-relaxed">
-              Sign into errorrTube with your Google Account to stream your personal Google Drive video library directly to this device with high fidelity.
-            </p>
-          ) : isLocalhost ? (
+          {isLocalhost ? (
             <p className="text-xs sm:text-sm text-neutral-400 mb-6 leading-relaxed">
               Connect your Google Drive to stream your private movie and video library directly over local Wi-Fi with high fidelity and zero cloud fees.
             </p>
@@ -414,14 +658,14 @@ export default function VideoGrid({ onPlayVideo }) {
             </div>
           )}
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3 mt-4">
-            {(isMultiUser || isLocalhost) ? (
+            {isLocalhost ? (
               <button
                 type="button"
                 onClick={handleGoogleLogin}
                 className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-950/40 cursor-pointer"
               >
                 <LogIn className="w-4 h-4" />
-                <span>Sign in with Google</span>
+                <span>Connect Google Drive</span>
               </button>
             ) : (
               <button
@@ -507,7 +751,7 @@ export default function VideoGrid({ onPlayVideo }) {
           <div className="flex items-start gap-3">
             <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
             <div className="text-xs sm:text-sm">
-              <div className="font-semibold text-rose-300">Google Drive Notice</div>
+              <div className="font-semibold text-rose-300">{isMultiUser ? 'Library Notice' : 'Google Drive Notice'}</div>
               <div className="text-neutral-300 mt-0.5">{error}</div>
             </div>
           </div>
@@ -585,6 +829,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={() => setSearchQuery('')}
+              data-tv-autofocus="true"
               className="px-4 py-2 rounded-xl bg-[#14141b] hover:bg-[#1a1a24] text-xs font-semibold text-neutral-200 border border-[#262634] transition-colors cursor-pointer"
             >
               Clear Search
@@ -593,6 +838,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={handleGoogleLogin}
+              data-tv-autofocus="true"
               className="px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-lg shadow-red-950/40 transition-all cursor-pointer"
             >
               <LogIn className="w-4 h-4" />
@@ -604,7 +850,7 @@ export default function VideoGrid({ onPlayVideo }) {
 
       {/* Folders Section (Collections) */}
       {!loading && sortedFolders.length > 0 && (
-        <section aria-label="Collections and Folders" className="mb-8 sm:mb-10">
+        <section aria-label="Collections and Folders" data-tv-scope="collections" className="mb-8 sm:mb-10">
           <div className="flex items-center gap-2 mb-3.5">
             <Layers className="w-4 h-4 text-red-500" />
             <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-neutral-300">
@@ -615,10 +861,13 @@ export default function VideoGrid({ onPlayVideo }) {
             items={sortedFolders}
             estimatedRowHeight={290}
             minItemsForVirtualization={48}
-            renderItem={(folder) => (
+            scopeName="collections-grid"
+            tvKind="collections"
+            renderItem={(folder, index) => (
               <FolderCard
                 key={folder.id}
                 folder={folder}
+                tvIndex={index}
                 onNavigate={navigateToFolder}
               />
             )}
@@ -628,7 +877,7 @@ export default function VideoGrid({ onPlayVideo }) {
 
       {/* Videos Section */}
       {!loading && sortedFiles.length > 0 && (
-        <section aria-label="Videos in Library">
+        <section aria-label="Videos in Library" data-tv-scope="videos">
           {sortedFolders.length > 0 && (
             <div className="flex items-center gap-2 mb-3.5">
               <Film className="w-4 h-4 text-red-500" />
@@ -640,10 +889,14 @@ export default function VideoGrid({ onPlayVideo }) {
           <VirtualizedGrid
             items={sortedFiles}
             estimatedRowHeight={310}
-            renderItem={(video) => (
+            gridRef={videosGridRef}
+            scopeName="videos-grid"
+            tvKind="videos"
+            renderItem={(video, index) => (
               <VideoCard
                 key={video.id}
                 video={video}
+                tvIndex={index}
                 onPlay={onPlayVideo}
               />
             )}
@@ -654,8 +907,9 @@ export default function VideoGrid({ onPlayVideo }) {
             <div className="flex flex-col items-center justify-center my-8 gap-3">
               <button
                 type="button"
-                onClick={loadMoreContent}
+                onClick={handleLoadMore}
                 disabled={loadingMore}
+                data-tv-pagination="true"
                 className="px-6 py-3 rounded-2xl bg-[#14141d] hover:bg-[#1e1e2c] border border-[#262638] hover:border-[#383850] text-neutral-200 hover:text-white font-semibold text-sm transition-all flex items-center gap-2.5 shadow-lg disabled:opacity-50 cursor-pointer"
               >
                 <RefreshCw className={`w-4 h-4 ${loadingMore ? 'animate-spin text-red-500' : 'text-neutral-400'}`} />

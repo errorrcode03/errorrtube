@@ -42,3 +42,40 @@ test('normalizeInviteCode only accepts strings', () => {
   assert.equal(normalizeInviteCode(undefined), '');
   assert.equal(normalizeInviteCode(42), '');
 });
+
+test('pasted invitation links are reduced to the invite code', () => {
+  assert.equal(
+    normalizeInviteCode('https://errorrtube.in/?invite=inv_abc123&auth=success'),
+    'inv_abc123'
+  );
+  assert.equal(
+    normalizeInviteCode('https://errorrtube.in/#invite=inv_hash123'),
+    'inv_hash123'
+  );
+  assert.equal(normalizeInviteCode('https://errorrtube.in/'), 'https://errorrtube.in/');
+});
+
+test('owner library reconnect requests the server purpose flag', () => {
+  const url = new URL(buildGoogleAuthUrl('https://errorrtube.in', { purpose: 'library' }));
+  assert.equal(url.searchParams.get('purpose'), 'library');
+});
+
+test('Android OAuth start requests the Android client flow', () => {
+  const url = new URL(buildGoogleAuthUrl('https://errorrtube.in', {
+    client: 'android',
+    inviteCode: 'inv_android123',
+    purpose: 'library'
+  }));
+  assert.equal(url.searchParams.get('client'), 'android');
+  assert.equal(url.searchParams.get('invite'), 'inv_android123');
+  assert.equal(url.searchParams.get('purpose'), 'library');
+});
+
+test('Fire TV OAuth start requests the firetv client flow', () => {
+  const url = new URL(buildGoogleAuthUrl('https://errorrtube.in', {
+    client: 'firetv',
+    inviteCode: 'inv_firetv123'
+  }));
+  assert.equal(url.searchParams.get('client'), 'firetv');
+  assert.equal(url.searchParams.get('invite'), 'inv_firetv123');
+});

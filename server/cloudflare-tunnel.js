@@ -17,6 +17,7 @@ const path = require('path');
 const { spawn, execSync } = require('child_process');
 const axios = require('axios');
 const processLock = require('./processLock');
+const { startKeepAwake, stopKeepAwake, installKeepAwakeLifecycle } = require('./keepAwake');
 
 function sanitizeForLog(str) {
   if (typeof str !== 'string') return str;
@@ -163,25 +164,70 @@ function spawnTunnelProcess() {
   const cloudflaredPath = findCloudflaredExecutable();
   console.log(`[Status] Launching Cloudflare Tunnel using: ${cloudflaredPath}...`);
 
-  // Tunnel configuration for maximum stability:
-  // 1. --protocol http2: HTTP/2 multiplexing over TCP eliminates UDP packet drops
-  // 2. --edge-ip-version 4: Restricts Cloudflare edge traffic to IPv4 (avoids erratic IPv6 ISP peering)
-  // 3. --retries 10: Aggressive edge reconnects on network jitter
-  // 4. --no-autoupdate: Prevents unexpected update attempts while streaming
-  // 5. --url http://127.0.0.1:${PORT}: Strict IPv4 loopback eliminates Windows localhost [::1] 502s
-  const args = [
-    'tunnel',
-    '--protocol', 'http2',
-    '--edge-ip-version', '4',
-    '--retries', '10',
-    '--no-autoupdate',
-    '--url', `http://127.0.0.1:${PORT}`
-  ];
+  const namedToken = (process.env.CLOUDFLARE_TUNNEL_TOKEN || '').trim();
+  const configuredUrl = (process.env.CLOUDFLARE_URL || '').trim().replace(/\/+$/, '');
+  const configuredProtocol = (process.env.CLOUDFLARE_TUNNEL_PROTOCOL || 'http2').trim().toLowerCase();
+  const tunnelProtocol = ['http2', 'quic'].includes(configuredProtocol) ? configuredProtocol : 'http2';
+
+  // Default to HTTP/2 over TCP. The host logs showed `http2: stream closed`
+  // alongside normal app request/response pairs, which is consistent with the
+  // browser aborting a media request (seek/stop) rather than the tunnel
+  // terminating a valid stream. Keep the default, but allow QUIC when a host's
+  // logs show otherwise-valid media responses being cut off by the tunnel.
+  console.log(`[Status] Cloudflare tunnel transport protocol: ${tunnelProtocol} (override with CLOUDFLARE_TUNNEL_PROTOCOL=http2|quic).`);
+
+  let args;
+  if (namedToken) {
+    console.log('[Status] Using configured Cloudflare Named Tunnel token (production mode, zero rate limits).');
+    args = [
+      'tunnel',
+      '--no-autoupdate',
+      '--edge-ip-version', '4',
+      '--protocol', tunnelProtocol,
+      'run',
+      '--token', namedToken
+    ];
+  } else {
+    // Tunnel configuration for maximum stability:
+    // 1. --protocol http2 (default): HTTP/2 multiplexing over TCP eliminates UDP packet drops.
+    //    Set CLOUDFLARE_TUNNEL_PROTOCOL=quic only when correlated logs show the
+    //    tunnel closing otherwise-valid media responses.
+    // 2. --edge-ip-version 4: Restricts Cloudflare edge traffic to IPv4 (avoids erratic IPv6 ISP peering)
+    // 3. --retries 10: Aggressive edge reconnects on network jitter
+    // 4. --no-autoupdate: Prevents unexpected update attempts while streaming
+    // 5. --url http://127.0.0.1:${PORT}: Strict IPv4 loopback eliminates Windows localhost [::1] 502s
+    args = [
+      'tunnel',
+      '--protocol', tunnelProtocol,
+      '--edge-ip-version', '4',
+      '--retries', '10',
+      '--no-autoupdate',
+      '--url', `http://127.0.0.1:${PORT}`
+    ];
+  }
 
   const tunnel = spawn(cloudflaredPath, args, {
     stdio: ['ignore', 'pipe', 'pipe']
   });
   activeTunnelProc = tunnel;
+
+  if (namedToken && configuredUrl && currentTunnelUrl !== configuredUrl) {
+    currentTunnelUrl = configuredUrl;
+    restartAttempts = 0;
+    consecutiveWatchdogFailures = 0;
+    console.log('\n======================================================================');
+    console.log('🎉 CLOUDFLARE PERMANENT NAMED TUNNEL ACTIVE:');
+    console.log(`👉  ${currentTunnelUrl}`);
+    console.log('======================================================================\n');
+    registerWithServer(currentTunnelUrl).then((result) => {
+      if (!result?.registered) {
+        console.error('[Tunnel] Server did not register this tunnel.');
+        return;
+      }
+      const delivery = result.telegram || {};
+      console.log(`[Telegram] Tunnel registered. Delivery succeeded for ${delivery.succeeded || 0}/${delivery.attempted || 0} approved recipient(s).`);
+    });
+  }
 
   function parseOutput(data) {
     const rawText = data.toString();
@@ -248,14 +294,18 @@ function spawnTunnelProcess() {
     if (isShuttingDown) return;
 
     console.warn(`\n[Tunnel] Cloudflare tunnel process exited (exit code: ${code}). Initiating auto-recovery...`);
-    currentTunnelUrl = null;
-    await unregisterTunnel();
+    if (currentTunnelUrl) {
+      await unregisterTunnel();
+      currentTunnelUrl = null;
+    }
 
     restartAttempts++;
     let delayMs = Math.min(2000 * Math.pow(1.5, restartAttempts - 1), 20000);
     if (wasRateLimited) {
-      delayMs = 60000;
-      console.warn(`[Tunnel] Cloudflare quick tunnel was rate-limited (status 429). Waiting ${Math.round(delayMs / 1000)}s for Cloudflare cooldown...`);
+      delayMs = 180000;
+      console.warn(`[Tunnel] Cloudflare Quick Tunnel API returned HTTP 429 (rate-limited).`);
+      console.warn(`[Tunnel] Pausing auto-recovery for 3 minutes to allow Cloudflare's IP rate-limit window to reset...`);
+      console.warn(`[Tunnel] Tip: For 100% uptime with zero rate limits, add CLOUDFLARE_TUNNEL_TOKEN to server/.env`);
       wasRateLimited = false;
     } else {
       console.log(`[Tunnel] Reconnecting in ${(delayMs / 1000).toFixed(1)}s (recovery attempt ${restartAttempts})...`);
@@ -281,6 +331,9 @@ async function startTunnel() {
     console.log('Exiting duplicate launcher to prevent URL conflicts.');
     process.exit(0);
   }
+
+  installKeepAwakeLifecycle();
+  startKeepAwake();
 
   // 2. Clean up any orphaned quick-tunnel processes from previous crashes
   cleanupOrphanedQuickTunnels();
@@ -312,6 +365,7 @@ async function startTunnel() {
       const buildExit = await new Promise(resolve => build.once('exit', code => resolve(code ?? 1)));
       if (buildExit !== 0) {
         console.error('[Tunnel] Client build failed; no public tunnel was started.');
+        stopKeepAwake();
         processLock.releaseTunnelLock();
         process.exitCode = 1;
         return;
@@ -332,6 +386,7 @@ async function startTunnel() {
   if (secureStatus?.remoteAuthorization !== 'cookie-v1' || secureStatus?.internalStreamProxy !== 'process-token-v1') {
     console.error(`[Tunnel] Refusing to expose port ${PORT}: its server does not advertise the current secure authorization protocol.`);
     console.error('[Tunnel] Stop the old server process, rebuild with start.bat, and retry. No tunnel was created.');
+    stopKeepAwake();
     processLock.releaseTunnelLock();
     process.exitCode = 1;
     return;
@@ -350,6 +405,7 @@ async function startTunnel() {
     if (watchdogInterval) clearInterval(watchdogInterval);
 
     console.log('\n[Status] Stopping Cloudflare tunnel...');
+    stopKeepAwake();
     if (activeTunnelProc) {
       killProcessTree(activeTunnelProc);
       activeTunnelProc = null;
@@ -362,6 +418,7 @@ async function startTunnel() {
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
   process.on('exit', () => {
+    stopKeepAwake();
     if (activeTunnelProc) {
       killProcessTree(activeTunnelProc);
     }

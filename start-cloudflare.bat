@@ -1,5 +1,5 @@
 @echo off
-title errorrTube - Cloudflare Remote Access & Telegram Delivery
+title errorrTube - Cloudflare Remote Access ^& Telegram Delivery
 cd /d "%~dp0"
 
 echo ==============================================================

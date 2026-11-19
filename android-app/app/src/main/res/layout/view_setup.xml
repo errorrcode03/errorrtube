@@ -132,18 +132,85 @@
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
+        <LinearLayout
+            android:id="@+id/inviteSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:fontFamily="sans-serif-medium"
+                android:letterSpacing="0.08"
+                android:text="@string/setup_invite_label"
+                android:textAllCaps="true"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp" />
+
+            <EditText
+                android:id="@+id/inviteInput"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input"
+                android:fontFamily="monospace"
+                android:gravity="center_vertical"
+                android:hint="@string/setup_invite_hint"
+                android:imeOptions="actionGo"
+                android:importantForAutofill="no"
+                android:inputType="textUri|textNoSuggestions"
+                android:maxLines="1"
+                android:minHeight="48dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:saveEnabled="false"
+                android:scrollHorizontally="true"
+                android:singleLine="true"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_muted"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:lineSpacingExtra="2dp"
+                android:text="@string/setup_invite_help"
+                android:textColor="@color/text_muted"
+                android:textSize="12sp" />
+        </LinearLayout>
+
         <Button
-            android:id="@+id/connectButton"
+            android:id="@+id/signInButton"
             android:layout_width="match_parent"
             android:layout_height="52dp"
             android:layout_marginTop="18dp"
             android:background="@drawable/bg_button_primary"
+            android:drawableStart="@drawable/ic_login"
+            android:drawablePadding="8dp"
+            android:drawableTint="@color/white"
+            android:fontFamily="sans-serif-medium"
+            android:stateListAnimator="@null"
+            android:text="@string/setup_sign_in"
+            android:textAllCaps="false"
+            android:textColor="@color/white"
+            android:textSize="15sp" />
+
+        <Button
+            android:id="@+id/connectButton"
+            android:layout_width="match_parent"
+            android:layout_height="50dp"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_button_secondary"
             android:fontFamily="sans-serif-medium"
             android:stateListAnimator="@null"
             android:text="@string/setup_connect"
             android:textAllCaps="false"
-            android:textColor="@color/white"
-            android:textSize="15sp" />
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
 
         <Button
             android:id="@+id/scanButton"

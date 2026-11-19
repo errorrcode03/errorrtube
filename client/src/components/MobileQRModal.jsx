@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import { useDrive } from '../context/DriveContext';
 import { getServerUrl } from '../utils/helpers';
 import { getPairingCodePreview } from '../utils/pairingState';
+import { useTvTrap } from '../tv/TvProvider';
 import {
   X,
   Smartphone,
@@ -13,7 +14,8 @@ import {
   RefreshCw,
   Send,
   Globe,
-  Monitor
+  Monitor,
+  Download
 } from 'lucide-react';
 
 function hostAdminHeaders(adminToken) {
@@ -27,6 +29,7 @@ export default function MobileQRModal() {
   const [copiedRemote, setCopiedRemote] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSendingTelegram, setIsSendingTelegram] = useState(false);
+  const dialogRef = useRef(null);
   const [pairingLink, setPairingLink] = useState(null);
   const [targetNetwork, setTargetNetwork] = useState('lan');
   const [linkError, setLinkError] = useState('');
@@ -90,8 +93,6 @@ export default function MobileQRModal() {
     };
   }, [isMobileQRModalOpen, setIsMobileQRModalOpen, fetchNetworkInfo, createPairingLink, refreshDeviceAccess]);
 
-  if (!isMobileQRModalOpen) return null;
-
   const handleClose = () => {
     if (window.location.hash === '#qr') {
       window.history.back();
@@ -99,6 +100,11 @@ export default function MobileQRModal() {
       setIsMobileQRModalOpen(false);
     }
   };
+
+  // Trap remote focus in the QR dialog; Back/Escape returns to the opener.
+  useTvTrap(dialogRef, Boolean(isMobileQRModalOpen), handleClose);
+
+  if (!isMobileQRModalOpen) return null;
 
   const localhostUrl = `http://localhost:${networkInfo?.clientPort || networkInfo?.serverPort || 5000}`;
   const pairingUrl = pairingLink?.clientUrl || '';
@@ -170,7 +176,9 @@ export default function MobileQRModal() {
       role="dialog"
       aria-modal="true"
       aria-labelledby="qr-modal-title"
-      className="fixed inset-0 z-50 bg-[#080808]/90 flex items-center justify-center p-4"
+      ref={dialogRef}
+      data-tv-scope="qr-dialog"
+      className="tv-safe-overlay fixed inset-0 z-50 bg-[#080808]/90 flex items-center justify-center p-4"
     >
       <div className="bg-[#121212] border border-[#222222] rounded-2xl max-w-md w-full max-h-[92vh] overflow-y-auto shadow-2xl">
         {/* Modal Header */}
@@ -337,9 +345,20 @@ export default function MobileQRModal() {
           </button>
           {linkError && <p role="alert" className="w-full text-left text-xs text-amber-300 mb-3">{linkError}</p>}
 
-          <p className="text-xs text-neutral-300 font-medium mb-3">
+          <p className="text-xs text-neutral-300 font-medium mb-1">
             Scan with Android app or open in your mobile browser to pair with the host library.
           </p>
+          <div className="w-full flex items-center justify-center gap-1.5 text-[11px] text-neutral-400 mb-3">
+            <span>Need the Android app?</span>
+            <a
+              href="/api/download-apk"
+              download="errorrTube.apk"
+              className="text-red-400 hover:text-red-300 underline font-medium inline-flex items-center gap-1"
+            >
+              <Download className="w-3 h-3" />
+              <span>Download APK</span>
+            </a>
+          </div>
 
           <div className="w-full flex items-center bg-[#0a0a0a] border border-[#222222] rounded-xl px-3 py-2 text-xs mb-3 justify-between" title={pairingUrl || undefined}>
             <span className="min-w-0 mr-2 text-left">
@@ -359,7 +378,7 @@ export default function MobileQRModal() {
 
           <div className="w-full p-3 bg-[#211a10] border border-amber-800/40 rounded-xl text-left text-[11px] text-amber-100/90 mb-4 space-y-1.5">
             <p><strong>Link:</strong> usable until this server stops or restarts. The server must stay running while it is claimed.</p>
-            <p><strong>Device session:</strong> lasts 7 days after pairing and is separate from the link. It belongs to the browser profile and hostname that claimed it.</p>
+            <p><strong>Device session:</strong> permanent once paired and separate from the link. It belongs to the browser profile and hostname that claimed it.</p>
             <p><strong>Keep it private:</strong> anyone who gets an unused link could claim it first. Creating another link does not invalidate earlier links.</p>
           </div>
 
@@ -418,7 +437,7 @@ export default function MobileQRModal() {
                 </div>
                 {deviceAccess.devices?.map((device) => (
                   <div key={device.id} className="flex items-center justify-between gap-3 border-t border-[#292936] py-2 text-[10px]">
-                    <span className="min-w-0 text-neutral-300 truncate" title={device.deviceName}>{device.deviceName} · expires {new Date(device.expiresAt).toLocaleDateString()}</span>
+                    <span className="min-w-0 text-neutral-300 truncate" title={device.deviceName}>{device.deviceName} · {device.expiresAt ? `expires ${new Date(device.expiresAt).toLocaleDateString()}` : 'permanent session'}</span>
                     <button onClick={() => void revokeDevice(device.id)} disabled={revokingId === device.id} className="text-red-300 disabled:opacity-40 shrink-0">
                       {revokingId === device.id ? 'Revoking…' : 'Revoke'}
                     </button>
@@ -435,7 +454,7 @@ export default function MobileQRModal() {
         <div className="p-4 bg-[#0e0e0e] border-t border-[#1f1f1f] flex items-center justify-between text-xs text-neutral-400">
           <div className="flex items-center gap-1.5 text-neutral-400">
             <ShieldCheck className="w-4 h-4 text-[#dc2626]" />
-            <span>One-use private link • 7-day device session</span>
+            <span>One-use private link • Permanent device session</span>
           </div>
           <button
             onClick={handleClose}

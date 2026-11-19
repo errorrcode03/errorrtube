@@ -27,7 +27,7 @@ class TelegramBotEngine {
     this.conflictCount = 0;
   }
 
-  init({ botToken, adminChatId, getLocalIp, getPort, getActiveCloudflareUrl, createPairingToken, revokeTelegramChat, revokeTelegramPairingTokens, getDeviceCount } = {}) {
+  init({ botToken, adminChatId, getLocalIp, getPort, getActiveCloudflareUrl, getPublicOrigin, isOpenRegistration, isMultiUser, createPairingToken, revokeTelegramChat, revokeTelegramPairingTokens, getDeviceCount } = {}) {
     if (this.initialized) return Boolean(this.botToken);
     this.initialized = true;
     this.botToken = String(botToken || process.env.TELEGRAM_BOT_TOKEN || '').trim();
@@ -36,6 +36,9 @@ class TelegramBotEngine {
       getLocalIp: getLocalIp || (() => '127.0.0.1'),
       getPort: getPort || (() => 5000),
       getActiveCloudflareUrl: getActiveCloudflareUrl || (() => null),
+      getPublicOrigin: getPublicOrigin || (() => (process.env.PUBLIC_ORIGIN || '').trim().replace(/\/+$/, '')),
+      isOpenRegistration: isOpenRegistration || (() => false),
+      isMultiUser: isMultiUser || (() => false),
       createPairingToken: createPairingToken || (() => null),
       revokeTelegramChat: revokeTelegramChat || (() => {}),
       revokeTelegramPairingTokens: revokeTelegramPairingTokens || (() => {}),
@@ -316,6 +319,8 @@ class TelegramBotEngine {
     if (command.name === 'start') {
       if (isOwner) {
         await this.sendOwnerWelcome(chatId, firstName);
+      } else if (this.isPermanentWebsiteMode()) {
+        await this.sendWebsiteLink(chatId, firstName);
       } else if (subscriber.approved && !subscriber.revoked) {
         await this.sendFreshPairingLink(chatId, firstName);
       } else {
@@ -334,18 +339,54 @@ class TelegramBotEngine {
       return;
     }
 
-    if (!subscriber.approved || subscriber.revoked) {
-      await this.sendToChat(chatId, 'This bot is private. Send /start to request approval from the owner; links are issued only after approval.');
+    if (command.name === 'link' || command.name === 'pair') {
+      if (this.isPermanentWebsiteMode()) {
+        await this.sendWebsiteLink(chatId, firstName);
+        return;
+      }
+      if (!subscriber.approved || subscriber.revoked) {
+        await this.sendToChat(chatId, 'This bot is private. Send /start to request approval from the owner; links are issued only after approval.');
+        return;
+      }
+      await this.sendFreshPairingLink(chatId, firstName);
       return;
     }
 
-    if (command.name === 'link' || command.name === 'pair') await this.sendFreshPairingLink(chatId, firstName);
-    else if (command.name === 'status') await this.sendServerStatus(chatId);
+    if (!subscriber.approved || subscriber.revoked) {
+      if (!this.isPermanentWebsiteMode()) {
+        await this.sendToChat(chatId, 'This bot is private. Send /start to request approval from the owner; links are issued only after approval.');
+        return;
+      }
+    }
+
+    if (command.name === 'status') await this.sendServerStatus(chatId);
     else if (command.name === 'help') await this.sendHelp(chatId, firstName);
     else await this.sendHelp(chatId, firstName);
   }
 
   async sendOwnerWelcome(chatId, firstName) {
+    if (this.isPermanentWebsiteMode()) {
+      const { websiteUrl } = this.getBaseUrls();
+      const primaryUrl = websiteUrl || 'https://errorrtube.in';
+      const apkUrl = `${primaryUrl.replace(/\/+$/, '')}/errorrtube.apk`;
+
+      const message = `👑 <b>Welcome, errorrTube Owner (${escapeHtml(firstName)})!</b>\n\n` +
+        `Your errorrTube Telegram bot is active.\n\n` +
+        `🌐 <b>Permanent Website:</b>\n` +
+        `<a href="${escapeHtml(primaryUrl)}">${escapeHtml(primaryUrl)}</a>\n\n` +
+        `📱 <b>Android APK:</b>\n` +
+        `<a href="${escapeHtml(apkUrl)}">${escapeHtml(apkUrl)}</a>\n\n` +
+        `Users can stream from anywhere on mobile data or Wi-Fi without LAN or pairing.\n\n` +
+        `When users type <code>/link</code>, they will automatically receive the permanent website link.\n\n` +
+        `<b>Commands:</b>\n` +
+        `• <code>/link</code> — Get website link\n` +
+        `• <code>/status</code> — Server status\n` +
+        `• <code>/subscribers</code> — View subscribers list`;
+
+      await this.sendToChat(chatId, message);
+      return;
+    }
+
     const links = this.createRecipientLinks(chatId);
     const wifiUrl = links?.wifiUrl || this.getBaseUrls().lanUrl;
     const remoteUrl = links?.remoteUrl || this.getBaseUrls().remoteUrl || 'Tunnel offline';
@@ -470,14 +511,47 @@ class TelegramBotEngine {
     };
   }
 
+  isPermanentWebsiteMode() {
+    const origin = (this.callbacks.getPublicOrigin ? this.callbacks.getPublicOrigin() : (process.env.PUBLIC_ORIGIN || '')).trim().replace(/\/+$/, '');
+    const isMulti = this.callbacks.isMultiUser ? this.callbacks.isMultiUser() : false;
+    const isOpen = this.callbacks.isOpenRegistration ? this.callbacks.isOpenRegistration() : false;
+    return Boolean(origin && (isMulti || isOpen));
+  }
+
   getBaseUrls() {
     const localIp = this.callbacks.getLocalIp();
     const port = this.callbacks.getPort();
+    const publicOrigin = (this.callbacks.getPublicOrigin ? this.callbacks.getPublicOrigin() : (process.env.PUBLIC_ORIGIN || '')).trim().replace(/\/+$/, '');
     const cloudflareUrl = this.callbacks.getActiveCloudflareUrl();
+
+    let remoteUrl = null;
+    if (publicOrigin && this.isPermanentWebsiteMode()) {
+      remoteUrl = `${publicOrigin}/`;
+    } else if (cloudflareUrl) {
+      remoteUrl = `${cloudflareUrl.replace(/\/+$/, '')}/`;
+    }
+
     return {
       lanUrl: `http://${localIp}:${port}/`,
-      remoteUrl: cloudflareUrl ? `${cloudflareUrl.replace(/\/+$/, '')}/` : null
+      remoteUrl,
+      websiteUrl: (publicOrigin && this.isPermanentWebsiteMode()) ? publicOrigin : (cloudflareUrl ? cloudflareUrl.replace(/\/+$/, '') : `http://${localIp}:${port}`)
     };
+  }
+
+  async sendWebsiteLink(chatId, firstName) {
+    const { websiteUrl } = this.getBaseUrls();
+    const primaryUrl = websiteUrl || 'https://errorrtube.in';
+    const apkUrl = `${primaryUrl.replace(/\/+$/, '')}/errorrtube.apk`;
+
+    const message = `🎬 <b>errorrTube Streaming Website</b>\n\n` +
+      `Hi <b>${escapeHtml(firstName)}</b>! Here is the link to access errorrTube:\n\n` +
+      `🌐 <b>Website:</b>\n` +
+      `<a href="${escapeHtml(primaryUrl)}">${escapeHtml(primaryUrl)}</a>\n\n` +
+      `📱 <b>Android App:</b>\n` +
+      `<a href="${escapeHtml(apkUrl)}">Download APK</a>\n\n` +
+      `Sign in directly with your Google account to access the library. Each user gets their own private watch history and progress!`;
+
+    return this.sendToChat(chatId, message);
   }
 
   async sendFreshPairingLink(chatId, firstName) {
@@ -494,12 +568,31 @@ class TelegramBotEngine {
   }
 
   async sendServerStatus(chatId) {
+    if (this.isPermanentWebsiteMode()) {
+      const { websiteUrl } = this.getBaseUrls();
+      const primaryUrl = websiteUrl || 'https://errorrtube.in';
+      const apkUrl = `${primaryUrl.replace(/\/+$/, '')}/errorrtube.apk`;
+      const message = `📊 <b>errorrTube status</b>\n\n` +
+        `🟢 Server: Online\n` +
+        `🌐 Permanent Website: ${escapeHtml(primaryUrl)}\n` +
+        `📱 Android APK: ${escapeHtml(apkUrl)}\n` +
+        `👥 Telegram subscribers: ${this.subscribers.size}`;
+      return this.sendToChat(chatId, message);
+    }
+
     const { lanUrl, remoteUrl } = this.getBaseUrls();
     const message = `📊 <b>errorrTube status</b>\n\n🟢 Server: Online\n🌐 Cloudflare tunnel: ${remoteUrl ? `Active (${escapeHtml(remoteUrl)})` : 'Inactive'}\n🏠 LAN (home network only): ${escapeHtml(lanUrl)}\n📱 Paired devices: ${Number(this.callbacks.getDeviceCount()) || 0}\n🤖 Approved Telegram chats: ${this.approvedRecipients().length}`;
     return this.sendToChat(chatId, message);
   }
 
   async sendHelp(chatId, firstName) {
+    if (this.isPermanentWebsiteMode()) {
+      const ownerCommands = String(chatId) === this.adminChatId
+        ? '\n\nOwner commands: /subscribers, /status'
+        : '';
+      return this.sendToChat(chatId, `📖 <b>errorrTube bot help</b>\n\nHi ${escapeHtml(firstName)}!\n/link — get the errorrTube website link\n/status — check server status${ownerCommands}`);
+    }
+
     const ownerCommands = String(chatId) === this.adminChatId
       ? '\nOwner commands: /subscribers, /approve CHAT_ID, /revoke CHAT_ID, /remove CHAT_ID.'
       : '';
@@ -563,12 +656,32 @@ class TelegramBotEngine {
   }
 
   async notifyStartup() {
+    if (this.isPermanentWebsiteMode()) {
+      const { websiteUrl } = this.getBaseUrls();
+      const primaryUrl = websiteUrl || 'https://errorrtube.in';
+      const apkUrl = `${primaryUrl.replace(/\/+$/, '')}/errorrtube.apk`;
+      const message = `🚀 <b>errorrTube Server Online</b>\n\n` +
+        `The server is running and ready for streaming.\n\n` +
+        `🌐 <b>Website:</b> <a href="${escapeHtml(primaryUrl)}">${escapeHtml(primaryUrl)}</a>\n` +
+        `📱 <b>Android APK:</b> <a href="${escapeHtml(apkUrl)}">Download APK</a>\n\n` +
+        `Send /link anytime to receive the streaming link.`;
+      return this.broadcast(message);
+    }
     const remote = this.callbacks.getActiveCloudflareUrl();
     const baseUrl = remote ? `${remote.replace(/\/+$/, '')}/` : this.getBaseUrls().lanUrl;
     return this.sendLinkNotice(baseUrl, remote ? 'errorrTube remote tunnel is online' : 'errorrTube server is online (home network)');
   }
 
   async sendCurrentLinks(baseUrl) {
+    if (this.isPermanentWebsiteMode()) {
+      const primaryUrl = this.getBaseUrls().websiteUrl || 'https://errorrtube.in';
+      const apkUrl = `${primaryUrl.replace(/\/+$/, '')}/errorrtube.apk`;
+      const message = `🎬 <b>errorrTube Streaming Link</b>\n\n` +
+        `🌐 <b>Website:</b> <a href="${escapeHtml(primaryUrl)}">${escapeHtml(primaryUrl)}</a>\n` +
+        `📱 <b>Android APK:</b> <a href="${escapeHtml(apkUrl)}">Download APK</a>\n\n` +
+        `Sign in directly with your Google account to access the library.`;
+      return this.broadcast(message);
+    }
     return this.sendLinkNotice(baseUrl, 'errorrTube streaming link');
   }
 

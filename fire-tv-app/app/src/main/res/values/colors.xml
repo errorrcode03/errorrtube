@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="app_background">#070709</color>
+    <color name="surface">#101015</color>
+    <color name="surface_alt">#1C1C1C</color>
+    <color name="border">#22222D</color>
+    <color name="border_subtle">#2E2E2E</color>
+    <color name="accent">#DC2626</color>
+    <color name="accent_glow">#1A0A0C</color>
+    <color name="tv_focus_ring">#EF4444</color>
+    <color name="tv_card_focus">#1F1F2B</color>
+    <color name="text_primary">#F4F4F6</color>
+    <color name="text_secondary">#A1A1AA</color>
+    <color name="text_muted">#71717A</color>
+    <color name="error">#F87171</color>
+    <color name="white">#FFFFFF</color>
+    <color name="black">#000000</color>
+</resources>

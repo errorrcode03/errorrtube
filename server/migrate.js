@@ -21,8 +21,8 @@ const cryptoUtils = require('./cryptoUtils');
 const storage = require('./storage');
 
 function resolveDataDir(customDir) {
-  if (customDir) return path.resolve(customDir);
-  if (process.env.DATA_DIR) return path.resolve(process.env.DATA_DIR);
+  if (customDir) return storage.resolveDataDir(customDir);
+  if (process.env.DATA_DIR) return storage.resolveDataDir(process.env.DATA_DIR);
   return storage.DATA_DIR;
 }
 
@@ -37,7 +37,8 @@ function createBackup(dataDir) {
     'watch_history.json',
     'accounts.json',
     'invites.json',
-    'media_cache.json'
+    'media_cache.json',
+    'view_counts.json'
   ];
 
   let backedUpCount = 0;
@@ -240,7 +241,8 @@ function rollbackMigration({ dataDir: customDir, backupTimestamp } = {}) {
     'watch_history.json',
     'accounts.json',
     'invites.json',
-    'media_cache.json'
+    'media_cache.json',
+    'view_counts.json'
   ];
 
   let restored = 0;

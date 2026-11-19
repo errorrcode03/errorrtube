@@ -16,6 +16,26 @@ const path = require('path');
 const fs = require('fs');
 const { spawnSync } = require('child_process');
 
+/**
+ * Resolve the admin token for local verification without embedding it in the
+ * repository. Prefer the process environment, then the gitignored server/.env.
+ */
+function resolveAdminToken() {
+  const fromEnv = (process.env.ADMIN_TOKEN || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const envFile = fs.readFileSync(path.join(__dirname, '.env'), 'utf8');
+    const line = envFile
+      .split('\n')
+      .map((entry) => entry.replace(/\r$/, ''))
+      .find((entry) => entry.trimStart().startsWith('ADMIN_TOKEN'));
+    if (!line) return '';
+    return line.slice(line.indexOf('=') + 1).trim().replace(/^['"]|['"]$/g, '');
+  } catch (_) {
+    return '';
+  }
+}
+
 function request(options, body = null) {
   return new Promise((resolve, reject) => {
     const req = http.request(options, (res) => {
@@ -68,6 +88,53 @@ async function run() {
   }
 
   const PORT = 5000;
+  const ADMIN_TOKEN = resolveAdminToken();
+  // Tests must never embed a live admin token; supply it through the environment.
+  const ADMIN_HEADERS = ADMIN_TOKEN ? { 'x-admin-token': ADMIN_TOKEN } : {};
+  let childServer = null;
+
+  const isRunning = await new Promise(resolve => {
+    const req = http.get(`http://127.0.0.1:${PORT}/api/health`, res => resolve(res.statusCode === 200));
+    req.on('error', () => resolve(false));
+    req.setTimeout(1000, () => { req.destroy(); resolve(false); });
+  });
+
+  if (!isRunning) {
+    const os = require('os');
+    const { spawn } = require('child_process');
+    const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'errorrtube-reg-test-'));
+    fs.writeFileSync(path.join(testDataDir, 'session.json'), JSON.stringify({
+      userEmail: 'test@example.invalid',
+      accessToken: '', refreshToken: '', clientSecret: '', clientId: '', apiKey: '',
+      targetFolderId: 'test-folder', tokenTimestamp: null
+    }));
+
+    childServer = spawn(process.execPath, [path.join(__dirname, 'index.js')], {
+      cwd: __dirname,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        NODE_ENV: 'production',
+        ACCOUNT_MODE: 'single',
+        REQUIRE_DEVICE_PAIRING: 'false',
+        DATA_DIR: testDataDir,
+        TELEGRAM_BOT_TOKEN: '',
+        TELEGRAM_CHAT_ID: '',
+        CLOUDFLARE_URL: ''
+      }
+    });
+
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 200));
+      const ready = await new Promise(resolve => {
+        const req = http.get(`http://127.0.0.1:${PORT}/api/health`, res => resolve(res.statusCode === 200));
+        req.on('error', () => resolve(false));
+        req.setTimeout(500, () => { req.destroy(); resolve(false); });
+      });
+      if (ready) break;
+    }
+  }
 
   // 1. Health endpoint exposes app identifier and cookie-v1 authorization
   const healthRes = await request({
@@ -88,7 +155,8 @@ async function run() {
     hostname: '127.0.0.1',
     port: PORT,
     path: '/api/transcode-capacity',
-    method: 'GET'
+    method: 'GET',
+    headers: { ...ADMIN_HEADERS }
   });
   const capData = JSON.parse(capRes.body);
   test(
@@ -111,7 +179,7 @@ async function run() {
     port: PORT,
     path: '/api/stream/demo-big-buck-bunny',
     method: 'GET',
-    headers: { Range: 'bytes=4096-8191' }
+    headers: { Range: 'bytes=4096-8191', ...ADMIN_HEADERS }
   });
   test(
     'Byte-range request returns HTTP 206 with exact Content-Range matching requested boundary',
@@ -191,7 +259,8 @@ async function run() {
     hostname: '127.0.0.1',
     port: PORT,
     path: '/api/history',
-    method: 'POST'
+    method: 'POST',
+    headers: { ...ADMIN_HEADERS }
   }, {
     fileId: 'demo-big-buck-bunny',
     currentTime: 42,
@@ -244,6 +313,9 @@ async function run() {
   console.log('\n======================================================================');
   console.log(`SUMMARY: ${passed}/${total} REGRESSION TESTS PASSED`);
   console.log('======================================================================\n');
+  if (childServer) {
+    try { childServer.kill(); } catch {}
+  }
 }
 
 run().catch((err) => {

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.errorrTube.FireTV" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/app_background</item>
+        <item name="android:colorBackground">@color/app_background</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="colorAccent">@color/accent</item>
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorPrimaryDark">@color/app_background</item>
+        <item name="colorControlActivated">@color/tv_focus_ring</item>
+    </style>
+
+    <style name="Theme.errorrTube.FireTV.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/app_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/logo_firetv_16x9</item>
+        <item name="postSplashScreenTheme">@style/Theme.errorrTube.FireTV</item>
+    </style>
+</resources>

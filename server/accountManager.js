@@ -1,16 +1,19 @@
 /**
  * server/accountManager.js
- * 
- * Account, Device Session, Invite, and Android Handoff Management.
- * 
- * Guarantees:
- * - Server-validated session cookies only; client-supplied userId/email is never trusted.
- * - Google refresh tokens encrypted at rest via AES-256-GCM.
- * - Device session tokens stored as SHA-256 hashes on disk.
- * - Independent session revocation across devices.
- * - Admin controls for account status, session revocation, and invite generation.
- * - Single-use short-lived handoff tokens for Android WebView login without embedded OAuth.
- * - Safe atomic disk writes. Configurable dataDir for isolated unit tests.
+ *
+ * Account, device session, invitation, and Android handoff management for
+ * errorrTube multi-user mode.
+ *
+ * Security properties:
+ * - Identity is created only from server-validated Google data.
+ * - Role/ownership is assigned server-side by an atomic one-time bootstrap.
+ * - Invitations are consumed atomically (no replay / concurrent overuse).
+ * - Refresh tokens are encrypted at rest with AES-256-GCM.
+ * - Session and handoff secrets are high entropy; session tokens are stored as
+ *   SHA-256 hashes on disk.
+ * - Account/invite/session mutations use txnStore's cross-process lock and
+ *   atomic rename so concurrent JSON updates cannot lose data.
+ * - Configurable dataDir for isolated tests.
  */
 
 const fs = require('fs');
@@ -18,27 +21,46 @@ const path = require('path');
 const crypto = require('crypto');
 const cryptoUtils = require('./cryptoUtils');
 const storage = require('./storage');
+const txnStore = require('./txnStore');
 
-function atomicWriteJson(filePath, data) {
-  const tempPath = `${filePath}.${Date.now()}.${Math.random().toString(36).substring(2, 6)}.tmp`;
+const DEFAULT_SESSION_TTL_MS = null; // Permanent session (no expiry)
+const DEFAULT_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_INVITE_USES = 10000;
+const HANDOFF_DEFAULT_TTL_MS = 60 * 1000;
+
+function accountError(code, message, status = 403) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
+function normalizeEmail(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function isValidEmail(value) {
+  const email = normalizeEmail(value);
+  return email.length > 2 && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  if (left.length !== right.length) return false;
   try {
-    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tempPath, filePath);
-  } catch (err) {
-    try {
-      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    } catch (writeErr) {
-      console.warn(`[AccountManager] Failed to write file ${filePath}:`, writeErr.message);
-    }
+    return crypto.timingSafeEqual(left, right);
+  } catch {
+    return false;
   }
 }
 
 class AccountManager {
   constructor(options = {}) {
     this.dataDir = options.dataDir
-      ? path.resolve(options.dataDir)
-      : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : storage.DATA_DIR);
+      ? storage.resolveDataDir(options.dataDir)
+      : (process.env.DATA_DIR ? storage.resolveDataDir(process.env.DATA_DIR) : storage.DATA_DIR);
 
     if (!fs.existsSync(this.dataDir)) {
       try { fs.mkdirSync(this.dataDir, { recursive: true }); } catch {}
@@ -48,17 +70,10 @@ class AccountManager {
     this.deviceSessionsFile = path.join(this.dataDir, 'device_sessions.json');
     this.invitesFile = path.join(this.dataDir, 'invites.json');
 
-    // In-memory single-use Android handoff registry (TTL: 60s)
+    // In-memory single-use Android handoff registry. Handoffs are deliberately
+    // not persisted: a server restart invalidates any in-flight login.
     this.handoffs = new Map();
 
-    // In-memory per-account access token cache
-    // accountId -> { accessToken, expiresAt }
-    this.accessTokenCache = new Map();
-
-    // In-memory per-account token refresh promises to prevent stampedes
-    this.refreshPromises = new Map();
-
-    // Clean up expired handoffs periodically
     this.cleanupTimer = setInterval(() => {
       const now = Date.now();
       for (const [code, item] of this.handoffs.entries()) {
@@ -73,69 +88,253 @@ class AccountManager {
   }
 
   // --------------------------------------------------------------------------
-  // Persistence Helpers
+  // Persistence helpers
   // --------------------------------------------------------------------------
-  _loadAccounts() {
-    try {
-      if (fs.existsSync(this.accountsFile)) {
-        return JSON.parse(fs.readFileSync(this.accountsFile, 'utf8'));
-      }
-    } catch (err) {
-      console.warn('[AccountManager] Read accounts warning:', err.message);
-    }
-    return {};
+  _readAccounts() {
+    return txnStore.readJson(this.accountsFile, {});
   }
 
-  _saveAccounts(accounts) {
-    atomicWriteJson(this.accountsFile, accounts);
+  _readInvites() {
+    return txnStore.readJson(this.invitesFile, {});
   }
 
-  _loadDeviceSessions() {
-    try {
-      if (fs.existsSync(this.deviceSessionsFile)) {
-        return JSON.parse(fs.readFileSync(this.deviceSessionsFile, 'utf8'));
-      }
-    } catch (err) {
-      console.warn('[AccountManager] Read device sessions warning:', err.message);
-    }
-    return {};
+  _readSessions() {
+    return txnStore.readJson(this.deviceSessionsFile, {});
   }
 
-  _saveDeviceSessions(sessions) {
-    atomicWriteJson(this.deviceSessionsFile, sessions);
+  _writeAccounts(accounts) {
+    txnStore.writeJsonAtomic(this.accountsFile, accounts);
   }
 
-  _loadInvites() {
-    try {
-      if (fs.existsSync(this.invitesFile)) {
-        return JSON.parse(fs.readFileSync(this.invitesFile, 'utf8'));
-      }
-    } catch (err) {
-      console.warn('[AccountManager] Read invites warning:', err.message);
-    }
-    return {};
+  _writeInvites(invites) {
+    txnStore.writeJsonAtomic(this.invitesFile, invites);
   }
 
-  _saveInvites(invites) {
-    atomicWriteJson(this.invitesFile, invites);
+  _writeSessions(sessions) {
+    txnStore.writeJsonAtomic(this.deviceSessionsFile, sessions);
+  }
+
+  _withStoreLock(fn, includeInvites = false) {
+    const files = includeInvites
+      ? [this.accountsFile, this.invitesFile]
+      : [this.accountsFile];
+    return txnStore.withLocks(files, fn);
   }
 
   // --------------------------------------------------------------------------
-  // Account Operations
+  // Account operations
   // --------------------------------------------------------------------------
-  createAccount({ googleSub, email, name, picture, refreshToken, targetFolderId, role = 'user', invitedBy = null }) {
-    if (!email) throw new Error('Email is required to create an account');
-    const normalizedEmail = email.trim().toLowerCase();
-    const accounts = this._loadAccounts();
+  _findAccount(accounts, { googleSub, email } = {}) {
+    const normalizedEmail = normalizeEmail(email);
+    return Object.values(accounts).find((acc) => {
+      if (googleSub && acc.googleSub && acc.googleSub === googleSub) return true;
+      return Boolean(normalizedEmail && acc.email && normalizeEmail(acc.email) === normalizedEmail);
+    }) || null;
+  }
 
-    // Check if account already exists by googleSub or email
-    for (const acc of Object.values(accounts)) {
-      if ((googleSub && acc.googleSub === googleSub) || (acc.email && acc.email.toLowerCase() === normalizedEmail)) {
-        throw new Error(`Account already exists for ${normalizedEmail}`);
+  getOwnerAccount() {
+    const accounts = this._readAccounts();
+    return Object.values(accounts).find((acc) => acc.role === 'owner') || null;
+  }
+
+  hasOwner() {
+    return Boolean(this.getOwnerAccount());
+  }
+
+  createAccount({
+    googleSub,
+    email,
+    name,
+    picture,
+    refreshToken,
+    targetFolderId,
+    role = 'member',
+    invitedBy = null
+  } = {}) {
+    if (!isValidEmail(email)) throw accountError('INVALID_EMAIL', 'A valid Google email is required to create an account', 400);
+    return this._withStoreLock(() => {
+      const accounts = this._readAccounts();
+      const existing = this._findAccount(accounts, { googleSub, email });
+      if (existing) {
+        throw accountError('ACCOUNT_EXISTS', `Account already exists for ${normalizeEmail(email)}`, 409);
       }
+      const isFirst = Object.keys(accounts).length === 0;
+      // Never allow a caller (including a test or an admin route) to mint a
+      // second owner or promote an arbitrary later account.
+      const resolvedRole = isFirst && role === 'owner' ? 'owner' : 'member';
+      const created = this._createAccountLocked(accounts, {
+        googleSub,
+        email,
+        name,
+        picture,
+        refreshToken,
+        targetFolderId,
+        role: resolvedRole,
+        invitedBy
+      });
+      this._writeAccounts(accounts);
+      return this.sanitizeAccount(created);
+    });
+  }
+
+  /**
+   * Atomic registration entry point for the OAuth callback.
+   *
+   * Validation, owner bootstrap, invite consumption, and account creation all
+   * happen inside one lock. This prevents two concurrent first sign-ins from
+   * both becoming owner and prevents an invite from being used twice.
+   *
+   * @returns {{created: boolean, account: object, role: string, invite?: object}}
+   */
+  registerAccount({
+    googleSub,
+    email,
+    name,
+    picture,
+    refreshToken,
+    targetFolderId,
+    inviteCode = null,
+    requireInvite = true,
+    ownerEmail = null,
+    ownerBootstrapCode = null,
+    allowOpenOwnerBootstrap = false,
+    hasLibrarySource = false
+  } = {}) {
+    const normalizedEmail = normalizeEmail(email);
+    if (!googleSub || typeof googleSub !== 'string') {
+      throw accountError('GOOGLE_SUB_REQUIRED', 'Google account identifier is required', 401);
+    }
+    if (!isValidEmail(normalizedEmail)) {
+      throw accountError('INVALID_EMAIL', 'Google did not return a verified email address', 401);
     }
 
-    const id = `acc_${crypto.randomBytes(8).toString('hex')}`;
+    return this._withStoreLock(() => {
+      const accounts = this._readAccounts();
+      const invites = this._readInvites();
+      const existing = this._findAccount(accounts, { googleSub, email: normalizedEmail });
+
+      if (existing) {
+        if (existing.status === 'disabled') {
+          throw accountError('ACCOUNT_DISABLED', 'This account has been disabled by an administrator.', 403);
+        }
+        const updates = {
+          googleSub: existing.googleSub || googleSub,
+          name: name || existing.name,
+          picture: picture || existing.picture,
+          lastLoginAt: Date.now()
+        };
+        if (refreshToken) updates.refreshToken = refreshToken;
+        const updated = this._applyAccountUpdates(accounts, existing.id, updates);
+        this._writeAccounts(accounts);
+        return { created: false, account: this.sanitizeAccount(updated), role: updated.role };
+      }
+
+      const isBootstrap = Object.keys(accounts).length === 0;
+      let role = 'member';
+      let invitedBy = null;
+      let consumedInvite = null;
+
+      if (isBootstrap) {
+        const configuredOwnerEmail = normalizeEmail(ownerEmail || process.env.OWNER_EMAIL || '');
+        const configuredBootstrapCode = String(
+          ownerBootstrapCode || process.env.OWNER_BOOTSTRAP_CODE || ''
+        ).trim();
+        const isProduction = (process.env.NODE_ENV || '').toLowerCase() === 'production';
+
+        if (configuredBootstrapCode) {
+          if (!safeEqual(String(inviteCode || '').trim(), configuredBootstrapCode)) {
+            if (configuredOwnerEmail && configuredOwnerEmail !== normalizedEmail) {
+              throw accountError('OWNER_BOOTSTRAP_REQUIRED',
+                'This server is waiting for its owner to complete first-time setup. Use the owner sign-in link or configure OWNER_EMAIL.',
+                403);
+            }
+            throw accountError('OWNER_BOOTSTRAP_INVALID',
+              'The owner bootstrap code is invalid. Use the owner bootstrap link created from the server configuration.',
+              403);
+          }
+        } else if (configuredOwnerEmail) {
+          if (configuredOwnerEmail !== normalizedEmail) {
+            throw accountError('OWNER_BOOTSTRAP_REQUIRED',
+              'This server is waiting for its configured owner account to sign in first. Ask the owner to complete setup.',
+              403);
+          }
+        } else if (allowOpenOwnerBootstrap && !isProduction) {
+          // Local development only. Production startup rejects this unless the
+          // owner explicitly opts in with ALLOW_OPEN_OWNER_BOOTSTRAP=true.
+        } else {
+          throw accountError('OWNER_BOOTSTRAP_REQUIRED',
+            'First-owner setup is not configured. Set OWNER_EMAIL or OWNER_BOOTSTRAP_CODE on the server.',
+            503);
+        }
+
+        // The owner is the shared-library credential holder. Refuse to create
+        // the owner account without a usable library source.
+        if (!hasLibrarySource && !refreshToken) {
+          throw accountError('LIBRARY_SOURCE_REQUIRED',
+            'Owner setup needs Google Drive access. Sign in with the Drive permission and try again, or configure GOOGLE_REFRESH_TOKEN.',
+            503);
+        }
+        role = 'owner';
+      } else {
+        if (requireInvite !== false) {
+          const check = this._validateInviteLocked(invites, inviteCode, normalizedEmail);
+          if (!check.valid) {
+            throw accountError(
+              (`INVITE_${String(check.reason || 'invalid').toUpperCase()}`),
+              this._inviteMessage(check.reason),
+              403
+            );
+          }
+          consumedInvite = this._consumeInviteLocked(invites, inviteCode, normalizedEmail, null);
+          invitedBy = consumedInvite.createdBy || null;
+        } else if (inviteCode) {
+          // Open registration: an invite code is never required. If an invite
+          // was passed, consume it for attribution only if valid, but never block registration.
+          const check = this._validateInviteLocked(invites, inviteCode, normalizedEmail);
+          if (check.valid) {
+            try {
+              consumedInvite = this._consumeInviteLocked(invites, inviteCode, normalizedEmail, null);
+              invitedBy = consumedInvite?.createdBy || null;
+            } catch {}
+          }
+        }
+      }
+
+      const account = this._createAccountLocked(accounts, {
+        googleSub,
+        email: normalizedEmail,
+        name,
+        picture,
+        refreshToken,
+        targetFolderId,
+        role,
+        invitedBy
+      });
+      // Consume the invitation first. If the process crashes between writes,
+      // the user needs a new invite rather than the code becoming reusable.
+      if (consumedInvite) this._writeInvites(invites);
+      this._writeAccounts(accounts);
+      return {
+        created: true,
+        account: this.sanitizeAccount(account),
+        role,
+        invite: consumedInvite || null
+      };
+    }, true);
+  }
+
+  _createAccountLocked(accounts, {
+    googleSub,
+    email,
+    name,
+    picture,
+    refreshToken,
+    targetFolderId,
+    role,
+    invitedBy
+  }) {
+    const normalizedEmail = normalizeEmail(email);
+    const id = `acc_${crypto.randomBytes(12).toString('hex')}`;
     const encryptedRefreshToken = refreshToken ? cryptoUtils.encryptToken(refreshToken, this.dataDir) : null;
     const now = Date.now();
 
@@ -143,44 +342,43 @@ class AccountManager {
       id,
       googleSub: googleSub || null,
       email: normalizedEmail,
-      name: name || normalizedEmail.split('@')[0],
-      picture: picture || '',
+      name: (name || normalizedEmail.split('@')[0]).slice(0, 120),
+      picture: typeof picture === 'string' ? picture.slice(0, 1024) : '',
       role: role === 'owner' ? 'owner' : 'member',
       status: 'active',
       targetFolderId: targetFolderId || process.env.DEFAULT_FOLDER_ID || '1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z',
       encryptedRefreshToken,
       invitedBy: invitedBy || null,
+      preferences: {},
       createdAt: now,
       updatedAt: now,
       lastLoginAt: now
     };
 
     accounts[id] = newAccount;
-    this._saveAccounts(accounts);
-    return this.sanitizeAccount(newAccount);
+    return newAccount;
   }
 
   getAccountById(id) {
     if (!id) return null;
-    const accounts = this._loadAccounts();
+    const accounts = this._readAccounts();
     return accounts[id] || null;
   }
 
   getAccountByGoogleSub(sub) {
     if (!sub) return null;
-    const accounts = this._loadAccounts();
-    return Object.values(accounts).find(a => a.googleSub === sub) || null;
+    const accounts = this._readAccounts();
+    return Object.values(accounts).find((a) => a.googleSub === sub) || null;
   }
 
   getAccountByEmail(email) {
-    if (!email) return null;
-    const norm = email.trim().toLowerCase();
-    const accounts = this._loadAccounts();
-    return Object.values(accounts).find(a => a.email.toLowerCase() === norm) || null;
+    const normalized = normalizeEmail(email);
+    if (!normalized) return null;
+    const accounts = this._readAccounts();
+    return Object.values(accounts).find((a) => normalizeEmail(a.email) === normalized) || null;
   }
 
-  updateAccount(id, updates = {}) {
-    const accounts = this._loadAccounts();
+  _applyAccountUpdates(accounts, id, updates = {}) {
     const account = accounts[id];
     if (!account) return null;
 
@@ -188,55 +386,90 @@ class AccountManager {
       account.encryptedRefreshToken = updates.refreshToken
         ? cryptoUtils.encryptToken(updates.refreshToken, this.dataDir)
         : null;
-      // Invalidate cached access token when refresh token changes
-      this.accessTokenCache.delete(id);
     }
 
-    if (updates.name !== undefined) account.name = updates.name;
-    if (updates.picture !== undefined) account.picture = updates.picture;
-    if (updates.targetFolderId !== undefined) account.targetFolderId = updates.targetFolderId;
+    if (updates.name !== undefined) account.name = String(updates.name).slice(0, 120);
+    if (updates.picture !== undefined) account.picture = typeof updates.picture === 'string' ? updates.picture.slice(0, 1024) : '';
+    if (updates.targetFolderId !== undefined) {
+      account.targetFolderId = updates.targetFolderId;
+      account.folderSettings = {
+        ...(account.folderSettings || {}),
+        targetFolderId: updates.targetFolderId
+      };
+    }
+    if (updates.folderSettings && typeof updates.folderSettings === 'object' && !Array.isArray(updates.folderSettings)) {
+      account.folderSettings = {
+        ...(account.folderSettings || {}),
+        ...updates.folderSettings
+      };
+      if (typeof updates.folderSettings.targetFolderId === 'string') {
+        account.targetFolderId = updates.folderSettings.targetFolderId;
+      }
+    }
+    if (updates.preferences && typeof updates.preferences === 'object' && !Array.isArray(updates.preferences)) {
+      account.preferences = { ...(account.preferences || {}), ...updates.preferences };
+    }
     if (updates.googleSub !== undefined) account.googleSub = updates.googleSub;
     if (updates.status !== undefined && ['active', 'disabled'].includes(updates.status)) {
       account.status = updates.status;
-      if (updates.status === 'disabled') {
-        // Automatically revoke all sessions when account is disabled
-        this.revokeAllSessionsForAccount(id);
-      }
     }
-    if (updates.role !== undefined && ['owner', 'member', 'user'].includes(updates.role)) {
-      account.role = updates.role === 'user' ? 'member' : updates.role;
+    if (updates.role !== undefined && ['owner', 'member'].includes(updates.role)) {
+      account.role = updates.role;
     }
     if (updates.lastLoginAt) account.lastLoginAt = updates.lastLoginAt;
 
     account.updatedAt = Date.now();
     accounts[id] = account;
-    this._saveAccounts(accounts);
-    return this.sanitizeAccount(account);
+    return account;
+  }
+
+  updateAccount(id, updates = {}) {
+    return this._withStoreLock(() => {
+      const accounts = this._readAccounts();
+      if (!accounts[id]) return null;
+      const account = this._applyAccountUpdates(accounts, id, updates);
+      this._writeAccounts(accounts);
+      // Disabling an account revokes every session in a separate lock below.
+      if (updates.status === 'disabled') {
+        this.revokeAllSessionsForAccount(id);
+      }
+      return this.sanitizeAccount(account);
+    });
   }
 
   setAccountStatus(id, status) {
     return this.updateAccount(id, { status });
   }
 
+  /**
+   * Returns a structured decryption result so callers can distinguish a missing
+   * owner credential from one that exists but cannot be decrypted with the
+   * current DATA_DIR key. Never returns or logs the ciphertext or plaintext.
+   */
+  getDecryptedRefreshTokenDetailed(account) {
+    if (!account || !account.encryptedRefreshToken) {
+      return { ok: false, token: null, reason: 'missing_token' };
+    }
+    return cryptoUtils.decryptTokenDetailed(account.encryptedRefreshToken, this.dataDir);
+  }
+
   getDecryptedRefreshToken(account) {
-    if (!account || !account.encryptedRefreshToken) return null;
-    return cryptoUtils.decryptToken(account.encryptedRefreshToken, this.dataDir);
+    return this.getDecryptedRefreshTokenDetailed(account).token;
   }
 
   listAccounts() {
-    const accounts = this._loadAccounts();
-    const sessions = this._loadDeviceSessions();
+    const accounts = this._readAccounts();
+    const sessions = this._readSessions();
     const now = Date.now();
 
-    // Map active session count per account
     const sessionCountMap = {};
-    for (const s of Object.values(sessions)) {
-      if (!s.revoked && (!s.expiresAt || s.expiresAt > now)) {
-        sessionCountMap[s.accountId] = (sessionCountMap[s.accountId] || 0) + 1;
+    for (const session of Object.values(sessions)) {
+      if (!session.revoked && (!session.expiresAt || session.expiresAt > now)) {
+        sessionCountMap[session.accountId] = (sessionCountMap[session.accountId] || 0) + 1;
       }
     }
 
-    return Object.values(accounts).map(acc => ({
+    return Object.values(accounts).map((acc) => ({
       ...this.sanitizeAccount(acc),
       activeSessionCount: sessionCountMap[acc.id] || 0
     }));
@@ -250,7 +483,7 @@ class AccountManager {
   }
 
   // --------------------------------------------------------------------------
-  // Device Session Operations
+  // Device session operations
   // --------------------------------------------------------------------------
   createDeviceSession(arg1, arg2) {
     let opts = {};
@@ -259,76 +492,91 @@ class AccountManager {
     } else {
       opts = arg1 || {};
     }
-    const accountId = opts.accountId;
-    const clientType = opts.clientType || opts.deviceType || 'web';
-    const deviceName = opts.deviceName || opts.userAgent;
-    const ip = opts.ip || opts.ipAddress || '';
-    const ttlMs = opts.ttlMs || (7 * 24 * 60 * 60 * 1000);
 
-    const account = this.getAccountById(accountId);
-    if (!account) throw new Error('Account not found');
-    if (account.status !== 'active') throw new Error('Account is disabled');
+    return txnStore.withLocks([this.accountsFile, this.deviceSessionsFile], () => {
+      const accountId = opts.accountId;
+      const clientType = opts.clientType || opts.deviceType || 'web';
+      const configuredName = opts.deviceName || opts.userAgent || (clientType === 'android' ? 'Android App' : 'Web Browser');
+      const ip = opts.ip || opts.ipAddress || '';
+      const ttlMs = Number.isFinite(opts.ttlMs) && opts.ttlMs > 0 ? opts.ttlMs : DEFAULT_SESSION_TTL_MS;
 
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const tokenHash = cryptoUtils.hashToken(rawToken);
-    const now = Date.now();
-    const expiresAt = now + ttlMs;
-    const sessionId = `sess_${crypto.randomBytes(8).toString('hex')}`;
-    const deviceId = `dev_${crypto.randomBytes(8).toString('hex')}`;
+      const accounts = this._readAccounts();
+      const account = accounts[accountId];
+      if (!account) throw accountError('ACCOUNT_NOT_FOUND', 'Account not found', 404);
+      if (account.status !== 'active') throw accountError('ACCOUNT_DISABLED', 'Account is disabled', 403);
 
-    const sessions = this._loadDeviceSessions();
-    sessions[tokenHash] = {
-      tokenHash: true,
-      sessionId,
-      accountId,
-      deviceId,
-      deviceName: (deviceName || (clientType === 'android' ? 'Android App' : 'Web Browser')).slice(0, 100),
-      clientType,
-      ip: ip || '',
-      createdAt: now,
-      lastUsedAt: now,
-      expiresAt,
-      revoked: false
-    };
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = cryptoUtils.hashToken(rawToken);
+      const now = Date.now();
+      const expiresAt = ttlMs ? now + ttlMs : null;
+      const sessionId = `sess_${crypto.randomBytes(12).toString('hex')}`;
+      const deviceId = `dev_${crypto.randomBytes(12).toString('hex')}`;
 
-    this._saveDeviceSessions(sessions);
-    return {
-      rawToken,
-      sessionId,
-      deviceId,
-      expiresAt,
-      session: {
-        id: sessionId,
+      const sessions = this._readSessions();
+      sessions[tokenHash] = {
+        tokenHash: true,
+        sessionId,
+        accountId,
         deviceId,
-        expiresAt
-      }
-    };
+        deviceName: String(configuredName).slice(0, 160),
+        clientType,
+        ip: String(ip).slice(0, 64),
+        createdAt: now,
+        lastUsedAt: now,
+        expiresAt,
+        revoked: false
+      };
+
+      this._writeSessions(sessions);
+      return {
+        rawToken,
+        sessionId,
+        deviceId,
+        expiresAt,
+        session: { id: sessionId, deviceId, expiresAt }
+      };
+    });
   }
 
   validateSession(rawToken) {
     if (!rawToken || typeof rawToken !== 'string') return null;
     const tokenHash = cryptoUtils.hashToken(rawToken);
-    const sessions = this._loadDeviceSessions();
+    const sessions = this._readSessions();
     const session = sessions[tokenHash];
 
     if (!session || session.revoked) return null;
     const now = Date.now();
-    if (session.expiresAt && session.expiresAt <= now) {
-      delete sessions[tokenHash];
-      this._saveDeviceSessions(sessions);
-      return null;
+    // In permanent session mode, sessions never expire due to timeout.
+    // Upgrade any legacy sessions with finite expiresAt timestamps so they do not expire.
+    if (session.expiresAt) {
+      session.expiresAt = null;
+      try {
+        txnStore.withLock(this.deviceSessionsFile, () => {
+          const latest = this._readSessions();
+          if (latest[tokenHash] && latest[tokenHash].expiresAt) {
+            latest[tokenHash].expiresAt = null;
+            this._writeSessions(latest);
+          }
+        });
+      } catch {}
     }
 
     const account = this.getAccountById(session.accountId);
-    if (!account || account.status !== 'active') {
-      return null;
-    }
+    if (!account || account.status !== 'active') return null;
 
-    // Debounced update of lastUsedAt (at most once every 60 seconds)
+    // Debounced lastUsedAt update (at most once every 60 seconds).
     if (now - (session.lastUsedAt || 0) > 60 * 1000) {
-      session.lastUsedAt = now;
-      sessions[tokenHash] = session;
-      this._saveDeviceSessions(sessions);
+      try {
+        txnStore.withLock(this.deviceSessionsFile, () => {
+          const latest = this._readSessions();
+          if (latest[tokenHash]) {
+            latest[tokenHash].lastUsedAt = now;
+            this._writeSessions(latest);
+          }
+        });
+      } catch (err) {
+        console.warn('[AccountManager] Session last-used update warning:', err.message);
+      }
     }
 
     return {
@@ -341,164 +589,247 @@ class AccountManager {
   revokeSession(rawToken) {
     if (!rawToken) return false;
     const tokenHash = cryptoUtils.hashToken(rawToken);
-    const sessions = this._loadDeviceSessions();
-    if (sessions[tokenHash]) {
-      sessions[tokenHash].revoked = true;
+    return txnStore.withLock(this.deviceSessionsFile, () => {
+      const sessions = this._readSessions();
+      if (!sessions[tokenHash]) return false;
       delete sessions[tokenHash];
-      this._saveDeviceSessions(sessions);
+      this._writeSessions(sessions);
       return true;
-    }
-    return false;
+    });
   }
 
   revokeDeviceById(accountId, deviceId) {
     if (!accountId || !deviceId) return false;
-    const sessions = this._loadDeviceSessions();
-    let count = 0;
-    for (const [hash, s] of Object.entries(sessions)) {
-      if (s.accountId === accountId && s.deviceId === deviceId) {
-        delete sessions[hash];
-        count++;
+    return txnStore.withLock(this.deviceSessionsFile, () => {
+      const sessions = this._readSessions();
+      let count = 0;
+      for (const [hash, session] of Object.entries(sessions)) {
+        if (session.accountId === accountId && session.deviceId === deviceId) {
+          delete sessions[hash];
+          count++;
+        }
       }
-    }
-    if (count > 0) {
-      this._saveDeviceSessions(sessions);
-      return true;
-    }
-    return false;
+      if (count > 0) this._writeSessions(sessions);
+      return count > 0;
+    });
   }
 
   revokeSessionById(accountId, sessionId) {
     if (!accountId || !sessionId) return false;
-    const sessions = this._loadDeviceSessions();
-    for (const [hash, s] of Object.entries(sessions)) {
-      if (s.accountId === accountId && s.sessionId === sessionId) {
-        delete sessions[hash];
-        this._saveDeviceSessions(sessions);
-        return true;
+    return txnStore.withLock(this.deviceSessionsFile, () => {
+      const sessions = this._readSessions();
+      for (const [hash, session] of Object.entries(sessions)) {
+        if (session.accountId === accountId && session.sessionId === sessionId) {
+          delete sessions[hash];
+          this._writeSessions(sessions);
+          return true;
+        }
       }
-    }
-    return false;
+      return false;
+    });
   }
 
   revokeAllSessionsForAccount(accountId, exceptRawToken = null) {
     if (!accountId) return 0;
     const exceptHash = exceptRawToken ? cryptoUtils.hashToken(exceptRawToken) : null;
-    const sessions = this._loadDeviceSessions();
-    let count = 0;
-
-    for (const [hash, s] of Object.entries(sessions)) {
-      if (s.accountId === accountId && (!exceptHash || hash !== exceptHash)) {
-        delete sessions[hash];
-        count++;
+    return txnStore.withLock(this.deviceSessionsFile, () => {
+      const sessions = this._readSessions();
+      let count = 0;
+      for (const [hash, session] of Object.entries(sessions)) {
+        if (session.accountId === accountId && (!exceptHash || hash !== exceptHash)) {
+          delete sessions[hash];
+          count++;
+        }
       }
-    }
+      if (count > 0) this._writeSessions(sessions);
+      return count;
+    });
+  }
 
-    if (count > 0) {
-      this._saveDeviceSessions(sessions);
-    }
-    return count;
+  revokeOtherSessions(accountId, currentRawToken) {
+    return this.revokeAllSessionsForAccount(accountId, currentRawToken);
   }
 
   listSessionsForAccount(accountId) {
     if (!accountId) return [];
-    const sessions = this._loadDeviceSessions();
+    const sessions = this._readSessions();
     const now = Date.now();
-    const result = [];
+    return Object.values(sessions)
+      .filter((s) => s.accountId === accountId && !s.revoked && (!s.expiresAt || s.expiresAt > now))
+      .map((s) => ({
+        sessionId: s.sessionId,
+        deviceId: s.deviceId,
+        deviceName: s.deviceName,
+        clientType: s.clientType,
+        ip: s.ip,
+        createdAt: s.createdAt,
+        lastUsedAt: s.lastUsedAt,
+        expiresAt: s.expiresAt
+      }))
+      .sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0));
+  }
 
-    for (const s of Object.values(sessions)) {
-      if (s.accountId === accountId && !s.revoked && (!s.expiresAt || s.expiresAt > now)) {
-        result.push({
-          sessionId: s.sessionId,
-          deviceId: s.deviceId,
-          deviceName: s.deviceName,
-          clientType: s.clientType,
-          ip: s.ip,
-          createdAt: s.createdAt,
-          lastUsedAt: s.lastUsedAt,
-          expiresAt: s.expiresAt
-        });
-      }
+  // --------------------------------------------------------------------------
+  // Invitation system
+  // --------------------------------------------------------------------------
+  createInvite({
+    createdBy = 'owner',
+    allowedEmail = null,
+    ttlMs = DEFAULT_INVITE_TTL_MS,
+    expiresAt = null,
+    maxUses = 1,
+    note = ''
+  } = {}) {
+    const now = Date.now();
+    const normalizedAllowedEmail = allowedEmail ? normalizeEmail(allowedEmail) : null;
+    if (normalizedAllowedEmail && !isValidEmail(normalizedAllowedEmail)) {
+      throw accountError('INVALID_INVITE_EMAIL', 'Invitation email restriction is not a valid email address', 400);
     }
 
-    return result.sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0));
+    let resolvedExpiresAt;
+    if (expiresAt !== null && expiresAt !== undefined) {
+      const parsed = Number(expiresAt);
+      if (!Number.isFinite(parsed) || parsed <= now) {
+        throw accountError('INVALID_INVITE_EXPIRY', 'Invitation expiration must be a future timestamp', 400);
+      }
+      resolvedExpiresAt = parsed;
+    } else {
+      const parsedTtl = Number(ttlMs);
+      const ttl = Number.isFinite(parsedTtl) && parsedTtl > 0
+        ? Math.min(parsedTtl, 90 * 24 * 60 * 60 * 1000)
+        : DEFAULT_INVITE_TTL_MS;
+      resolvedExpiresAt = now + ttl;
+    }
+
+    const parsedMaxUses = Number(maxUses);
+    const resolvedMaxUses = Number.isFinite(parsedMaxUses)
+      ? Math.min(MAX_INVITE_USES, Math.max(1, Math.floor(parsedMaxUses)))
+      : 1;
+
+    // 32 bytes of entropy. The code is a bearer registration capability.
+    const code = `inv_${crypto.randomBytes(32).toString('hex')}`;
+
+    return txnStore.withLock(this.invitesFile, () => {
+      const invites = this._readInvites();
+      invites[code] = {
+        code,
+        createdBy: String(createdBy || 'owner').slice(0, 254),
+        allowedEmail: normalizedAllowedEmail,
+        maxUses: resolvedMaxUses,
+        usesCount: 0,
+        usedBy: [],
+        note: String(note || '').slice(0, 200),
+        createdAt: now,
+        lastUsedAt: null,
+        expiresAt: resolvedExpiresAt,
+        revoked: false
+      };
+      this._writeInvites(invites);
+      return { ...invites[code] };
+    });
   }
 
-  // --------------------------------------------------------------------------
-  // Invite System Operations (Invite-Only Registration for Test Users)
-  // --------------------------------------------------------------------------
-  createInvite({ createdBy = 'admin', allowedEmail = null, ttlMs = 7 * 24 * 60 * 60 * 1000, maxUses = 1 }) {
-    const code = `inv_${crypto.randomBytes(16).toString('hex')}`;
-    const now = Date.now();
-    const expiresAt = now + ttlMs;
-
-    const invites = this._loadInvites();
-    invites[code] = {
-      code,
-      createdBy,
-      allowedEmail: allowedEmail ? allowedEmail.trim().toLowerCase() : null,
-      maxUses: Number.isInteger(maxUses) && maxUses > 0 ? maxUses : 1,
-      usesCount: 0,
-      createdAt: now,
-      expiresAt,
-      revoked: false
-    };
-
-    this._saveInvites(invites);
-    return invites[code];
+  _inviteMessage(reason) {
+    switch (reason) {
+      case 'missing_code':
+        return 'A valid errorrTube invitation is required to create an account. Open the invite link the owner shared with you.';
+      case 'expired':
+        return 'This invitation has expired. Ask the owner for a new invite link.';
+      case 'exhausted':
+        return 'This invitation has already reached its use limit. Ask the owner for a new invite link.';
+      case 'email_mismatch':
+        return 'This invitation is restricted to a different Google account. Sign in with the invited email address.';
+      case 'email_required':
+        return 'This invitation is email-restricted. Sign in with the Google account it was issued for.';
+      case 'invalid_or_revoked':
+        return 'This invitation is invalid or was revoked. Ask the owner for a new invite link.';
+      default:
+        return 'A valid errorrTube invitation is required to create an account.';
+    }
   }
 
-  validateInvite(code, email = null) {
-    if (!code) return { valid: false, reason: 'missing_code' };
-    const invites = this._loadInvites();
+  _validateInviteLocked(invites, code, email = null) {
+    if (!code || typeof code !== 'string') return { valid: false, reason: 'missing_code' };
     const invite = invites[code];
-
     if (!invite || invite.revoked) return { valid: false, reason: 'invalid_or_revoked' };
     if (invite.expiresAt && invite.expiresAt <= Date.now()) return { valid: false, reason: 'expired' };
     if (invite.usesCount >= invite.maxUses) return { valid: false, reason: 'exhausted' };
-
-    if (invite.allowedEmail && email) {
-      if (invite.allowedEmail.toLowerCase() !== email.trim().toLowerCase()) {
+    if (invite.allowedEmail) {
+      if (!email) return { valid: false, reason: 'email_required', allowedEmail: invite.allowedEmail };
+      if (normalizeEmail(invite.allowedEmail) !== normalizeEmail(email)) {
         return { valid: false, reason: 'email_mismatch', allowedEmail: invite.allowedEmail };
       }
     }
-
     return { valid: true, invite };
+  }
+
+  validateInvite(code, email = null) {
+    const invites = this._readInvites();
+    return this._validateInviteLocked(invites, code, email);
+  }
+
+  _consumeInviteLocked(invites, code, email = null, accountId = null) {
+    const check = this._validateInviteLocked(invites, code, email);
+    if (!check.valid) return null;
+    const invite = invites[code];
+    invite.usesCount = (Number(invite.usesCount) || 0) + 1;
+    invite.lastUsedAt = Date.now();
+    if (!Array.isArray(invite.usedBy)) invite.usedBy = [];
+    invite.usedBy.push({
+      email: normalizeEmail(email),
+      accountId: accountId || null,
+      at: invite.lastUsedAt
+    });
+    // Keep the audit trail bounded.
+    if (invite.usedBy.length > 50) invite.usedBy = invite.usedBy.slice(-50);
+    return { ...invite };
   }
 
   consumeInvite(code, email = null) {
-    const check = this.validateInvite(code, email);
-    if (!check.valid) return check;
-
-    const invites = this._loadInvites();
-    const invite = invites[code];
-    invite.usesCount++;
-    this._saveInvites(invites);
-    return { valid: true, invite };
+    return txnStore.withLock(this.invitesFile, () => {
+      const invites = this._readInvites();
+      const check = this._validateInviteLocked(invites, code, email);
+      if (!check.valid) return check;
+      const consumed = this._consumeInviteLocked(invites, code, email);
+      this._writeInvites(invites);
+      return { valid: Boolean(consumed), invite: consumed };
+    });
   }
 
   listInvites() {
-    const invites = this._loadInvites();
+    const invites = this._readInvites();
     const now = Date.now();
-    return Object.values(invites).map(inv => ({
-      ...inv,
-      isExpired: inv.expiresAt ? inv.expiresAt <= now : false,
-      isExhausted: inv.usesCount >= inv.maxUses
-    }));
+    return Object.values(invites)
+      .map((invite) => {
+        const isExpired = Boolean(invite.expiresAt && invite.expiresAt <= now);
+        const isExhausted = (Number(invite.usesCount) || 0) >= (Number(invite.maxUses) || 1);
+        const isRevoked = Boolean(invite.revoked);
+        return {
+          ...invite,
+          usedBy: Array.isArray(invite.usedBy) ? invite.usedBy : [],
+          isExpired,
+          isExhausted,
+          isRevoked,
+          status: isRevoked ? 'revoked' : isExpired ? 'expired' : isExhausted ? 'used' : 'active'
+        };
+      })
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   }
 
   revokeInvite(code) {
-    const invites = this._loadInvites();
-    if (invites[code]) {
+    if (!code) return false;
+    return txnStore.withLock(this.invitesFile, () => {
+      const invites = this._readInvites();
+      if (!invites[code]) return false;
       invites[code].revoked = true;
-      this._saveInvites(invites);
+      invites[code].revokedAt = Date.now();
+      this._writeInvites(invites);
       return true;
-    }
-    return false;
+    });
   }
 
   // --------------------------------------------------------------------------
-  // Android Single-Use Handoff Engine
+  // Android single-use handoff engine
   // --------------------------------------------------------------------------
   createHandoff(arg1, arg2) {
     let opts = {};
@@ -509,10 +840,16 @@ class AccountManager {
     }
     const accountId = opts.accountId;
     const sessionToken = opts.sessionToken || null;
-    const ttlMs = opts.ttlMs || (60 * 1000);
+    const ttlMs = Number.isFinite(opts.ttlMs) && opts.ttlMs > 0
+      ? Math.min(opts.ttlMs, 5 * 60 * 1000)
+      : HANDOFF_DEFAULT_TTL_MS;
+    const appNonce = typeof opts.appNonce === 'string' ? opts.appNonce.slice(0, 128) : '';
+    const clientType = opts.clientType === 'firetv'
+      ? 'firetv'
+      : (opts.clientType === 'web' ? 'web' : 'android');
 
     const account = this.getAccountById(accountId);
-    if (!account) throw new Error('Account not found');
+    if (!account) throw accountError('ACCOUNT_NOT_FOUND', 'Account not found', 404);
 
     const handoffCode = crypto.randomBytes(32).toString('hex');
     const expiresAt = Date.now() + ttlMs;
@@ -521,34 +858,68 @@ class AccountManager {
       code: handoffCode,
       accountId,
       sessionToken,
-      expiresAt
+      appNonce,
+      clientType,
+      expiresAt,
+      createdAt: Date.now()
     });
 
-    const resObj = { handoffCode, expiresAt, sessionToken };
-    resObj.toString = () => handoffCode;
-    return resObj;
+    const result = { handoffCode, expiresAt, sessionToken, appNonce };
+    result.toString = () => handoffCode;
+    return result;
   }
 
-  consumeHandoff(handoffCode) {
+  findPendingFireTvHandoff(appNonce) {
+    if (typeof appNonce !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(appNonce)) return null;
+
+    const now = Date.now();
+    let latest = null;
+    for (const [code, item] of this.handoffs.entries()) {
+      if (now > item.expiresAt) {
+        this.handoffs.delete(code);
+        continue;
+      }
+      if (item.clientType !== 'firetv' || !item.appNonce || !safeEqual(item.appNonce, appNonce)) continue;
+      if (!latest || item.createdAt > latest.createdAt) {
+        latest = { handoffCode: code, expiresAt: item.expiresAt, createdAt: item.createdAt };
+      }
+    }
+
+    if (!latest) return null;
+    return { handoffCode: latest.handoffCode, expiresAt: latest.expiresAt };
+  }
+
+  consumeHandoff(handoffCode, appNonce = null) {
     if (!handoffCode || typeof handoffCode !== 'string') return null;
     const item = this.handoffs.get(handoffCode);
     if (!item) return null;
 
-    // Immediately delete to guarantee single-use consumption
+    // Single-use even when the nonce does not match. This prevents an attacker
+    // who observed a code from retrying against a different app login.
     this.handoffs.delete(handoffCode);
 
     if (Date.now() > item.expiresAt) return null;
+    if (item.appNonce) {
+      if (typeof appNonce !== 'string' || !safeEqual(item.appNonce, appNonce)) return null;
+    }
+
     const account = this.getAccountById(item.accountId);
     if (!account || account.status !== 'active') return null;
 
     let sessionToken = item.sessionToken;
     if (!sessionToken) {
-      const newSess = this.createDeviceSession({
+      const handoffClientType = item.clientType === 'firetv'
+        ? 'firetv'
+        : (item.clientType === 'web' ? 'web' : 'android');
+      const handoffDeviceName = handoffClientType === 'firetv'
+        ? 'Fire TV App'
+        : (handoffClientType === 'android' ? 'Android App' : 'Web Browser');
+      const newSession = this.createDeviceSession({
         accountId: item.accountId,
-        deviceName: 'Android App',
-        clientType: 'android'
+        deviceName: handoffDeviceName,
+        clientType: handoffClientType
       });
-      sessionToken = newSess.rawToken;
+      sessionToken = newSession.rawToken;
     }
 
     return {

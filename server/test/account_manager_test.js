@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const AccountManager = require('../accountManager');
+const storage = require('../storage');
 
 function runTests() {
   console.log('--- Testing AccountManager ---');
@@ -116,6 +117,136 @@ function runTests() {
     // Replay attack / second consumption fails
     const replayed = mgr.consumeHandoff(handoff.handoffCode);
     assert.strictEqual(replayed, null, 'Handoff code must not be reusable');
+
+    // Fire TV handoffs keep their platform metadata for account device lists.
+    const fireTvNonce = 'test_firetv_nonce_0123456789';
+    const fireTvHandoff = mgr.createHandoff({
+      accountId: acc1.id,
+      appNonce: fireTvNonce,
+      clientType: 'firetv',
+      ttlMs: 5000
+    });
+    assert.strictEqual(mgr.consumeHandoff(fireTvHandoff.handoffCode, 'wrong_nonce_0123456789ab'), null);
+    const fireTvHandoff2 = mgr.createHandoff({
+      accountId: acc1.id,
+      appNonce: fireTvNonce,
+      clientType: 'firetv',
+      ttlMs: 5000
+    });
+    const fireTvResult = mgr.consumeHandoff(fireTvHandoff2.handoffCode, fireTvNonce);
+    assert(fireTvResult);
+    const fireTvSession = mgr.validateSession(fireTvResult.sessionToken);
+    assert.strictEqual(fireTvSession.session.clientType, 'firetv');
+    assert.strictEqual(fireTvSession.session.deviceName, 'Fire TV App');
+
+    // Expired handoffs are rejected and still consumed.
+    const expiredHandoff = mgr.createHandoff({ accountId: acc1.id, ttlMs: 1 });
+    const expiredUntil = Date.now() + 10;
+    while (Date.now() < expiredUntil) {}
+    assert.strictEqual(mgr.consumeHandoff(expiredHandoff.handoffCode), null);
+
+    // 10. Atomic owner bootstrap and invite-only registration
+    const bootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'errorrtube-bootstrap-test-'));
+    const boot = new AccountManager({ dataDir: bootDir });
+    const regOwner = boot.registerAccount({
+      googleSub: 'owner_sub',
+      email: 'owner@example.com',
+      name: 'Owner',
+      refreshToken: 'owner_refresh',
+      ownerEmail: 'owner@example.com',
+      requireInvite: true
+    });
+    assert.strictEqual(regOwner.role, 'owner');
+    assert.strictEqual(regOwner.created, true);
+
+    assert.throws(() => boot.registerAccount({
+      googleSub: 'stranger_sub',
+      email: 'stranger@example.com',
+      name: 'Stranger',
+      requireInvite: true
+    }), /invitation is required/i);
+
+    const expired = boot.createInvite({ createdBy: 'owner@example.com', ttlMs: 5 });
+    const waitUntil = Date.now() + 20;
+    while (Date.now() < waitUntil) {}
+    assert.strictEqual(boot.validateInvite(expired.code, 'later@example.com').valid, false);
+    assert.strictEqual(boot.validateInvite(expired.code, 'later@example.com').reason, 'expired');
+
+    const limited = boot.createInvite({ createdBy: 'owner@example.com', maxUses: 1 });
+    const firstUse = boot.registerAccount({
+      googleSub: 'member_one_sub',
+      email: 'member1@example.com',
+      inviteCode: limited.code,
+      requireInvite: true
+    });
+    assert.strictEqual(firstUse.role, 'member');
+    assert.throws(() => boot.registerAccount({
+      googleSub: 'member_two_sub',
+      email: 'member2@example.com',
+      inviteCode: limited.code,
+      requireInvite: true
+    }), /use limit|already reached/i);
+
+    const adminSessions = boot.createDeviceSession({ accountId: regOwner.account.id, deviceName: 'A', clientType: 'web' });
+    const otherSessions = boot.createDeviceSession({ accountId: regOwner.account.id, deviceName: 'B', clientType: 'android' });
+    assert.strictEqual(boot.listSessionsForAccount(regOwner.account.id).length >= 2, true);
+    const revokedOthers = boot.revokeOtherSessions(regOwner.account.id, adminSessions.rawToken);
+    assert(revokedOthers >= 1);
+    assert.notStrictEqual(boot.validateSession(adminSessions.rawToken), null);
+    assert.strictEqual(boot.validateSession(otherSessions.rawToken), null);
+    boot.destroy();
+    fs.rmSync(bootDir, { recursive: true, force: true });
+
+    // 11. Open Registration (requireInvite: false)
+    const openBootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'errorrtube-open-test-'));
+    const openBoot = new AccountManager({ dataDir: openBootDir });
+    const openOwner = openBoot.registerAccount({
+      googleSub: 'owner_sub_open',
+      email: 'owner_open@example.com',
+      name: 'Owner Open',
+      refreshToken: 'owner_refresh_open',
+      ownerEmail: 'owner_open@example.com',
+      requireInvite: false
+    });
+    assert.strictEqual(openOwner.role, 'owner');
+
+    // In open mode, any visitor registers directly without an invite code
+    const openUser = openBoot.registerAccount({
+      googleSub: 'public_user_1',
+      email: 'public1@example.com',
+      name: 'Public User 1',
+      requireInvite: false
+    });
+    assert.strictEqual(openUser.created, true);
+    assert.strictEqual(openUser.role, 'member');
+    assert.strictEqual(openUser.account.email, 'public1@example.com');
+
+    // If an invalid or expired invite is passed in open mode, registration STILL succeeds
+    const openUserWithBadInvite = openBoot.registerAccount({
+      googleSub: 'public_user_2',
+      email: 'public2@example.com',
+      name: 'Public User 2',
+      inviteCode: 'inv_nonexistent_or_expired',
+      requireInvite: false
+    });
+    assert.strictEqual(openUserWithBadInvite.created, true);
+    assert.strictEqual(openUserWithBadInvite.role, 'member');
+    openBoot.destroy();
+    fs.rmSync(openBootDir, { recursive: true, force: true });
+
+    // A relative DATA_DIR must resolve against the server directory, not the
+    // caller's current working directory, so different launch methods cannot
+    // split accounts/encryption keys across two data directories.
+    assert.strictEqual(
+      storage.resolveDataDir('./data'),
+      path.join(path.resolve(__dirname, '..'), 'data'),
+      'Relative DATA_DIR must be anchored to the server directory'
+    );
+    assert.strictEqual(
+      storage.resolveDataDir(path.join(tempDir, 'absolute')),
+      path.join(tempDir, 'absolute'),
+      'Absolute DATA_DIR must be preserved'
+    );
 
     mgr.destroy();
     console.log('✓ All AccountManager tests passed successfully.');

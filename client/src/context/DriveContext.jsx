@@ -1,44 +1,177 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
 import axios from 'axios';
 import { getServerUrl, mergeWatchHistories } from '../utils/helpers';
 import safeStorage from '../utils/storage';
 import { buildGoogleAuthUrl, getInviteCodeFromSearch, normalizeInviteCode } from '../utils/oauth';
+import { startNativeSignIn } from '../utils/nativeAuth';
+import { isInsideFireTvApp } from '../utils/fireTvDetection';
+
+import {
+  subscribeItemWatch,
+  subscribeItemFavorite,
+  subscribeItemViewCount,
+  notifyItemWatch,
+  notifyItemFavorite,
+  notifyItemViewCount,
+  activeWatchHistoryRef,
+  activeFavoritesRef,
+  activeViewCountsRef
+} from './itemSubscriptions';
+
+export {
+  subscribeItemWatch,
+  subscribeItemFavorite,
+  subscribeItemViewCount
+};
+
+/**
+ * Narrowed hook: subscribes only to changes for a specific video's watch history item.
+ * Prevents periodic playback timeupdates from re-rendering the whole library.
+ */
+export function useVideoWatchHistory(fileId) {
+  const subscribe = useCallback((onStoreChange) => {
+    return subscribeItemWatch(fileId, onStoreChange);
+  }, [fileId]);
+
+  const getSnapshot = useCallback(() => {
+    return activeWatchHistoryRef.current?.[fileId] || null;
+  }, [fileId]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Narrowed hook: subscribes only to whether a specific video is favorited.
+ * Returns a stable boolean so components update only when their own favorite status changes.
+ */
+export function useIsVideoFavorite(fileId) {
+  const subscribe = useCallback((onStoreChange) => {
+    return subscribeItemFavorite(fileId, onStoreChange);
+  }, [fileId]);
+
+  const getSnapshot = useCallback(() => {
+    return Array.isArray(activeFavoritesRef.current) && activeFavoritesRef.current.includes(fileId);
+  }, [fileId]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Narrowed hook: subscribes only to view count changes for a specific video.
+ */
+export function useVideoViewCount(fileId) {
+  const subscribe = useCallback((onStoreChange) => {
+    return subscribeItemViewCount(fileId, onStoreChange);
+  }, [fileId]);
+
+  const getSnapshot = useCallback(() => {
+    return activeViewCountsRef.current?.[fileId] ?? null;
+  }, [fileId]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
 
 const DEFAULT_TARGET_FOLDER_ID = import.meta.env?.VITE_DEFAULT_FOLDER_ID || '1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z';
 const DEFAULT_GOOGLE_CLIENT_ID = import.meta.env?.VITE_GOOGLE_CLIENT_ID || '';
 const DEFAULT_API_KEY = import.meta.env?.VITE_GOOGLE_API_KEY || '';
+const ACCOUNT_PREFERENCE_SORTS = ['date-desc', 'date-asc', 'name-asc', 'name-desc'];
+
+function getAccountPreferencesStorageKey(accountId) {
+  return `errorrtube_preferences_${accountId}`;
+}
+
+const PENDING_INVITE_SESSION_KEY = 'errorrtube_pending_invite';
+
+function readSessionString(key) {
+  try {
+    return window.sessionStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeSessionString(key, value) {
+  try {
+    if (value) window.sessionStorage.setItem(key, value);
+    else window.sessionStorage.removeItem(key);
+  } catch {}
+}
+
+function initialInviteCode() {
+  const fromUrl = getInviteCodeFromSearch(window.location.search);
+  return fromUrl || readSessionString(PENDING_INVITE_SESSION_KEY);
+}
+
+function readInitialAccountPreferences() {
+  const cachedMultiUser = safeStorage.getJSON('drivestream_multiuser', true, (v) => typeof v === 'boolean');
+  if (cachedMultiUser) return null;
+  const cachedUser = safeStorage.getJSON('drivestream_user', null, (value) => value && typeof value === 'object');
+  if (!cachedUser?.id) return null;
+  return safeStorage.getJSON(getAccountPreferencesStorageKey(cachedUser.id), null, (value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+  );
+}
 
 const DriveContext = createContext(null);
 
 export function DriveProvider({ children }) {
+  const [initialAccountPreferences] = useState(readInitialAccountPreferences);
+  const isProductionDomain = typeof window !== 'undefined' && (
+    window.location.hostname === 'errorrtube.in' || window.location.hostname.endsWith('.errorrtube.in')
+  );
+  const initialMultiUser = isProductionDomain ? true : safeStorage.getJSON('drivestream_multiuser', true, (v) => typeof v === 'boolean');
   const [mode, setMode] = useState(() => safeStorage.getItem('drivestream_mode', 'drive'));
-  const [token, setToken] = useState(() => safeStorage.getItem('drivestream_token', ''));
+  const [token, setToken] = useState(() => (initialMultiUser ? '' : safeStorage.getItem('drivestream_token', '')));
   const [serverOAuthSession, setServerOAuthSession] = useState(false);
-  const [apiKey, setApiKey] = useState(() => safeStorage.getItem('drivestream_api_key', DEFAULT_API_KEY));
+  const [apiKey, setApiKey] = useState(() => (initialMultiUser ? '' : safeStorage.getItem('drivestream_api_key', DEFAULT_API_KEY)));
   const [googleClientId, setGoogleClientId] = useState(
     () => safeStorage.getItem('drivestream_client_id', DEFAULT_GOOGLE_CLIENT_ID)
   );
   const [targetFolderId, setTargetFolderId] = useState(
-    () => safeStorage.getItem('drivestream_folder_id', DEFAULT_TARGET_FOLDER_ID)
+    () => (initialMultiUser ? DEFAULT_TARGET_FOLDER_ID : (initialAccountPreferences?.targetFolderId || safeStorage.getItem('drivestream_folder_id', DEFAULT_TARGET_FOLDER_ID)))
   );
 
   const [user, setUser] = useState(() => {
+    if (initialMultiUser) return null;
     return safeStorage.getJSON('drivestream_user', null, (v) => v && typeof v === 'object' && !Array.isArray(v) && (typeof v.email === 'string' || typeof v.name === 'string'));
   });
 
-  const [isMultiUser, setIsMultiUser] = useState(() => {
-    return safeStorage.getJSON('drivestream_multiuser', true, (v) => typeof v === 'boolean');
-  });
+  const [isMultiUser, setIsMultiUser] = useState(() => initialMultiUser);
   const [userRole, setUserRole] = useState('');
   const [activeSessions, setActiveSessions] = useState([]);
   const [invites, setInvites] = useState([]);
   const [accounts, setAccounts] = useState([]);
+  const [inviteCode, setInviteCodeState] = useState(initialInviteCode);
+  const [authConfig, setAuthConfig] = useState(null);
+  const [authExpired, setAuthExpired] = useState(false);
+  const [libraryAvailable, setLibraryAvailable] = useState(true);
+  const [libraryState, setLibraryState] = useState('unknown');
+  const [libraryMessage, setLibraryMessage] = useState('');
+  const [libraryOwnerActionRequired, setLibraryOwnerActionRequired] = useState(false);
+  const [libraryAction, setLibraryAction] = useState('none');
+
+  // Keep the UI aligned with the server's actual credential state. A stored
+  // but undecryptable/revoked owner token must not be shown as "Connected".
+  const applyLibraryStatus = useCallback((data) => {
+    if (!data || typeof data !== 'object') return;
+    if (typeof data.libraryAvailable === 'boolean') setLibraryAvailable(data.libraryAvailable);
+    if (typeof data.libraryState === 'string') setLibraryState(data.libraryState);
+    if (typeof data.libraryMessage === 'string') setLibraryMessage(data.libraryMessage);
+    if (typeof data.libraryOwnerActionRequired === 'boolean') setLibraryOwnerActionRequired(data.libraryOwnerActionRequired);
+    if (typeof data.libraryAction === 'string') setLibraryAction(data.libraryAction);
+  }, []);
+
+  const setInviteCode = useCallback((value) => {
+    const normalized = normalizeInviteCode(value);
+    setInviteCodeState(normalized);
+    writeSessionString(PENDING_INVITE_SESSION_KEY, normalized);
+  }, []);
 
   const [deviceToken, setDeviceToken] = useState('');
   const [isPaired, setIsPaired] = useState(false);
   const [pairingState, setPairingState] = useState(() => {
     const hostname = window.location.hostname;
-    return ['localhost', '127.0.0.1'].includes(hostname) ? 'idle' : 'checking';
+    return (['localhost', '127.0.0.1'].includes(hostname) || initialMultiUser) ? 'idle' : 'checking';
   });
   const pairingInProgressRef = useRef(false);
 
@@ -64,16 +197,18 @@ export function DriveProvider({ children }) {
   const [nextPageToken, setNextPageToken] = useState(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [viewCounts, setViewCounts] = useState({});
+  const viewCountsRef = useRef({});
 
   // Sort by filter preference: 'date-desc' (newest upload) | 'date-asc' (oldest upload) | 'name-asc' (A-Z) | 'name-desc' (Z-A)
   const [sortBy, setSortByState] = useState(() => {
-    const val = safeStorage.getItem('errorrtube_sort', 'date-desc');
+    const val = initialAccountPreferences?.sortBy || safeStorage.getItem('errorrtube_sort', 'date-desc');
     return ['date-desc', 'date-asc', 'name-asc', 'name-desc'].includes(val) ? val : 'date-desc';
   });
 
   const setSortBy = (val) => {
+    if (!ACCOUNT_PREFERENCE_SORTS.includes(val)) return;
     setSortByState(val);
-    safeStorage.setItem('errorrtube_sort', val);
   };
 
   const sortItems = useCallback((items, sortOrder = sortBy) => {
@@ -137,12 +272,15 @@ export function DriveProvider({ children }) {
 
   // Watch history and progress (persisted permanently with sticky watched status)
   const [watchHistory, setWatchHistory] = useState(() => {
+    if (initialMultiUser) return {};
     const saved = safeStorage.getJSON('drivestream_history', {}, (v) => v && typeof v === 'object' && !Array.isArray(v));
     return mergeWatchHistories({}, saved);
   });
 
   // Favorites (strictly guaranteed to be an array)
   const [favorites, setFavorites] = useState(() => {
+    if (initialMultiUser) return [];
+    if (Array.isArray(initialAccountPreferences?.favorites)) return initialAccountPreferences.favorites;
     return safeStorage.getJSON('drivestream_favorites', [], (v) => Array.isArray(v));
   });
 
@@ -152,6 +290,19 @@ export function DriveProvider({ children }) {
 
   const watchHistoryRef = useRef(watchHistory);
   const historySaveTimerRef = useRef(null);
+
+  // Keep narrowed subscriber registries synced with current references
+  activeWatchHistoryRef.current = watchHistoryRef.current;
+  activeFavoritesRef.current = favorites;
+  activeViewCountsRef.current = viewCountsRef.current;
+
+  useEffect(() => {
+    activeFavoritesRef.current = favorites;
+  }, [favorites]);
+
+  useEffect(() => {
+    activeViewCountsRef.current = viewCounts;
+  }, [viewCounts]);
 
   const flushWatchHistoryToStorage = useCallback((historyObj) => {
     if (historySaveTimerRef.current) {
@@ -164,6 +315,7 @@ export function DriveProvider({ children }) {
   // Debounced persistence to avoid repeated whole-history serialization on hot playback paths
   useEffect(() => {
     watchHistoryRef.current = watchHistory;
+    activeWatchHistoryRef.current = watchHistory;
     if (historySaveTimerRef.current) clearTimeout(historySaveTimerRef.current);
     historySaveTimerRef.current = setTimeout(() => {
       historySaveTimerRef.current = null;
@@ -188,22 +340,22 @@ export function DriveProvider({ children }) {
   }, [flushWatchHistoryToStorage]);
 
   useEffect(() => {
-    safeStorage.setJSON('drivestream_favorites', favorites);
-  }, [favorites]);
-
-  useEffect(() => {
     safeStorage.setItem('drivestream_mode', mode);
   }, [mode]);
-
-  useEffect(() => {
-    safeStorage.setItem('drivestream_folder_id', targetFolderId);
-  }, [targetFolderId]);
 
   // Device authorization is HttpOnly-cookie-only so native media requests and
   // all API requests share the same credential without exposing it to JS.
   useEffect(() => {
     const interceptor = axios.interceptors.request.use((config) => {
       config.withCredentials = true;
+      // Explicit same-origin signal for state-changing API requests. The server
+      // also validates Origin/Referer and relies on SameSite=Lax cookies.
+      config.headers = config.headers || {};
+      if (typeof config.headers.set === 'function') {
+        config.headers.set('X-ErrorrTube-CSRF', '1');
+      } else {
+        config.headers['X-ErrorrTube-CSRF'] = '1';
+      }
       return config;
     });
     return () => axios.interceptors.request.eject(interceptor);
@@ -211,21 +363,78 @@ export function DriveProvider({ children }) {
 
   // Autoplay next video preference (persisted to safeStorage)
   const [autoPlayNext, setAutoPlayNextState] = useState(() => {
+    if (typeof initialAccountPreferences?.autoPlayNext === 'boolean') return initialAccountPreferences.autoPlayNext;
     return safeStorage.getJSON('errorrtube_autoplay', true, (v) => typeof v === 'boolean');
   });
 
   const setAutoPlayNext = (val) => {
     setAutoPlayNextState(val);
-    safeStorage.setJSON('errorrtube_autoplay', val);
   };
 
   const toggleAutoPlayNext = () => {
     setAutoPlayNextState(prev => {
-      const nextVal = !prev;
-      safeStorage.setJSON('errorrtube_autoplay', nextVal);
-      return nextVal;
+      return !prev;
     });
   };
+
+  const [preferencesReadyAccountId, setPreferencesReadyAccountId] = useState('');
+  const preferencesReadyAccountRef = useRef('');
+  const preferencesDirtyRef = useRef(false);
+  const preferenceSaveTimerRef = useRef(null);
+  const accountPreferencesRef = useRef({ favorites, sortBy, autoPlayNext, targetFolderId });
+
+  useEffect(() => {
+    accountPreferencesRef.current = { favorites, sortBy, autoPlayNext, targetFolderId };
+  }, [favorites, sortBy, autoPlayNext, targetFolderId]);
+
+  const persistAccountPreferences = useCallback(async (accountId, preferences) => {
+    try {
+      await axios.put(`${getServerUrl()}/api/account/preferences`, preferences, { withCredentials: true });
+      if (preferencesReadyAccountRef.current === accountId &&
+          JSON.stringify(accountPreferencesRef.current) === JSON.stringify(preferences)) {
+        preferencesDirtyRef.current = false;
+        safeStorage.removeItem('drivestream_favorites');
+        safeStorage.removeItem('errorrtube_sort');
+        safeStorage.removeItem('errorrtube_autoplay');
+        safeStorage.removeItem('drivestream_folder_id');
+      }
+      return true;
+    } catch (err) {
+      console.warn('Could not sync account preferences:', err.message);
+      return false;
+    }
+  }, []);
+
+  // Legacy mode keeps preferences in this browser. Multi-user mode keeps an
+  // account-scoped local cache and saves the authoritative copy on the server.
+  useEffect(() => {
+    const preferences = { favorites, sortBy, autoPlayNext, targetFolderId };
+    if (!isMultiUser) {
+      safeStorage.setJSON('drivestream_favorites', favorites);
+      safeStorage.setItem('errorrtube_sort', sortBy);
+      safeStorage.setJSON('errorrtube_autoplay', autoPlayNext);
+      safeStorage.setItem('drivestream_folder_id', targetFolderId);
+      return;
+    }
+
+    if (!user?.id) return;
+    safeStorage.setJSON(getAccountPreferencesStorageKey(user.id), preferences);
+    if (!serverOAuthSession || preferencesReadyAccountId !== user.id || preferencesReadyAccountRef.current !== user.id) return;
+
+    preferencesDirtyRef.current = true;
+    if (preferenceSaveTimerRef.current) clearTimeout(preferenceSaveTimerRef.current);
+    preferenceSaveTimerRef.current = setTimeout(() => {
+      preferenceSaveTimerRef.current = null;
+      persistAccountPreferences(user.id, preferences);
+    }, 400);
+
+    return () => {
+      if (preferenceSaveTimerRef.current) {
+        clearTimeout(preferenceSaveTimerRef.current);
+        preferenceSaveTimerRef.current = null;
+      }
+    };
+  }, [favorites, sortBy, autoPlayNext, targetFolderId, isMultiUser, user?.id, serverOAuthSession, preferencesReadyAccountId, persistAccountPreferences]);
 
   const updateClientId = (id) => {
     setGoogleClientId(id);
@@ -241,6 +450,50 @@ export function DriveProvider({ children }) {
     setTargetFolderId(fId);
     setFolderStack([{ id: fId, name: 'Shared Video Folder' }]);
   };
+
+  const applyAccountPreferences = useCallback((accountId, remotePreferences, serverTargetFolderId, currentAccountId) => {
+    if (!accountId) return;
+
+    const current = accountPreferencesRef.current;
+    if (preferencesReadyAccountRef.current && preferencesReadyAccountRef.current !== accountId && preferenceSaveTimerRef.current) {
+      clearTimeout(preferenceSaveTimerRef.current);
+      preferenceSaveTimerRef.current = null;
+    }
+    if (preferencesReadyAccountRef.current && preferencesReadyAccountRef.current !== accountId) {
+      preferencesDirtyRef.current = false;
+    }
+    const cached = safeStorage.getJSON(getAccountPreferencesStorageKey(accountId), null, (value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+    );
+    const fallbackSource = cached || (currentAccountId && currentAccountId !== accountId
+      ? { favorites: [], sortBy: 'date-desc', autoPlayNext: true, targetFolderId: DEFAULT_TARGET_FOLDER_ID }
+      : current);
+    const fallback = {
+      favorites: Array.isArray(fallbackSource.favorites) ? fallbackSource.favorites : [],
+      sortBy: ACCOUNT_PREFERENCE_SORTS.includes(fallbackSource.sortBy) ? fallbackSource.sortBy : 'date-desc',
+      autoPlayNext: typeof fallbackSource.autoPlayNext === 'boolean' ? fallbackSource.autoPlayNext : true,
+      targetFolderId: fallbackSource.targetFolderId || DEFAULT_TARGET_FOLDER_ID
+    };
+    const server = remotePreferences && typeof remotePreferences === 'object' ? remotePreferences : {};
+    const next = {
+      favorites: Array.isArray(server.favorites) ? server.favorites : fallback.favorites,
+      sortBy: ACCOUNT_PREFERENCE_SORTS.includes(server.sortBy) ? server.sortBy : fallback.sortBy,
+      autoPlayNext: typeof server.autoPlayNext === 'boolean' ? server.autoPlayNext : fallback.autoPlayNext,
+      targetFolderId: server.targetFolderId || serverTargetFolderId || fallback.targetFolderId || DEFAULT_TARGET_FOLDER_ID
+    };
+
+    accountPreferencesRef.current = next;
+    if (JSON.stringify(current.favorites) !== JSON.stringify(next.favorites)) setFavorites(next.favorites);
+    if (current.sortBy !== next.sortBy) setSortByState(next.sortBy);
+    if (current.autoPlayNext !== next.autoPlayNext) setAutoPlayNextState(next.autoPlayNext);
+    if (current.targetFolderId !== next.targetFolderId) {
+      setTargetFolderId(next.targetFolderId);
+      setFolderStack([{ id: next.targetFolderId, name: 'Shared Video Folder' }]);
+    }
+
+    preferencesReadyAccountRef.current = accountId;
+    setPreferencesReadyAccountId(accountId);
+  }, []);
 
   // Wait for Google Identity Services SDK to load in browser
   const waitForGoogleSDK = useCallback(() => {
@@ -314,6 +567,9 @@ export function DriveProvider({ children }) {
       }
     } catch {}
 
+    // Multi-user sessions are cookie-authenticated; the server refreshes the
+    // shared owner library token itself. Never fall back to browser GIS tokens.
+    if (isMultiUser) return false;
     if (!isLocalhost) return false;
     if (isInteractive) {
       silentRenewalFailedRef.current = false;
@@ -394,7 +650,7 @@ export function DriveProvider({ children }) {
         resolve(false);
       }
     });
-  }, [isLocalhost, googleClientId, user, waitForGoogleSDK, syncTokenWithServer]);
+  }, [isLocalhost, isMultiUser, googleClientId, user, waitForGoogleSDK, syncTokenWithServer]);
 
   // Sync session & credentials from PC server over local Wi-Fi or Tailscale VPN
   const syncWithHost = useCallback(async (isManual = false) => {
@@ -411,6 +667,7 @@ export function DriveProvider({ children }) {
         setIsMultiUser(true);
         setUserRole(data.role || '');
         if (data.isAuthenticated) {
+          const previousAccountId = user?.id || '';
           const syncedUser = {
             id: data.accountId,
             email: data.userEmail,
@@ -424,17 +681,23 @@ export function DriveProvider({ children }) {
           setIsPaired(true);
           setPairingState('paired');
           setUserRole(data.role || '');
+          setAuthExpired(false);
+          applyLibraryStatus(data);
+          // Multi-user mode never uses browser-stored Google tokens or the
+          // server admin token. Purge any legacy values left by older builds.
+          safeStorage.removeItem('drivestream_token');
+          safeStorage.removeItem('drivestream_token_time');
+          safeStorage.removeItem('drivestream_api_key');
+          safeStorage.removeItem('errorrtube_admin_token');
+          setToken('');
+          setApiKey('');
+          if (data.accountId) setInviteCode('');
           setSearchQuery('');
           setActiveVideo(null);
           setIsPlayerMinimized(false);
           setNextPageToken(null);
           setHasMore(false);
-          if (data.targetFolderId) {
-            setTargetFolderId(data.targetFolderId);
-            setFolderStack([{ id: data.targetFolderId, name: 'Shared Video Folder' }]);
-          } else {
-            setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
-          }
+          applyAccountPreferences(data.accountId, data.preferences, data.targetFolderId, previousAccountId);
           if (data.watchHistory && typeof data.watchHistory === 'object') {
             setWatchHistory(data.watchHistory);
             flushWatchHistoryToStorage(data.watchHistory);
@@ -445,6 +708,7 @@ export function DriveProvider({ children }) {
         } else {
           // Multi-user sign-out/session revocation must not leave another
           // account's library, history, or favorites visible in this app.
+          const hadAccountScopedIdentity = Boolean(user?.id);
           setUser(null);
           setUserRole('');
           setToken('');
@@ -454,24 +718,39 @@ export function DriveProvider({ children }) {
           setNextPageToken(null);
           setHasMore(false);
           setWatchHistory({});
-          setFavorites([]);
+          if (hadAccountScopedIdentity) {
+            setFavorites([]);
+            setSortByState('date-desc');
+            setAutoPlayNextState(true);
+            setTargetFolderId(DEFAULT_TARGET_FOLDER_ID);
+            accountPreferencesRef.current = {
+              favorites: [],
+              sortBy: 'date-desc',
+              autoPlayNext: true,
+              targetFolderId: DEFAULT_TARGET_FOLDER_ID
+            };
+          }
+          preferencesReadyAccountRef.current = '';
+          setPreferencesReadyAccountId('');
           setActiveSessions([]);
           setInvites([]);
           setAccounts([]);
           setActiveVideo(null);
           setIsPlayerMinimized(false);
           setSearchQuery('');
-          setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
+          if (hadAccountScopedIdentity) setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
           setError(null);
           safeStorage.removeItem('drivestream_user');
           safeStorage.removeItem('drivestream_token');
           safeStorage.removeItem('drivestream_token_time');
           safeStorage.removeItem('drivestream_api_key');
           safeStorage.removeItem('drivestream_history');
-          safeStorage.removeItem('drivestream_favorites');
+          if (hadAccountScopedIdentity) safeStorage.removeItem('drivestream_favorites');
           setServerOAuthSession(false);
           setIsPaired(false);
-          setPairingState('unpaired');
+          setPairingState('idle');
+          setAuthExpired(false);
+          applyLibraryStatus(data);
           return { success: false, isMultiUser: true };
         }
       }
@@ -537,7 +816,7 @@ export function DriveProvider({ children }) {
       }
     } catch (err) {
       console.warn('Could not sync with host server:', err.message);
-      if (!isLocalhost && !pairingInProgressRef.current) {
+      if (!isLocalhost && !pairingInProgressRef.current && !isMultiUser && !isProductionDomain) {
         const needsPairing = err.response?.status === 401 && err.response?.data?.code === 'DEVICE_PAIRING_REQUIRED';
         if (needsPairing) {
           setIsPaired(false);
@@ -555,10 +834,11 @@ export function DriveProvider({ children }) {
       }
     }
     return { success: false };
-  }, [googleClientId, isLocalhost]);
+  }, [googleClientId, isLocalhost, user?.id, applyAccountPreferences, setInviteCode, applyLibraryStatus]);
 
-  // Automatic one-time QR pair code claim on mobile
+  // Automatic one-time QR pair code claim on mobile (legacy single-user only).
   useEffect(() => {
+    if (isMultiUser) return;
     const params = new URLSearchParams(window.location.search);
     const originalHash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
     const hashParams = new URLSearchParams(originalHash);
@@ -625,11 +905,11 @@ export function DriveProvider({ children }) {
           pairingInProgressRef.current = false;
         });
     }
-  }, [showToast, syncWithHost]);
+  }, [isMultiUser, showToast, syncWithHost]);
 
   // On PC: automatically sync existing localStorage credentials & history to the backend server
   useEffect(() => {
-    if (isLocalhost && (token || apiKey)) {
+    if (isLocalhost && !isMultiUser && (token || apiKey)) {
       const storedAdminToken = safeStorage.getItem('errorrtube_admin_token', '');
       const headers = storedAdminToken ? { 'x-admin-token': storedAdminToken } : {};
       axios.post(`${getServerUrl()}/api/session`, {
@@ -651,6 +931,23 @@ export function DriveProvider({ children }) {
   // Synchronize watch history for the same Gmail account across mobile and laptop
   useEffect(() => {
     const syncGmailHistory = () => {
+      if (isMultiUser && user?.id && preferencesReadyAccountRef.current === user.id) {
+        if (preferencesDirtyRef.current) {
+          if (!preferenceSaveTimerRef.current) {
+            persistAccountPreferences(user.id, { ...accountPreferencesRef.current });
+          }
+        } else {
+          axios.get(`${getServerUrl()}/api/account/preferences`, { withCredentials: true })
+            .then((res) => {
+              if (res.data?.preferences && preferencesReadyAccountRef.current === user.id &&
+                  !preferenceSaveTimerRef.current && !preferencesDirtyRef.current) {
+                applyAccountPreferences(user.id, res.data.preferences, res.data.preferences.targetFolderId, user.id);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+
       const userEmail = user?.email || (() => {
         try {
           return safeStorage.getJSON('drivestream_user', null)?.email || '';
@@ -691,12 +988,13 @@ export function DriveProvider({ children }) {
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(interval);
     };
-  }, [user]);
+  }, [user, isMultiUser, applyAccountPreferences, persistAccountPreferences]);
 
   // Fetch local network info and QR code from server
   const fetchNetworkInfo = useCallback(async () => {
+    if (isMultiUser && userRole !== 'owner') return null;
     try {
-      const headers = adminToken ? { 'x-admin-token': adminToken } : {};
+      const headers = adminToken && !isMultiUser ? { 'x-admin-token': adminToken } : {};
       const res = await axios.get(`${getServerUrl()}/api/network`, { headers });
       setNetworkInfo(res.data);
 
@@ -708,7 +1006,7 @@ export function DriveProvider({ children }) {
       console.warn('Network info unavailable or server offline:', err.message);
       return null;
     }
-  }, [token, syncWithHost, adminToken]);
+  }, [token, syncWithHost, adminToken, isMultiUser, userRole]);
 
   useEffect(() => {
     syncWithHost();
@@ -717,7 +1015,7 @@ export function DriveProvider({ children }) {
 
   // Periodic Auto-Sync on Mobile (every 3 seconds when not paired and not logged in)
   useEffect(() => {
-    if (isLocalhost || token || isPaired || pairingState === 'claiming') return;
+    if (isMultiUser || isLocalhost || token || isPaired || pairingState === 'claiming') return;
 
     const interval = setInterval(async () => {
       const res = await syncWithHost();
@@ -727,12 +1025,12 @@ export function DriveProvider({ children }) {
     }, 3000);
 
     return () => clearInterval(interval);
-  }, [isLocalhost, token, isPaired, pairingState, syncWithHost]);
+  }, [isMultiUser, isLocalhost, token, isPaired, pairingState, syncWithHost]);
 
   // Proactive background auto-renew: check every 5 minutes
   // If the token is older than 40 minutes, silently refresh it so it never expires!
   useEffect(() => {
-    if (!isLocalhost) return;
+    if (!isLocalhost || isMultiUser) return;
 
     const interval = setInterval(async () => {
       // Do not attempt renewal if using API key mode or if renewal failed previously
@@ -751,11 +1049,11 @@ export function DriveProvider({ children }) {
     }, 5 * 60 * 1000);
 
     return () => clearInterval(interval);
-  }, [isLocalhost, user, token, refreshTokenSilently]);
+  }, [isMultiUser, isLocalhost, user, token, refreshTokenSilently]);
 
   // On mount and when tab becomes active again: check token age and renew if needed
   useEffect(() => {
-    if (!isLocalhost) return;
+    if (!isLocalhost || isMultiUser) return;
 
     const checkAndRenew = async () => {
       if (!token || silentRenewalFailedRef.current) return;
@@ -781,7 +1079,7 @@ export function DriveProvider({ children }) {
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [isLocalhost, user, token, refreshTokenSilently]);
+  }, [isMultiUser, isLocalhost, user, token, refreshTokenSilently]);
 
   // Fetch files and folders with silent auto-recovery & request cancellation
   const loadContent = useCallback(async function fetchContent(bypassAutoRefresh = false) {
@@ -799,7 +1097,7 @@ export function DriveProvider({ children }) {
     const folderId = currentFolder?.id || targetFolderId;
 
     // Check if token is expired before sending request - only if a token currently exists and is approaching 50 minutes
-    if (!bypassAutoRefresh && isLocalhost && token && !silentRenewalFailedRef.current) {
+    if (!bypassAutoRefresh && isLocalhost && !isMultiUser && token && !silentRenewalFailedRef.current) {
       const savedUser = user || safeStorage.getJSON('drivestream_user', null);
       const savedTime = safeStorage.getItem('drivestream_token_time', '');
       const age = savedTime ? Date.now() - parseInt(savedTime, 10) : 0;
@@ -816,13 +1114,13 @@ export function DriveProvider({ children }) {
     try {
       const activeTok = safeStorage.getItem('drivestream_token', '') || token;
       const headers = {};
-      if (activeTok && isLocalhost) headers.Authorization = `Bearer ${activeTok}`;
+      if (activeTok && isLocalhost && !isMultiUser) headers.Authorization = `Bearer ${activeTok}`;
 
       const params = {
         folderId,
         search: debouncedSearchQuery
       };
-      if (apiKey && isLocalhost) params.apiKey = apiKey;
+      if (apiKey && isLocalhost && !isMultiUser) params.apiKey = apiKey;
 
       const filesRes = await axios.get(`${serverUrl}/api/drive/files`, {
         headers,
@@ -835,7 +1133,7 @@ export function DriveProvider({ children }) {
       const hasContent = driveFiles.length > 0 || driveFolders.length > 0;
 
       if (filesRes.data?.sessionExpired) {
-        if (!bypassAutoRefresh && (isLocalhost || token) && !silentRenewalFailedRef.current) {
+        if (!isMultiUser && !bypassAutoRefresh && (isLocalhost || token) && !silentRenewalFailedRef.current) {
           console.log('Session expired notice received. Attempting silent renewal...');
           const renewed = await refreshTokenSilently(false);
           if (renewed) {
@@ -846,7 +1144,15 @@ export function DriveProvider({ children }) {
         setServerOAuthSession(false);
         safeStorage.removeItem('drivestream_token');
 
-        if (apiKey && hasContent) {
+        if (isMultiUser) {
+          setIsSessionExpired(false);
+          setLibraryAvailable(false);
+          if (filesRes.data?.libraryState) setLibraryState(filesRes.data.libraryState);
+          if (filesRes.data?.libraryMessage) setLibraryMessage(filesRes.data.libraryMessage);
+          if (typeof filesRes.data?.libraryOwnerActionRequired === 'boolean') setLibraryOwnerActionRequired(filesRes.data.libraryOwnerActionRequired);
+          if (filesRes.data?.libraryAction) setLibraryAction(filesRes.data.libraryAction);
+          setError(filesRes.data?.message || 'The owner library source is unavailable. Ask the owner to reconnect Google Drive.');
+        } else if (apiKey && hasContent) {
           setIsSessionExpired(false);
           setError(null);
         } else {
@@ -859,6 +1165,13 @@ export function DriveProvider({ children }) {
         }
       } else {
         setIsSessionExpired(false);
+        if (isMultiUser) {
+          setLibraryAvailable(true);
+          setLibraryState('ready');
+          setLibraryMessage('');
+          setLibraryOwnerActionRequired(false);
+          setLibraryAction('none');
+        }
         setError(null);
       }
 
@@ -871,10 +1184,42 @@ export function DriveProvider({ children }) {
         return; // In-flight request was superseded by a newer request
       }
       console.error('Failed to load Google Drive content:', err);
-      const isPairingRequired = err.response?.status === 401 && err.response?.data?.code === 'DEVICE_PAIRING_REQUIRED';
+      const responseCode = err.response?.data?.code;
+      const isAuthRequired = err.response?.status === 401 && !responseCode?.startsWith('INVITE_') && responseCode !== 'DEVICE_PAIRING_REQUIRED';
+      const isPairingRequired = err.response?.status === 401 && responseCode === 'DEVICE_PAIRING_REQUIRED';
       const isExpired = (err.response?.status === 401 && !isPairingRequired) || err.response?.data?.sessionExpired;
 
-      if (isExpired && !bypassAutoRefresh && (isLocalhost || token) && !silentRenewalFailedRef.current) {
+      if (isMultiUser && isAuthRequired) {
+        const hadSignedInUser = Boolean(user?.id);
+        setAuthExpired(hadSignedInUser);
+        setFiles([]);
+        setFolders([]);
+        setError(hadSignedInUser ? 'Your session has expired or was revoked. Sign in again to continue.' : null);
+        await syncWithHost(false);
+        return;
+      }
+
+      if (isMultiUser && responseCode === 'LIBRARY_SOURCE_UNAVAILABLE') {
+        setLibraryAvailable(false);
+        if (err.response?.data?.libraryState) setLibraryState(err.response.data.libraryState);
+        if (err.response?.data?.libraryMessage || err.response?.data?.message) {
+          setLibraryMessage(err.response.data.libraryMessage || err.response.data.message);
+        }
+        if (typeof err.response?.data?.libraryOwnerActionRequired === 'boolean') {
+          setLibraryOwnerActionRequired(err.response.data.libraryOwnerActionRequired);
+        }
+        if (err.response?.data?.libraryAction) setLibraryAction(err.response.data.libraryAction);
+        setError(err.response?.data?.message || 'The owner library source is unavailable.');
+        return;
+      }
+
+      if (isMultiUser && responseCode === 'LIBRARY_FOLDER_NOT_AUTHORIZED') {
+        setFolderStack([{ id: targetFolderId, name: 'Shared Video Folder' }]);
+        setError('That folder is not part of the shared library. Returning to the library root.');
+        return;
+      }
+
+      if (!isMultiUser && isExpired && !bypassAutoRefresh && (isLocalhost || token) && !silentRenewalFailedRef.current) {
         console.log('Received 401 error. Attempting silent renewal and auto-retry...');
         const renewed = await refreshTokenSilently(false);
         if (renewed) {
@@ -918,7 +1263,7 @@ export function DriveProvider({ children }) {
         setLoading(false);
       }
     }
-  }, [token, apiKey, currentFolder?.id, targetFolderId, debouncedSearchQuery, isLocalhost, isPaired, user, refreshTokenSilently, syncWithHost]);
+  }, [token, apiKey, currentFolder?.id, targetFolderId, debouncedSearchQuery, isLocalhost, isPaired, isMultiUser, user, refreshTokenSilently, syncWithHost]);
 
   // Incremental loading for large libraries
   const loadMoreContent = useCallback(async () => {
@@ -929,14 +1274,14 @@ export function DriveProvider({ children }) {
     const folderId = currentFolder?.id || targetFolderId;
     const activeTok = safeStorage.getItem('drivestream_token', '') || token;
     const headers = {};
-    if (activeTok && isLocalhost) headers.Authorization = `Bearer ${activeTok}`;
+    if (activeTok && isLocalhost && !isMultiUser) headers.Authorization = `Bearer ${activeTok}`;
 
     const params = {
       folderId,
       search: debouncedSearchQuery,
       pageToken: nextPageToken
     };
-    if (apiKey && isLocalhost) params.apiKey = apiKey;
+    if (apiKey && isLocalhost && !isMultiUser) params.apiKey = apiKey;
 
     try {
       const res = await axios.get(`${serverUrl}/api/drive/files`, {
@@ -967,31 +1312,46 @@ export function DriveProvider({ children }) {
     } finally {
       setLoadingMore(false);
     }
-  }, [loadingMore, nextPageToken, loading, currentFolder?.id, targetFolderId, token, isLocalhost, debouncedSearchQuery, apiKey, showToast]);
+  }, [loadingMore, nextPageToken, loading, currentFolder?.id, targetFolderId, token, isLocalhost, isMultiUser, debouncedSearchQuery, apiKey, showToast]);
 
   useEffect(() => {
     loadContent();
   }, [loadContent]);
 
-  // Resolve an invite from the current URL first, then from the short-lived
-  // storage entry. This keeps the code available when the auth query string
-  // changes during navigation without putting it in app preferences.
+  // Resolve an invite from the URL first, then from the short-lived
+  // sessionStorage entry. The server validates the code as part of account
+  // creation, so this value is only a hint and never an authorization proof.
   const resolveInviteCode = useCallback(() => {
-    const fromUrl = getInviteCodeFromSearch(window.location.search);
-    if (fromUrl) return fromUrl;
-    return normalizeInviteCode(safeStorage.getItem('errorrtube_invite_code', ''));
-  }, []);
+    return normalizeInviteCode(getInviteCodeFromSearch(window.location.search) || inviteCode || readSessionString(PENDING_INVITE_SESSION_KEY));
+  }, [inviteCode]);
 
-  // Handle invite parameter on page load
+  // Capture the invitation, then remove the bearer code from the address bar so
+  // it is not retained in browser history or shared screenshots.
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
     const inviteParam = getInviteCodeFromSearch(window.location.search);
     if (!inviteParam) return;
-    const previous = normalizeInviteCode(safeStorage.getItem('errorrtube_invite_code', ''));
-    safeStorage.setItem('errorrtube_invite_code', inviteParam);
-    if (previous !== inviteParam) {
-      showToast('Invite code applied! Sign in with Google to create your account.', 'info');
+    if (inviteParam !== inviteCode) {
+      setInviteCode(inviteParam);
+      showToast('Invitation ready. Sign in with the invited Google account to continue.', 'info');
     }
-  }, [showToast]);
+    params.delete('invite');
+    const cleanSearch = params.toString() ? `?${params.toString()}` : '';
+    window.history.replaceState({}, document.title, `${window.location.pathname}${cleanSearch}${window.location.hash}`);
+  }, [inviteCode, setInviteCode, showToast]);
+
+  // Load the public authentication configuration so the sign-in screen can
+  // explain owner setup, invite-only registration, and library availability.
+  useEffect(() => {
+    axios.get(`${getServerUrl()}/api/auth/config`, { withCredentials: true })
+      .then((res) => {
+        if (res.data && typeof res.data === 'object') {
+          setAuthConfig(res.data);
+          applyLibraryStatus(res.data);
+        }
+      })
+      .catch(() => {});
+  }, [applyLibraryStatus]);
 
   // Handle the return from Google's server-side authorization-code flow.
   useEffect(() => {
@@ -1000,8 +1360,10 @@ export function DriveProvider({ children }) {
     if (!authResult) return;
 
     const authMessage = params.get('message');
+    const authCode = params.get('code');
     params.delete('auth');
     params.delete('message');
+    params.delete('code');
     const cleanSearch = params.toString() ? `?${params.toString()}` : '';
     window.history.replaceState({}, document.title, `${window.location.pathname}${cleanSearch}${window.location.hash}`);
 
@@ -1009,45 +1371,84 @@ export function DriveProvider({ children }) {
       setToken('');
       safeStorage.removeItem('drivestream_token');
       safeStorage.removeItem('drivestream_token_time');
-      safeStorage.removeItem('errorrtube_invite_code');
+      setInviteCode('');
       syncWithHost(false).then((result) => {
         if (result.success) {
           setServerOAuthSession(true);
           setIsSessionExpired(false);
+          setAuthExpired(false);
           setError(null);
-          showToast('Google Drive connected. The server will renew the session automatically.', 'success');
+          showToast('Signed in. Loading the shared library…', 'success');
           loadContent();
         } else {
-          showToast('Google sign-in completed, but the server session could not be loaded.', 'error');
+          showToast('Google sign-in completed, but your errorrTube session could not be loaded. Try again.', 'error');
         }
       });
     } else {
-      showToast(authMessage ? `Google sign-in failed: ${authMessage}` : 'Google sign-in failed. Please try again.', 'error');
+      const friendly = authCode === 'INVITE_EXPIRED'
+        ? 'This invitation expired. Ask the owner for a new invite link.'
+        : authCode === 'INVITE_EXHAUSTED'
+          ? 'This invitation has already been used. Ask the owner for a new invite link.'
+          : authCode === 'INVITE_EMAIL_MISMATCH'
+            ? 'This invitation is restricted to a different Google account.'
+            : authCode === 'INVITE_INVALID_OR_REVOKED'
+              ? 'This invitation is invalid or was revoked. Ask the owner for a new invite link.'
+              : authCode === 'OWNER_BOOTSTRAP_REQUIRED'
+                ? 'The server owner has not completed first-time setup yet.'
+                : authCode === 'ACCOUNT_DISABLED'
+                  ? 'This errorrTube account has been disabled by the owner.'
+                  : null;
+      const message = friendly || authMessage || 'Google sign-in failed. Please try again.';
+      setError(message);
+      showToast(message, 'error');
     }
-  }, [loadContent, showToast, syncWithHost]);
+  }, [loadContent, setInviteCode, showToast, syncWithHost]);
 
   // Google OAuth Login Handler
-  const handleGoogleLogin = async () => {
+  const handleGoogleLogin = async (inviteOverride = '') => {
     silentRenewalFailedRef.current = false;
-    if (isMultiUser || !isLocalhost) {
-      window.location.assign(buildGoogleAuthUrl(getServerUrl(), {
-        inviteCode: resolveInviteCode()
-      }));
+    const effectiveInvite = normalizeInviteCode(inviteOverride) || resolveInviteCode();
+    if (effectiveInvite) setInviteCode(effectiveInvite);
+
+    // If running inside a native app, invoke its Custom Tabs Google OAuth flow
+    // directly. Fire TV is checked first: its bridge hands the one-time result
+    // back to this app's WebView cookie store instead of the browser's.
+    if (typeof window !== 'undefined' && startNativeSignIn(effectiveInvite || '', window)) {
       return;
     }
 
-    // Remote browsers authenticate by pairing with the already signed-in host.
-    // GIS JavaScript origins and backend OAuth redirects must be pre-registered;
-    // an ephemeral Quick Tunnel host cannot safely bypass those checks.
+    // Multi-user mode always uses the server-side authorization-code flow with
+    // a Google-hosted consent screen. No Google token is handled by this page.
+    if (isMultiUser) {
+      setError(null);
+      try {
+        await axios.get(`${getServerUrl()}/api/auth/config`, { withCredentials: true, timeout: 6000 });
+      } catch (err) {
+        const message = err.response?.status >= 500
+          ? 'The errorrTube server cannot start Google sign-in right now. Try again shortly.'
+          : 'Could not reach the errorrTube server. Check your connection and try again.';
+        setError(message);
+        showToast(message, 'error');
+        return;
+      }
+      const clientType = (typeof window !== 'undefined' && isInsideFireTvApp(window)) ? 'firetv' : '';
+      const url = buildGoogleAuthUrl(getServerUrl(), {
+        inviteCode: effectiveInvite,
+        client: clientType
+      });
+      window.location.assign(url);
+      return;
+    }
+
     if (!isLocalhost) {
       const res = await syncWithHost(true);
       if (res.success) {
-        showToast('Connected to PC Google Drive session!', 'success');
+        showToast('Connected to the host library.', 'success');
         return;
       }
       setError(
         res.message ||
-        'Remote sign-in requires a paired browser. Sign in on the host PC first, then open the host app’s pairing QR code. For direct remote OAuth, configure a stable named tunnel and register its exact Google JavaScript origin and redirect URI.'
+        'This browser is not paired with the host. On the host PC, open Stream on Mobile and create a new remote pairing link for this browser.'
       );
       return;
     }
@@ -1190,6 +1591,13 @@ export function DriveProvider({ children }) {
 
   // Logout (clears session and cookie)
   const logout = async () => {
+    if (isMultiUser && user?.id && preferencesReadyAccountRef.current === user.id && preferencesDirtyRef.current) {
+      if (preferenceSaveTimerRef.current) {
+        clearTimeout(preferenceSaveTimerRef.current);
+        preferenceSaveTimerRef.current = null;
+      }
+      await persistAccountPreferences(user.id, { ...accountPreferencesRef.current });
+    }
     try {
       await axios.post(`${getServerUrl()}/api/auth/logout`, {}, { withCredentials: true });
     } catch {}
@@ -1205,6 +1613,18 @@ export function DriveProvider({ children }) {
     setHasMore(false);
     setWatchHistory({});
     setFavorites([]);
+    setSortByState('date-desc');
+    setAutoPlayNextState(true);
+    setTargetFolderId(DEFAULT_TARGET_FOLDER_ID);
+    accountPreferencesRef.current = {
+      favorites: [],
+      sortBy: 'date-desc',
+      autoPlayNext: true,
+      targetFolderId: DEFAULT_TARGET_FOLDER_ID
+    };
+    preferencesReadyAccountRef.current = '';
+    preferencesDirtyRef.current = false;
+    setPreferencesReadyAccountId('');
     setActiveSessions([]);
     setInvites([]);
     setAccounts([]);
@@ -1213,7 +1633,9 @@ export function DriveProvider({ children }) {
     setSearchQuery('');
     setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
     setIsSessionExpired(false);
+    setAuthExpired(false);
     setError(null);
+    setInviteCode('');
     safeStorage.removeItem('drivestream_token');
     safeStorage.removeItem('drivestream_token_time');
     safeStorage.removeItem('drivestream_api_key');
@@ -1222,12 +1644,14 @@ export function DriveProvider({ children }) {
     safeStorage.removeItem('drivestream_favorites');
     safeStorage.removeItem('errorrtube_invite_code');
     silentRenewalFailedRef.current = true;
-    try {
-      const storedAdminToken = safeStorage.getItem('errorrtube_admin_token', '');
-      const headers = storedAdminToken ? { 'x-admin-token': storedAdminToken } : {};
-      await axios.delete(`${getServerUrl()}/api/session`, { headers });
-    } catch {}
-    showToast('Signed out successfully', 'info');
+    if (!isMultiUser) {
+      try {
+        const storedAdminToken = safeStorage.getItem('errorrtube_admin_token', '');
+        const headers = storedAdminToken ? { 'x-admin-token': storedAdminToken } : {};
+        await axios.delete(`${getServerUrl()}/api/session`, { headers });
+      } catch {}
+    }
+    showToast('Signed out of this device', 'info');
     await syncWithHost(false);
   };
 
@@ -1266,6 +1690,20 @@ export function DriveProvider({ children }) {
     }
   }, [showToast]);
 
+  const revokeOtherDevices = useCallback(async () => {
+    try {
+      const res = await axios.post(`${getServerUrl()}/api/auth/devices/revoke-others`, {}, { withCredentials: true });
+      if (res.data?.success) {
+        setActiveSessions(prev => prev.filter(s => s.isCurrent));
+        showToast(`Signed out ${res.data.revokedCount || 0} other session(s)`, 'info');
+      }
+      return res.data?.success;
+    } catch (err) {
+      showToast('Failed to sign out other sessions: ' + (err.response?.data?.error || err.message), 'error');
+      return false;
+    }
+  }, [showToast]);
+
   const fetchInvites = useCallback(async () => {
     try {
       const res = await axios.get(`${getServerUrl()}/api/admin/invites`, { withCredentials: true });
@@ -1277,12 +1715,18 @@ export function DriveProvider({ children }) {
     }
   }, []);
 
-  const createInvite = useCallback(async ({ maxUses, expiresAt } = {}) => {
+  const createInvite = useCallback(async ({ maxUses, expiresAt, expiresInHours, allowedEmail, note } = {}) => {
     try {
-      const res = await axios.post(`${getServerUrl()}/api/admin/invites`, { maxUses, expiresAt }, { withCredentials: true });
+      const res = await axios.post(`${getServerUrl()}/api/admin/invites`, {
+        maxUses,
+        expiresAt,
+        expiresInHours,
+        allowedEmail: allowedEmail || undefined,
+        note: note || undefined
+      }, { withCredentials: true });
       if (res.data?.invite) {
-        setInvites(prev => [res.data.invite, ...prev]);
-        showToast('Invite link generated', 'success');
+        setInvites(prev => [res.data.invite, ...prev.filter((item) => item.code !== res.data.invite.code)]);
+        showToast('Invitation created', 'success');
       }
       return res.data?.invite;
     } catch (err) {
@@ -1377,15 +1821,23 @@ export function DriveProvider({ children }) {
       updatedAt: Date.now()
     };
 
-    // Update ref immediately
+    // Update refs immediately
     watchHistoryRef.current = {
       ...watchHistoryRef.current,
       [fileId]: updatedItem
     };
+    activeWatchHistoryRef.current = watchHistoryRef.current;
+
+    // Direct narrowed subscriber notification: only the card matching fileId updates its progress!
+    notifyItemWatch(fileId);
 
     const now = Date.now();
     const lastStateUpdate = lastStateUpdateRef.current[fileId] || 0;
-    const shouldUpdateReactState = forceImmediate || isWatched || (now - lastStateUpdate > 4000);
+    const isFullscreenPlaying = Boolean(activeVideo && !isPlayerMinimized);
+
+    // Suppress broad state re-rendering while fullscreen video is playing over the library.
+    // If watched status triggers or forceImmediate is true, update state and flush to storage.
+    const shouldUpdateReactState = forceImmediate || isWatched || (!isFullscreenPlaying && (now - lastStateUpdate > 4000));
 
     if (shouldUpdateReactState) {
       lastStateUpdateRef.current[fileId] = now;
@@ -1417,15 +1869,31 @@ export function DriveProvider({ children }) {
         userEmail
       }, { withCredentials: true }).catch(() => {});
     }
-  }, [user, flushWatchHistoryToStorage]);
+  }, [user, activeVideo, isPlayerMinimized, flushWatchHistoryToStorage]);
 
-  const toggleFavorite = (fileId) => {
-    setFavorites((prev) => {
-      const isFav = prev.includes(fileId);
-      showToast(isFav ? 'Removed from favorites' : 'Added to favorites', 'info');
-      return isFav ? prev.filter((id) => id !== fileId) : [...prev, fileId];
-    });
-  };
+  // When returning to library from fullscreen player, sync watchHistory state if dirty
+  const prevActiveVideoRef = useRef(activeVideo);
+  const prevPlayerMinimizedRef = useRef(isPlayerMinimized);
+  useEffect(() => {
+    const wasFullscreen = Boolean(prevActiveVideoRef.current && !prevPlayerMinimizedRef.current);
+    const isFullscreen = Boolean(activeVideo && !isPlayerMinimized);
+    if (wasFullscreen && !isFullscreen) {
+      setWatchHistory({ ...watchHistoryRef.current });
+      flushWatchHistoryToStorage(watchHistoryRef.current);
+    }
+    prevActiveVideoRef.current = activeVideo;
+    prevPlayerMinimizedRef.current = isPlayerMinimized;
+  }, [activeVideo, isPlayerMinimized, flushWatchHistoryToStorage]);
+
+  const toggleFavorite = useCallback((fileId) => {
+    const currentFavs = activeFavoritesRef.current || [];
+    const isFav = currentFavs.includes(fileId);
+    const nextFavs = isFav ? currentFavs.filter((id) => id !== fileId) : [...currentFavs, fileId];
+    activeFavoritesRef.current = nextFavs;
+    setFavorites(nextFavs);
+    notifyItemFavorite(fileId);
+    showToast(isFav ? 'Removed from favorites' : 'Added to favorites', 'info');
+  }, [showToast]);
 
   const clearExpiredToken = useCallback(() => {
     setToken('');
@@ -1435,91 +1903,171 @@ export function DriveProvider({ children }) {
     syncTokenWithServer('', savedUser);
   }, [user, syncTokenWithServer]);
 
+  // Synchronize viewCounts map whenever catalog files change
+  useEffect(() => {
+    if (!files || files.length === 0) return;
+    let changed = false;
+    const nextCounts = { ...viewCountsRef.current };
+    const changedIds = [];
+    for (const f of files) {
+      if (f && f.id && typeof f.viewCount === 'number') {
+        if (nextCounts[f.id] !== f.viewCount) {
+          nextCounts[f.id] = f.viewCount;
+          changed = true;
+          changedIds.push(f.id);
+        }
+      }
+    }
+    if (changed) {
+      viewCountsRef.current = nextCounts;
+      activeViewCountsRef.current = nextCounts;
+      setViewCounts(nextCounts);
+      for (const id of changedIds) {
+        notifyItemViewCount(id);
+      }
+    }
+  }, [files]);
+
+  const recordView = useCallback(async (fileId, sessionId, duration, playedSeconds) => {
+    if (!fileId || !sessionId) return;
+    try {
+      const res = await axios.post(`${getServerUrl()}/api/views`, {
+        fileId,
+        sessionId,
+        duration,
+        playedSeconds
+      }, { withCredentials: true });
+
+      if (res.data?.success && typeof res.data.viewCount === 'number') {
+        const updatedCount = res.data.viewCount;
+        viewCountsRef.current = {
+          ...viewCountsRef.current,
+          [fileId]: updatedCount
+        };
+        activeViewCountsRef.current = viewCountsRef.current;
+        setViewCounts((prev) => ({
+          ...prev,
+          [fileId]: updatedCount
+        }));
+        notifyItemViewCount(fileId);
+        setFiles((prev) =>
+          prev.map((f) => (f.id === fileId ? { ...f, viewCount: updatedCount } : f))
+        );
+      }
+    } catch {
+      // Non-blocking catch for background view recording
+    }
+  }, []);
+
+  const contextValue = useMemo(() => ({
+    mode,
+    setMode,
+    token,
+    serverOAuthSession,
+    isDriveConnected,
+    clearExpiredToken,
+    apiKey,
+    updateApiKey,
+    targetFolderId,
+    updateTargetFolder,
+    user,
+    googleClientId,
+    updateClientId,
+    handleGoogleLogin,
+    refreshTokenSilently,
+    setManualAccessToken,
+    syncWithHost,
+    isLocalhost,
+    deviceToken,
+    isPaired,
+    pairingState,
+    unpairDevice,
+    logout,
+    disconnectGoogleAccount,
+    isMultiUser,
+    userRole,
+    activeSessions,
+    fetchDevices,
+    revokeDevice,
+    revokeOtherDevices,
+    inviteCode,
+    setInviteCode,
+    authConfig,
+    authExpired,
+    libraryAvailable,
+    libraryState,
+    libraryMessage,
+    libraryOwnerActionRequired,
+    libraryAction,
+    invites,
+    fetchInvites,
+    createInvite,
+    revokeInvite,
+    accounts,
+    fetchAccounts,
+    setAccountStatus,
+    revokeAccountSessions,
+    files: sortedFiles,
+    rawFiles: files,
+    folders: sortedFolders,
+    rawFolders: folders,
+    sortBy,
+    setSortBy,
+    sortItems,
+    folderStack,
+    currentFolder,
+    navigateToFolder,
+    navigateBreadcrumb,
+    searchQuery,
+    setSearchQuery,
+    loading,
+    error,
+    isSessionExpired,
+    refresh: loadContent,
+    nextPageToken,
+    hasMore,
+    loadingMore,
+    loadMoreContent,
+    networkInfo,
+    fetchNetworkInfo,
+    activeVideo,
+    setActiveVideo,
+    watchHistory,
+    updateWatchHistory,
+    viewCounts,
+    recordView,
+    favorites,
+    toggleFavorite,
+    isMobileQRModalOpen,
+    setIsMobileQRModalOpen,
+    isSettingsModalOpen,
+    setIsSettingsModalOpen,
+    adminToken,
+    updateAdminToken,
+    autoPlayNext,
+    toggleAutoPlayNext,
+    setAutoPlayNext,
+    isPlayerMinimized,
+    setIsPlayerMinimized,
+    toasts,
+    showToast,
+    dismissToast
+  }), [
+    mode, token, serverOAuthSession, isDriveConnected, clearExpiredToken, apiKey, targetFolderId, user,
+    googleClientId, updateClientId, handleGoogleLogin, refreshTokenSilently, setManualAccessToken, syncWithHost, isLocalhost,
+    deviceToken, isPaired, pairingState, unpairDevice, logout, disconnectGoogleAccount, isMultiUser, userRole,
+    activeSessions, fetchDevices, revokeDevice, revokeOtherDevices, inviteCode, authConfig, authExpired,
+    libraryAvailable, libraryState, libraryMessage, libraryOwnerActionRequired, libraryAction,
+    invites, fetchInvites, createInvite, revokeInvite, accounts, fetchAccounts, setAccountStatus,
+    revokeAccountSessions, sortedFiles, files, sortedFolders, folders, sortBy, sortItems, folderStack, currentFolder,
+    searchQuery, loading, error, isSessionExpired, loadContent, nextPageToken, hasMore, loadingMore, loadMoreContent,
+    networkInfo, fetchNetworkInfo, activeVideo, watchHistory, updateWatchHistory, viewCounts, recordView, favorites,
+    toggleFavorite, isMobileQRModalOpen, isSettingsModalOpen, adminToken, autoPlayNext, isPlayerMinimized, toasts,
+    showToast, dismissToast
+  ]);
+
   return (
-    <DriveContext.Provider
-      value={{
-        mode,
-        setMode,
-        token,
-        serverOAuthSession,
-        isDriveConnected,
-        clearExpiredToken,
-        apiKey,
-        updateApiKey,
-        targetFolderId,
-        updateTargetFolder,
-        user,
-        googleClientId,
-        updateClientId,
-        handleGoogleLogin,
-        refreshTokenSilently,
-        setManualAccessToken,
-        syncWithHost,
-        isLocalhost,
-        deviceToken,
-        isPaired,
-        pairingState,
-        unpairDevice,
-        logout,
-        disconnectGoogleAccount,
-        isMultiUser,
-        userRole,
-        activeSessions,
-        fetchDevices,
-        revokeDevice,
-        invites,
-        fetchInvites,
-        createInvite,
-        revokeInvite,
-        accounts,
-        fetchAccounts,
-        setAccountStatus,
-        revokeAccountSessions,
-        files: sortedFiles,
-        rawFiles: files,
-        folders: sortedFolders,
-        rawFolders: folders,
-        sortBy,
-        setSortBy,
-        sortItems,
-        folderStack,
-        currentFolder,
-        navigateToFolder,
-        navigateBreadcrumb,
-        searchQuery,
-        setSearchQuery,
-        loading,
-        error,
-        isSessionExpired,
-        refresh: loadContent,
-        nextPageToken,
-        hasMore,
-        loadingMore,
-        loadMoreContent,
-        networkInfo,
-        fetchNetworkInfo,
-        activeVideo,
-        setActiveVideo,
-        watchHistory,
-        updateWatchHistory,
-        favorites,
-        toggleFavorite,
-        isMobileQRModalOpen,
-        setIsMobileQRModalOpen,
-        isSettingsModalOpen,
-        setIsSettingsModalOpen,
-        adminToken,
-        updateAdminToken,
-        autoPlayNext,
-        toggleAutoPlayNext,
-        setAutoPlayNext,
-        isPlayerMinimized,
-        setIsPlayerMinimized,
-        toasts,
-        showToast,
-        dismissToast
-      }}
-    >
+    <DriveContext.Provider value={contextValue}>
       {children}
     </DriveContext.Provider>
   );

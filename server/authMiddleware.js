@@ -32,38 +32,81 @@ function parseCookies(cookieHeader) {
   return cookies;
 }
 
+function classifyRefreshFailure(err) {
+  const status = err?.response?.status || null;
+  const rawError = err?.response?.data?.error;
+  const googleError = typeof rawError === 'string'
+    ? rawError
+    : (rawError && typeof rawError === 'object' ? String(rawError.status || rawError.code || '') : '');
+  const normalized = googleError.toLowerCase();
+
+  // A confirmed invalid_grant means Google has revoked or expired the grant.
+  // Anything without a response (DNS, timeout, socket reset), a 429, or a 5xx
+  // is temporary and must not be presented as a disconnected owner credential.
+  if (normalized === 'invalid_grant') {
+    return { reason: 'invalid_grant', permanent: true, status };
+  }
+  if (normalized === 'invalid_client' || normalized === 'unauthorized_client') {
+    return { reason: 'client_configuration', permanent: true, status };
+  }
+  if (!err?.response) {
+    return { reason: 'network_error', permanent: false, status };
+  }
+  if (status === 429) {
+    return { reason: 'rate_limited', permanent: false, status };
+  }
+  if (status >= 500) {
+    return { reason: 'google_service_error', permanent: false, status };
+  }
+  return { reason: 'refresh_failed', permanent: false, status };
+}
+
 function createAuthMiddleware({ accountManager, googleClientId, googleClientSecret, isMultiUserMode = () => true, adminToken = '' }) {
   // In-memory per-account token cache: accountId -> { accessToken, expiresAt }
   const accessTokenCache = new Map();
-  // Stampede protection: accountId -> Promise<accessToken>
+  // Stampede protection: cacheKey -> Promise<refresh result>
   const refreshPromises = new Map();
 
-  async function getAccountAccessToken(account) {
-    if (!account) return null;
-    const cached = accessTokenCache.get(account.id);
-    const now = Date.now();
-    // Use cached token if valid for at least 60 more seconds
-    if (cached && cached.accessToken && cached.expiresAt > now + 60 * 1000) {
-      return cached.accessToken;
+  function getCachedAccessToken(cacheKey) {
+    const key = String(cacheKey || 'library');
+    const cached = accessTokenCache.get(key);
+    if (cached && cached.accessToken && cached.expiresAt > Date.now() + 60 * 1000) {
+      return cached;
+    }
+    return null;
+  }
+
+  /**
+   * Exchanges a refresh token for an access token and reports a structured
+   * outcome. The caller can distinguish a revoked grant from a temporary
+   * token-endpoint failure without ever seeing the refresh token.
+   */
+  async function refreshAccessToken({ cacheKey = 'library', refreshToken, clientId, clientSecret } = {}) {
+    const key = String(cacheKey || 'library');
+    const cached = getCachedAccessToken(key);
+    if (cached) {
+      return { ok: true, accessToken: cached.accessToken, expiresAt: cached.expiresAt, cached: true };
     }
 
-    if (refreshPromises.has(account.id)) {
-      return refreshPromises.get(account.id);
+    if (refreshPromises.has(key)) {
+      return refreshPromises.get(key);
     }
 
-    const refreshToken = accountManager.getDecryptedRefreshToken(account);
-    const clientId = googleClientId();
-    const clientSecret = googleClientSecret();
+    const effectiveClientId = clientId || googleClientId();
+    const effectiveClientSecret = clientSecret || googleClientSecret();
 
-    if (!refreshToken || !clientId || !clientSecret) {
-      return null;
+    if (!refreshToken) {
+      return { ok: false, reason: 'missing_refresh_token', permanent: false, status: null };
+    }
+    if (!effectiveClientId || !effectiveClientSecret) {
+      return { ok: false, reason: 'missing_client_config', permanent: true, status: null };
     }
 
     const refreshPromise = (async () => {
       try {
         const params = new URLSearchParams();
-        params.append('client_id', clientId);
-        params.append('client_secret', clientSecret);
+        params.append('client_id', effectiveClientId);
+        params.append('client_secret', effectiveClientSecret);
         params.append('refresh_token', refreshToken);
         params.append('grant_type', 'refresh_token');
 
@@ -76,22 +119,41 @@ function createAuthMiddleware({ accountManager, googleClientId, googleClientSecr
         if (tokenRes.data?.access_token) {
           const newTok = tokenRes.data.access_token;
           const expiresIn = (tokenRes.data.expires_in || 3600) * 1000;
-          accessTokenCache.set(account.id, {
-            accessToken: newTok,
-            expiresAt: Date.now() + expiresIn
-          });
-          return newTok;
+          const expiresAt = Date.now() + expiresIn;
+          accessTokenCache.set(key, { accessToken: newTok, expiresAt });
+          return { ok: true, accessToken: newTok, expiresAt, cached: false };
         }
+        return { ok: false, reason: 'empty_token_response', permanent: false, status: tokenRes.status || null };
       } catch (err) {
-        console.warn(`[AuthMiddleware] Token refresh failed for account ${account.email}:`, err.response?.data || err.message);
-        return null;
+        const failure = classifyRefreshFailure(err);
+        const statusSuffix = failure.status ? ` (HTTP ${failure.status})` : '';
+        console.warn(`[AuthMiddleware] Token refresh failed for ${key}: ${failure.reason}${statusSuffix}`);
+        return { ok: false, ...failure };
       } finally {
-        refreshPromises.delete(account.id);
+        refreshPromises.delete(key);
       }
     })();
 
-    refreshPromises.set(account.id, refreshPromise);
+    refreshPromises.set(key, refreshPromise);
     return refreshPromise;
+  }
+
+  // Backwards-compatible token-or-null helper for existing callers.
+  async function getRefreshTokenAccessToken(cacheKey, refreshToken, clientIdOverride, clientSecretOverride) {
+    const result = await refreshAccessToken({
+      cacheKey,
+      refreshToken,
+      clientId: clientIdOverride,
+      clientSecret: clientSecretOverride
+    });
+    return result.ok ? result.accessToken : null;
+  }
+
+  async function getAccountAccessToken(account) {
+    if (!account) return null;
+    const refreshToken = accountManager.getDecryptedRefreshToken(account);
+    if (!refreshToken) return null;
+    return getRefreshTokenAccessToken(account.id, refreshToken);
   }
 
   function resolveSession(req) {
@@ -174,6 +236,9 @@ function createAuthMiddleware({ accountManager, googleClientId, googleClientSecr
     requireAuth,
     requireAdmin,
     getAccountAccessToken,
+    getRefreshTokenAccessToken,
+    refreshAccessToken,
+    getCachedAccessToken,
     setCachedAccessToken(accountId, token, expiresInMs = 3600000) {
       accessTokenCache.set(accountId, {
         accessToken: token,
@@ -188,5 +253,6 @@ function createAuthMiddleware({ accountManager, googleClientId, googleClientSecr
 
 module.exports = {
   parseCookies,
-  createAuthMiddleware
+  createAuthMiddleware,
+  classifyRefreshFailure
 };

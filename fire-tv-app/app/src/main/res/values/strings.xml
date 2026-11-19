@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">errorrTube Fire TV</string>
+    <string name="default_server_url">https://errorrtube.in</string>
+    <string name="server_address_hint">https://errorrtube.in or http://192.168.1.x:5000</string>
+    <string name="connect">Connect to errorrTube</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="tv_remote_help">Use Fire TV remote D-Pad to navigate, Center button to select, Back to return</string>
+    <string name="reconnect">Reconnect</string>
+    <string name="switch_server">Change Server</string>
+    <string name="sign_out">Sign Out</string>
+    <string name="connecting">Connecting to server…</string>
+    <string name="tv_setup_subtitle">Enter your errorrTube server address to connect</string>
+    <string name="error_connecting">Unable to reach server. Check address or network.</string>
+</resources>

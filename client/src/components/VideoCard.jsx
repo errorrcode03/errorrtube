@@ -1,17 +1,19 @@
 import React, { useState, memo } from 'react';
-import { useDrive } from '../context/DriveContext';
+import { useDrive, useVideoWatchHistory, useIsVideoFavorite, useVideoViewCount } from '../context/DriveContext';
 import { formatBytes, formatDuration, formatDate, getServerUrl } from '../utils/helpers';
-import { Play, Film, Star, Clock, Check } from 'lucide-react';
+import { formatViewCount, formatExactViewCount } from '../utils/viewCountHelpers';
+import { Play, Film, Star, Clock, Check, Eye } from 'lucide-react';
 
-function VideoCardComponent({ video, onPlay }) {
-  const { watchHistory, favorites, toggleFavorite, token, apiKey } = useDrive();
+function VideoCardComponent({ video, onPlay, tvIndex }) {
+  const { toggleFavorite } = useDrive();
+  const historyItem = useVideoWatchHistory(video.id);
+  const isFavorite = useIsVideoFavorite(video.id);
+  const specificViewCount = useVideoViewCount(video.id);
   const [imageError, setImageError] = useState(false);
 
-  const historyItem = watchHistory?.[video.id];
   const isWatched = Boolean(
     historyItem && (historyItem.watched || historyItem.progress >= 90 || (historyItem.duration > 0 && historyItem.currentTime >= historyItem.duration - 15))
   );
-  const isFavorite = Array.isArray(favorites) && favorites.includes(video.id);
 
   // Extract extension and resolution tags from filename
   const fileNameLower = (video.name || '').toLowerCase();
@@ -31,6 +33,13 @@ function VideoCardComponent({ video, onPlay }) {
   const durationMillis = video.videoMediaMetadata?.durationMillis;
   const duration = durationMillis ? formatDuration(durationMillis) : null;
 
+  // View count calculation
+  const effectiveViewCount = typeof specificViewCount === 'number'
+    ? specificViewCount
+    : (typeof video.viewCount === 'number' ? video.viewCount : 0);
+  const formattedViews = formatViewCount(effectiveViewCount, { compact: true });
+  const exactViews = formatExactViewCount(effectiveViewCount);
+
   // Build thumbnail proxy URL (server manages Drive authentication securely)
   const serverUrl = getServerUrl();
   const queryParams = [];
@@ -45,9 +54,15 @@ function VideoCardComponent({ video, onPlay }) {
     <article
       role="button"
       tabIndex={0}
-      aria-label={`Play ${video.name}`}
+      data-tv-index={tvIndex}
+      data-tv-item-id={video.id}
+      aria-label={`Play ${video.name} - ${exactViews}`}
       onClick={() => onPlay(video)}
       onKeyDown={(e) => {
+        // Only the card itself may launch playback. A nested control (favorite,
+        // a future menu button) handles its own Enter key and must never start
+        // the video as a side effect.
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onPlay(video);
@@ -62,6 +77,7 @@ function VideoCardComponent({ video, onPlay }) {
             src={thumbnailProxyUrl}
             alt={video.name}
             loading="lazy"
+            decoding="async"
             className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
             onError={() => setImageError(true)}
           />
@@ -110,10 +126,18 @@ function VideoCardComponent({ video, onPlay }) {
 
           <button
             type="button"
-            aria-label={isFavorite ? 'Remove from favorites' : 'Add to favorites'}
+            aria-label={isFavorite ? `Remove ${video.name} from favorites` : `Add ${video.name} to favorites`}
             onClick={(e) => {
               e.stopPropagation();
               toggleFavorite(video.id);
+            }}
+            onKeyDown={(e) => {
+              // Keep the card's keyboard handler out of the favorite action.
+              e.stopPropagation();
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleFavorite(video.id);
+              }
             }}
             className={`p-1.5 rounded-full transition-all duration-150 cursor-pointer ${
               isFavorite
@@ -124,6 +148,15 @@ function VideoCardComponent({ video, onPlay }) {
           >
             <Star className={`w-3.5 h-3.5 ${isFavorite ? 'fill-white stroke-white' : ''}`} />
           </button>
+        </div>
+
+        {/* View Count Badge on Thumbnail (Label) */}
+        <div
+          title={exactViews}
+          className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md bg-black/85 backdrop-blur-md text-[10px] font-mono font-medium text-neutral-200 border border-white/10 flex items-center gap-1 shadow-sm tabular-nums pointer-events-none"
+        >
+          <Eye className="w-3 h-3 text-neutral-400" />
+          <span>{formattedViews}</span>
         </div>
 
         {/* Duration Badge */}
@@ -162,7 +195,17 @@ function VideoCardComponent({ video, onPlay }) {
         </div>
 
         <div className="flex items-center justify-between text-[11px] text-neutral-400 font-medium pt-2 border-t border-[#1a1a24] tabular-nums">
-          <span className="font-mono text-neutral-400">{formatBytes(video.size)}</span>
+          <div className="flex items-center gap-1.5 font-mono text-neutral-400">
+            <span>{formatBytes(video.size)}</span>
+            <span className="text-neutral-600">•</span>
+            <span
+              title={exactViews}
+              className="text-neutral-400 hover:text-neutral-300 flex items-center gap-1"
+            >
+              <Eye className="w-3 h-3 text-neutral-500" />
+              <span>{formattedViews}</span>
+            </span>
+          </div>
           {isWatched ? (
             <span className="text-red-400 font-bold flex items-center gap-1 text-[11px]">
               <Check className="w-3 h-3 stroke-[2.5]" /> Watched
@@ -184,5 +227,7 @@ export default memo(VideoCardComponent, (prev, next) => {
   if (prev.video.id !== next.video.id) return false;
   if (prev.video.name !== next.video.name) return false;
   if (prev.video.size !== next.video.size) return false;
+  if (prev.video.viewCount !== next.video.viewCount) return false;
+  if (prev.tvIndex !== next.tvIndex) return false;
   return true;
 });

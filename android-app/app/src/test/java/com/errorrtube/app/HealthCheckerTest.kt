@@ -78,18 +78,6 @@ class HealthCheckerTest {
     }
 
     @Test
-    fun rawHealthResponseIsReadable() {
-        withServer(200, """{"app":"errorrTube","ok":true}""") { target ->
-            val connection = java.net.URL("${target.origin}/api/health").openConnection() as java.net.HttpURLConnection
-            connection.connectTimeout = 2_000
-            connection.readTimeout = 2_000
-            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            System.out.println("RAW_HEALTH_BODY=[" + text + "]")
-            assertEquals("""{"app":"errorrTube","ok":true}""", text)
-        }
-    }
-
-    @Test
     fun healthyErrorrtubeServerIsAccepted() {
         withServer(200, """{"app":"errorrTube","ok":true}""") { target ->
             assertEquals(HealthResult.Ok, HealthChecker.check(target))
@@ -146,5 +134,19 @@ class HealthCheckerTest {
         val result = HealthChecker.check(target)
         assertTrue("Expected a network error but got $result", result is HealthResult.NetworkError)
         assertEquals(NetworkErrorKind.CONNECT, (result as HealthResult.NetworkError).kind)
+    }
+
+    @Test
+    fun unknownHostIsReportedAsRecoveryStateForStaleTunnel() {
+        val target = ServerTarget(
+            origin = "http://stale-tunnel-does-not-exist.invalid:5000",
+            host = "stale-tunnel-does-not-exist.invalid",
+            port = 5000,
+            isPairing = false,
+            loadUrl = "http://stale-tunnel-does-not-exist.invalid:5000/"
+        )
+        val result = HealthChecker.check(target)
+        assertTrue("Expected a network error but got $result", result is HealthResult.NetworkError)
+        assertEquals(NetworkErrorKind.UNKNOWN_HOST, (result as HealthResult.NetworkError).kind)
     }
 }

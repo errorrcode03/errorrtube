@@ -133,6 +133,64 @@ async function main() {
   await bot.handleIncomingMessage({ chat: { id: 100, type: 'private' }, from: { first_name: 'Owner' }, text: '/subscribers@errorrtube_bot' });
   assert.match(sent.at(-1).text, /200/);
   await bot.stop();
+
+  // Test Permanent Website Mode (Cloudflare turned off, /link delivers permanent URL to any user)
+  ({ bot, sent, storage } = makeBot({
+    callbacks: {
+      getPublicOrigin: () => 'https://errorrtube.in',
+      isOpenRegistration: () => true,
+      isMultiUser: () => true,
+      getActiveCloudflareUrl: () => null
+    }
+  }));
+
+  // 1. Unapproved user requests /link -> directly gets permanent website link
+  await bot.handleIncomingMessage({
+    chat: { id: 500, type: 'private' },
+    from: { first_name: 'Alex' },
+    text: '/link'
+  });
+  const alexLinkMsg = sent.at(-1);
+  assert(alexLinkMsg, 'Alex received a response for /link');
+  assert.equal(String(alexLinkMsg.chat_id), '500');
+  assert.match(alexLinkMsg.text, /https:\/\/errorrtube\.in/, 'Contains permanent website link');
+  assert.match(alexLinkMsg.text, /errorrtube\.apk/, 'Contains Android APK link');
+  assert(!alexLinkMsg.text.includes('#pair='), 'Does not require or include pairing token');
+  assert(!alexLinkMsg.text.includes('trycloudflare.com'), 'Does not include Cloudflare tunnel link');
+
+  // 2. Unapproved user sends /start -> gets website link
+  await bot.handleIncomingMessage({
+    chat: { id: 501, type: 'private' },
+    from: { first_name: 'Beth' },
+    text: '/start'
+  });
+  const bethStartMsg = sent.at(-1);
+  assert.match(bethStartMsg.text, /https:\/\/errorrtube\.in/, '/start delivers permanent website link');
+
+  // 3. User requests /status -> shows permanent website status without Cloudflare
+  await bot.handleIncomingMessage({
+    chat: { id: 500, type: 'private' },
+    from: { first_name: 'Alex' },
+    text: '/status'
+  });
+  const statusMsg = sent.at(-1);
+  assert.match(statusMsg.text, /Permanent Website:\s*https:\/\/errorrtube\.in/, 'Status lists permanent website');
+  assert(!statusMsg.text.includes('Cloudflare tunnel'), 'Status omits Cloudflare tunnel in permanent mode');
+
+  // 4. Owner sends /start -> receives owner welcome with permanent website link
+  await bot.handleIncomingMessage({
+    chat: { id: 100, type: 'private' },
+    from: { first_name: 'Owner' },
+    text: '/start'
+  });
+  const ownerWelcomeMsg = sent.at(-1);
+  assert.match(ownerWelcomeMsg.text, /https:\/\/errorrtube\.in/, 'Owner welcome shows permanent website');
+
+  // 5. Server startup notification delivers permanent website link
+  await bot.notifyStartup();
+  const startupMsg = sent.at(-1);
+  assert.match(startupMsg.text, /https:\/\/errorrtube\.in/, 'Startup notice broadcasts permanent website link');
+
   console.log('Telegram bot tests passed (mock Telegram API; no real messages sent).');
 }
 

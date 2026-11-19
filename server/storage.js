@@ -10,10 +10,16 @@
 const fs = require('fs');
 const path = require('path');
 
-// Determine data directory: priority to process.env.DATA_DIR, fallback to server root
-const DATA_DIR = process.env.DATA_DIR
-  ? path.resolve(process.env.DATA_DIR)
-  : path.join(__dirname, 'data');
+/**
+ * Resolve DATA_DIR consistently. Relative values are anchored to the server
+ * directory, not process.cwd(), so `node server/index.js` from the repo root
+ * and `npm start` from server/ use the same durable data directory.
+ */
+function resolveDataDir(value) {
+  return path.resolve(__dirname, value || 'data');
+}
+
+const DATA_DIR = resolveDataDir(process.env.DATA_DIR);
 
 // Ensure data directory exists
 if (!fs.existsSync(DATA_DIR)) {
@@ -34,6 +40,7 @@ const FOLDER_ARTWORK_FILE = path.join(resolvedDataDir, 'folder_artwork.json');
 const SUBSCRIBERS_FILE = path.join(resolvedDataDir, 'telegram_subscribers.json');
 const ACCOUNTS_FILE = path.join(resolvedDataDir, 'accounts.json');
 const INVITES_FILE = path.join(resolvedDataDir, 'invites.json');
+const VIEW_COUNTS_FILE = path.join(resolvedDataDir, 'view_counts.json');
 
 // Legacy migration check: if files exist in server root but not in data directory, migrate them
 function migrateLegacyFiles() {
@@ -42,6 +49,7 @@ function migrateLegacyFiles() {
   const legacySession = path.join(__dirname, 'session.json');
   const legacyHistory = path.join(__dirname, 'watch_history.json');
   const legacyMediaCache = path.join(__dirname, 'media_cache.json');
+  const legacyViewCounts = path.join(__dirname, 'view_counts.json');
 
   if (fs.existsSync(legacySession) && !fs.existsSync(SESSION_FILE)) {
     try { fs.copyFileSync(legacySession, SESSION_FILE); } catch {}
@@ -51,6 +59,9 @@ function migrateLegacyFiles() {
   }
   if (fs.existsSync(legacyMediaCache) && !fs.existsSync(MEDIA_CACHE_FILE)) {
     try { fs.copyFileSync(legacyMediaCache, MEDIA_CACHE_FILE); } catch {}
+  }
+  if (fs.existsSync(legacyViewCounts) && !fs.existsSync(VIEW_COUNTS_FILE)) {
+    try { fs.copyFileSync(legacyViewCounts, VIEW_COUNTS_FILE); } catch {}
   }
 }
 
@@ -78,6 +89,7 @@ function atomicWriteJson(filePath, data) {
 module.exports = {
   DATA_DIR: resolvedDataDir,
   dataDir: resolvedDataDir,
+  resolveDataDir,
   
   // Session Storage (Durable)
   loadSession() {
@@ -178,5 +190,25 @@ module.exports = {
 
   saveTelegramSubscribers(subscribersData) {
     atomicWriteJson(SUBSCRIBERS_FILE, subscribersData);
+  },
+
+  // View Counts Storage (Durable)
+  VIEW_COUNTS_FILE,
+  loadViewCounts() {
+    try {
+      if (fs.existsSync(VIEW_COUNTS_FILE)) {
+        const data = JSON.parse(fs.readFileSync(VIEW_COUNTS_FILE, 'utf8'));
+        if (data && typeof data === 'object' && !Array.isArray(data)) {
+          return data;
+        }
+      }
+    } catch (err) {
+      console.warn('[Storage] View counts file read warning:', err.message);
+    }
+    return {};
+  },
+
+  saveViewCounts(countsData) {
+    atomicWriteJson(VIEW_COUNTS_FILE, countsData);
   }
 };

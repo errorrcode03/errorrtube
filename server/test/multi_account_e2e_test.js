@@ -144,6 +144,7 @@ async function runAllTests() {
         res.end(JSON.stringify({
           sub: 'google_sub_alice_101',
           email: 'alice@example.com',
+          email_verified: true,
           name: 'Alice Owner',
           picture: 'https://example.com/alice.jpg'
         }));
@@ -152,8 +153,18 @@ async function runAllTests() {
         res.end(JSON.stringify({
           sub: 'google_sub_bob_202',
           email: 'bob@example.com',
+          email_verified: true,
           name: 'Bob Member',
           picture: 'https://example.com/bob.jpg'
+        }));
+      } else if (token.includes('charlie')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          sub: 'google_sub_charlie_303',
+          email: 'charlie@example.com',
+          email_verified: true,
+          name: 'Charlie Member',
+          picture: 'https://example.com/charlie.jpg'
         }));
       } else {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -180,6 +191,7 @@ async function runAllTests() {
     PORT: String(serverPort),
     DATA_DIR: tempDir,
     ACCOUNT_MODE: 'multi',
+    REQUIRE_INVITE: 'false',
     TOKEN_ENCRYPTION_KEY: 'test_token_encryption_key_32_bytes_long!!',
     GOOGLE_CLIENT_ID: 'mock_test_client_id.apps.googleusercontent.com',
     GOOGLE_CLIENT_SECRET: 'mock_test_client_secret_xyz',
@@ -187,6 +199,8 @@ async function runAllTests() {
     GOOGLE_USERINFO_URL: `http://127.0.0.1:${mockGooglePort}/userinfo`,
     GOOGLE_REDIRECT_URI: `http://127.0.0.1:${serverPort}/api/auth/google/callback`,
     REQUIRE_DEVICE_PAIRING: 'true',
+    OWNER_EMAIL: 'alice@example.com',
+    PUBLIC_ORIGIN: baseUrl,
     TELEGRAM_BOT_TOKEN: '',
     NODE_ENV: 'test'
   };
@@ -248,31 +262,16 @@ async function runAllTests() {
     const aliceAccountId = aliceSessionRes.json.accountId;
     console.log('  ✓ Alice created as OWNER account with independent session cookie');
 
-    // 1.4 Invite-only enforcement: Bob attempts to sign in without an invite
-    console.log('Test 1.4: Invite-only enforcement (Bob attempts signup without invite)...');
+    // 1.4 Open Registration: Bob signs in directly without an invite
+    console.log('Test 1.4: Open registration (Bob signs up directly with Google without invite)...');
     const bobClient = createHttpClient(baseUrl);
     const bobNoInviteRes = await bobClient.get('/api/auth/google?format=json&client=web');
+    assert.strictEqual(bobNoInviteRes.statusCode, 200);
     const bobNoInviteCb = await bobClient.get(`/api/auth/google/callback?code=bob_code&state=${bobNoInviteRes.json.state}`);
-    // Should redirect to error indicating invite is required
-    const loc = (bobNoInviteCb.headers['location'] || '').toLowerCase();
-    assert(loc.includes('invite'), `Expected invite error in redirect: ${bobNoInviteCb.headers['location']}`);
-    console.log('  ✓ Uninvited signup blocked with INVITE_REQUIRED');
+    assert.strictEqual(bobNoInviteCb.statusCode, 302, 'Callback should redirect upon successful auth');
+    assert(bobClient.getCookies()['errorrtube_session'], 'Bob received errorrtube_session cookie directly');
 
-    // 1.5 Alice generates invite for Bob
-    console.log('Test 1.5: Alice generates an invitation code...');
-    const inviteRes = await aliceClientDev1.post('/api/admin/invites', { maxUses: 1 });
-    assert.strictEqual(inviteRes.statusCode, 200);
-    const inviteCode = inviteRes.json.invite.code;
-    assert(inviteCode, 'Expected invite code');
-
-    // 1.6 Bob signs in with invite
-    console.log('Test 1.6: Bob signs in using invite code...');
-    const bobOAuthRes = await bobClient.get(`/api/auth/google?format=json&client=web&invite=${inviteCode}`);
-    const bobCbRes = await bobClient.get(`/api/auth/google/callback?code=bob_code&state=${bobOAuthRes.json.state}`);
-    assert.strictEqual(bobCbRes.statusCode, 302);
-    assert(bobClient.getCookies()['errorrtube_session'], 'Bob received errorrtube_session cookie');
-
-    // 1.7 Verify Bob is Member
+    // 1.5 Verify Bob is Member
     const bobSessionRes = await bobClient.get('/api/session');
     assert.strictEqual(bobSessionRes.statusCode, 200);
     assert.strictEqual(bobSessionRes.json.isAuthenticated, true);
@@ -280,7 +279,28 @@ async function runAllTests() {
     assert.strictEqual(bobSessionRes.json.role, 'member');
     const bobAccountId = bobSessionRes.json.accountId;
     assert.notStrictEqual(aliceAccountId, bobAccountId, 'Alice and Bob must have different account IDs');
-    console.log('  ✓ Bob created as MEMBER account with independent session cookie');
+    console.log('  ✓ Open registration: Bob created as MEMBER without invite code');
+
+    // 1.6 Optional invite support: Alice generates an invitation code
+    console.log('Test 1.6: Alice creates an optional invitation code...');
+    const inviteRes = await aliceClientDev1.post('/api/admin/invites', { maxUses: 1 });
+    assert.strictEqual(inviteRes.statusCode, 200);
+    const inviteCode = inviteRes.json.invite.code;
+    assert(inviteCode, 'Expected invite code');
+
+    // 1.7 Charlie signs in with invite code
+    console.log('Test 1.7: Charlie signs in using the optional invite code...');
+    const charlieClient = createHttpClient(baseUrl);
+    const charlieOAuthRes = await charlieClient.get(`/api/auth/google?format=json&client=web&invite=${inviteCode}`);
+    const charlieCbRes = await charlieClient.get(`/api/auth/google/callback?code=charlie_code&state=${charlieOAuthRes.json.state}`);
+    assert.strictEqual(charlieCbRes.statusCode, 302);
+    assert(charlieClient.getCookies()['errorrtube_session'], 'Charlie received errorrtube_session cookie');
+    const charlieSessionRes = await charlieClient.get('/api/session');
+    assert.strictEqual(charlieSessionRes.statusCode, 200);
+    assert.strictEqual(charlieSessionRes.json.isAuthenticated, true);
+    assert.strictEqual(charlieSessionRes.json.userEmail, 'charlie@example.com');
+    assert.strictEqual(charlieSessionRes.json.role, 'member');
+    console.log('  ✓ Charlie created as MEMBER account with optional invite code');
 
     // -------------------------------------------------------------
     // Criterion 2: One user signs in on 3 devices with independent sessions
@@ -295,7 +315,8 @@ async function runAllTests() {
     assert(aliceClientDev2.getCookies()['errorrtube_session']);
 
     // Android cancellation must return through the app deep link, not the web page.
-    const cancelAuth = await aliceClientDev3.get('/api/auth/google?format=json&client=android');
+    const cancelNonce = 'test_android_cancel_nonce_1234';
+    const cancelAuth = await aliceClientDev3.get(`/api/auth/google?format=json&client=android&app_nonce=${cancelNonce}`);
     const cancelCb = await aliceClientDev3.get(`/api/auth/google/callback?error=access_denied&state=${cancelAuth.json.state}`);
     assert.strictEqual(cancelCb.statusCode, 302);
     assert(
@@ -308,7 +329,8 @@ async function runAllTests() {
     );
 
     // Device 3 Login (Android flow via handoff)
-    const dev3Auth = await aliceClientDev3.get('/api/auth/google?format=json&client=android');
+    const androidNonce = 'test_android_nonce_1234567890';
+    const dev3Auth = await aliceClientDev3.get(`/api/auth/google?format=json&client=android&app_nonce=${androidNonce}`);
     const dev3Cb = await aliceClientDev3.get(`/api/auth/google/callback?code=alice_code&state=${dev3Auth.json.state}`);
     assert.strictEqual(dev3Cb.statusCode, 302);
     const handoffMatch = dev3Cb.headers['location'].match(/handoff=([a-zA-Z0-9_-]+)/);
@@ -316,7 +338,7 @@ async function runAllTests() {
     const handoffCode = handoffMatch[1];
 
     // Exchange handoff code for session cookie
-    const exchangeRes = await aliceClientDev3.post('/api/auth/handoff/exchange', { handoffCode });
+    const exchangeRes = await aliceClientDev3.post('/api/auth/handoff/exchange', { handoffCode, appNonce: androidNonce });
     assert.strictEqual(exchangeRes.statusCode, 200);
     assert(aliceClientDev3.getCookies()['errorrtube_session'], 'Device 3 received session cookie from handoff exchange');
 
@@ -461,7 +483,7 @@ async function runAllTests() {
     // -------------------------------------------------------------
     console.log('\nTest 7: Android single-use handoff replay prevention...');
     // Attempting to re-exchange the previously consumed handoffCode
-    const replayRes = await aliceClientDev3.post('/api/auth/handoff/exchange', { handoffCode });
+    const replayRes = await aliceClientDev3.post('/api/auth/handoff/exchange', { handoffCode, appNonce: androidNonce });
     assert.strictEqual(replayRes.statusCode, 400, 'Re-exchanging a used handoff code must fail with 400');
     console.log('  ✓ Single-use handoff replay correctly rejected');
 

@@ -3,7 +3,7 @@ import { formatDate } from '../utils/helpers';
 import { findFolderThumbnail, getFolderThumbnail, getCachedFolderArtwork, generateFolderSvg } from '../utils/folderThumbnails';
 import { Folder, ChevronRight, FolderOpen, Layers } from 'lucide-react';
 
-function FolderCardComponent({ folder, onNavigate }) {
+function FolderCardComponent({ folder, onNavigate, tvIndex }) {
   const [imgError, setImgError] = useState(false);
   const cachedArtwork = useMemo(() => getCachedFolderArtwork(folder.name), [folder.name]);
   const defaultThumb = useMemo(() => getFolderThumbnail(folder.name, folder.artworkUrl), [folder.name, folder.artworkUrl]);
@@ -32,9 +32,13 @@ function FolderCardComponent({ folder, onNavigate }) {
     <article
       role="button"
       tabIndex={0}
+      data-tv-index={tvIndex}
+      data-tv-item-id={folder.id}
       aria-label={`Open folder collection ${folder.name}`}
       onClick={() => onNavigate(folder)}
       onKeyDown={(e) => {
+        // Nested links/buttons (image credit) own their own Enter key.
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onNavigate(folder);
@@ -48,6 +52,7 @@ function FolderCardComponent({ folder, onNavigate }) {
           src={!imgError ? thumbnail : generateFolderSvg(folder.name)}
           alt={folder.name}
           loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-500 ease-out"
           onError={() => setImgError(true)}
@@ -123,5 +128,7 @@ function FolderCardComponent({ folder, onNavigate }) {
 }
 
 export default memo(FolderCardComponent, (prev, next) => {
-  return prev.folder.id === next.folder.id && prev.folder.name === next.folder.name;
+  return prev.folder.id === next.folder.id &&
+    prev.folder.name === next.folder.name &&
+    prev.tvIndex === next.tvIndex;
 });

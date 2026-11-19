@@ -2,15 +2,17 @@
 
 errorrTube is a modern, high-performance video streaming web application designed to stream personal video libraries from Google Drive directly to mobile devices (Android/iOS), smart TVs, laptops, and desktop computers.
 
-Built with **React 19**, **Vite**, **Tailwind CSS**, and a **Node.js Express streaming gateway**, errorrTube provides instant seeking, HTTP 206 byte-range streaming, on-the-fly audio track switching, subtitle extraction, watch progress synchronization, and local network QR pairing.
+Built with **React 19**, **Vite**, **Tailwind CSS**, and a **Node.js Express streaming gateway**, errorrTube provides instant seeking, HTTP 206 byte-range streaming, on-the-fly audio track switching, subtitle extraction, watch progress synchronization, and owner-managed invited accounts on the web and Android.
 
 ---
 
 ## 📑 Table of Contents
 
 - [Deployment Model & Architecture](#-deployment-model--architecture)
-  - [Primary Mode: Private Self-Hosted Deployment](#1-primary-mode-private-single-user-self-hosted-deployment)
-  - [Public Multi-User Considerations](#2-public-multi-user-considerations--limitations)
+  - [Multi-User Mode (Open Google Registration, Shared Owner Library)](#1-multi-user-mode-account_mode-multi--open-google-registration-with-a-shared-owner-library)
+  - [Single-User Legacy Mode](#2-single-user-legacy-mode-account_mode-single-legacy-compatibility)
+  - [Safe Migration & Rollback](#3-safe-migration--rollback-tool-servermigratejs)
+- [Production Open Registration Setup](#-production-open-registration-setup-httpserrorrtubein)
 - [Security & Server Hardening](#-security--server-hardening)
 - [Streaming Engine & Persistence Architecture](#-streaming-engine--persistence-architecture)
 - [Quick Start Guide](#-quick-start-guide)
@@ -26,15 +28,20 @@ Built with **React 19**, **Vite**, **Tailwind CSS**, and a **Node.js Express str
 
 ## 🏛️ Deployment Model & Architecture
 
-### 1. Multi-User Mode (`ACCOUNT_MODE=multi`) — Independent User Accounts & Device Logins
-errorrTube supports independent user accounts and multi-device sessions across web browsers and the native Android app:
+### 1. Multi-User Mode (`ACCOUNT_MODE=multi`) — Open Google Registration with a Shared Owner Library
+errorrTube supports independent accounts and multi-device sessions across web browsers and the native Android app while serving one owner-managed video catalog:
 
-- **Personal Google OAuth Logins**: Each user signs in with their own Google account. No local passwords exist; Google passwords are never collected or stored.
-- **Independent Device Sessions**: Each login from a phone, tablet, laptop, or browser gets its own revocable device session cookie (`errorrtube_session`). Logging out of one device leaves other devices unaffected.
-- **Account Data & Streaming Isolation**: Library file listing, search, streaming proxying (`/api/stream/:fileId`), metadata, thumbnails, subtitles, and watch histories are strictly isolated per account. In-memory transcode and probe caches are namespaced (`${accountId}:${fileId}`).
-- **Encryption at Rest**: Google refresh tokens are stored encrypted using authenticated **AES-256-GCM** with keys derived from `TOKEN_ENCRYPTION_KEY` or server hardware secrets.
-- **Invite-Only Registration & Admin Controls**: First user to connect is assigned the `owner` (admin) role. Subsequent registrations require invite links created by the owner. Owners can manage users, disable accounts, and revoke device sessions.
-- **Android App Return**: OAuth runs in the system browser / Custom Tab (avoiding Google's WebView block), returning via an intent deep link (`errorrtube://auth/callback?handoff=...`) with a short-lived (60s) single-use handoff code exchanged server-side for an HttpOnly cookie in Android's `CookieManager`.
+- **Open Google Registration**: Any user with a Google account can sign in directly. No invitation code, email allowlist, approval, or pairing step is required (`REQUIRE_INVITE=false`).
+- **Direct Google Identity**: Each user signs in with their own Google account. The server verifies Google's stable subject identifier and verified email. No local passwords exist and Google passwords are never collected or stored.
+- **One Shared Library, Private User Data**: The owner connects Google Drive once. Every signed-in user browses the same catalog, but each account keeps its own favorites, sort order, autoplay preference, watch history, playback progress, and session list.
+- **Owner-Only Library Credential**: The owner’s Drive refresh token, access tokens, API keys, and private Drive URLs stay on the server. Members never receive or control the library source, and only identity scopes (`openid email profile`) are requested from them. Members cannot repoint the shared library root.
+- **Independent Device Sessions**: Each browser or Android login receives its own revocable, high-entropy session (`errorrtube_session`). Tokens are stored as SHA-256 hashes; signing out or revoking one device leaves the others signed in.
+- **First-Owner Bootstrap Protection**: The first owner is established by an atomic, one-time bootstrap using `OWNER_EMAIL` (recommended) or `OWNER_BOOTSTRAP_CODE`. Public visitors can never claim admin or owner privileges.
+- **No Browser Pairing**: Website and Android users sign in directly with Google. The legacy QR/pairing flow is retained only for single-user home network compatibility and cannot bypass multi-user authentication.
+- **Android Direct Sign-In**: OAuth opens in the system browser / Custom Tabs (Google blocks embedded WebView login), then returns through a short-lived, single-use, nonce-bound `errorrtube://auth/callback` handoff. The app exchanges it for the server's HttpOnly session cookie in its private cookie store.
+- **Optional Invitation Mode**: Setting `REQUIRE_INVITE=true` enables invite-only mode where registration requires an owner-generated invite code with limits, expiry, and optional email restrictions.
+- **Encryption at Rest**: Google refresh tokens are stored with authenticated **AES-256-GCM** using `TOKEN_ENCRYPTION_KEY` or `DATA_DIR/.secret.key`.
+- **Transactional JSON Updates**: Account, invitation, and session mutations run under a cross-process lock and atomic rename (`server/txnStore.js`), so concurrent registrations, invites, and revocations cannot silently lose updates.
 
 ### 2. Single-User Legacy Mode (`ACCOUNT_MODE=single`)
 - Preserves 100% backward compatibility for single-user home deployments.
@@ -53,6 +60,189 @@ node server/migrate.js --run
 # Rollback to pre-migration state if needed
 node server/migrate.js --rollback
 ```
+
+---
+
+## 🚀 Production Open Registration Setup (`https://errorrtube.in`)
+
+This is the supported production flow for the public website and Android app with open Google sign-in.
+
+### 1. Production environment
+
+Start from `server/.env.example`, then set at minimum:
+
+```env
+NODE_ENV=production
+ACCOUNT_MODE=multi
+REQUIRE_INVITE=false
+PUBLIC_ORIGIN=https://errorrtube.in
+ALLOWED_ORIGINS=https://errorrtube.in,https://www.errorrtube.in
+
+GOOGLE_CLIENT_ID=your_web_client_id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your_web_client_secret
+GOOGLE_REDIRECT_URI=https://errorrtube.in/api/auth/google/callback
+
+# First-owner bootstrap. Only this verified Google email may become owner.
+OWNER_EMAIL=owner@example.com
+
+TOKEN_ENCRYPTION_KEY=replace_with_a_long_random_secret
+# Absolute path on durable storage; never an ephemeral per-instance directory.
+DATA_DIR=/absolute/path/on/durable/storage
+DEFAULT_FOLDER_ID=your_shared_drive_folder_id
+COOKIE_SECURE=auto
+```
+
+Serve the app over HTTPS at `https://errorrtube.in`. The server refuses to start in production when multi-user OAuth, the canonical HTTPS origin, or first-owner bootstrap is missing. Keep `server/.env` server-side; it is ignored by git.
+
+### 2. Google Cloud OAuth & Publishing Configuration
+
+In Google Cloud Console, create an **OAuth client ID → Web application**:
+
+- **Authorized JavaScript origins:** `https://errorrtube.in` (and `https://www.errorrtube.in` only if that host serves the app)
+- **Authorized redirect URIs:** `https://errorrtube.in/api/auth/google/callback`
+
+Exact matching is required. Do not derive trusted callback URLs from the request `Host` header.
+
+#### Publishing Status (Testing vs. In Production):
+- **Testing mode:** Google restricts OAuth sign-in exclusively to Google accounts explicitly added under **APIs & Services → OAuth consent screen → Test users**.
+- **Production (recommended):** Click **Publish App** on the **OAuth consent screen** page so ordinary users are not limited to test users. Do not leave a Drive-scoped app in Testing mode.
+- **Drive scope and Google review:** The owner’s library connection requests the Google Drive read-only scope. That is a sensitive/restricted Google scope, so Google’s OAuth verification and security-review requirements **may apply** to the app even though member logins request only `openid email profile`. Publishing the app does not automatically waive those requirements; follow the review state shown in Google Cloud Console.
+- **Seven-day Testing-mode expiry:** Google documents that refresh tokens issued while an OAuth app is in Testing mode expire after seven days when it requests sensitive/restricted scopes. If the owner connects Drive while the app is still in Testing, the server can work for several days and then report that the owner must reconnect — roughly once a week. Publish the app for production use instead of relying on a Testing-mode grant.
+- **No refresh token lasts forever:** Google can revoke or invalidate a grant because of account changes, policy actions, inactivity, or a password/security event. The intended behavior is automatic renewal until Google invalidates the grant, followed by one clear owner reconnection in **Settings → Library Source**.
+
+### 3. First-owner setup (atomic, one-time)
+
+A fresh deployment must not hand admin to whichever visitor signs in first digitally.
+
+1. Set `OWNER_EMAIL` to the owner's exact Google email before starting production. Alternatively, set a one-time `OWNER_BOOTSTRAP_CODE` and open `https://errorrtube.in/?invite=<bootstrap-code>` from the owner's browser. `OWNER_EMAIL` is recommended.
+2. Start the server and sign in with that Google account. The server verifies Google's subject and verified email, then atomically creates the single `owner` account. Concurrent first sign-ins are serialized; only the configured owner can win.
+3. The owner then connects the shared library source: **Settings → Library Source → Reconnect owner Google Drive**. The server stores the encrypted offline refresh token. Alternatively set `GOOGLE_REFRESH_TOKEN` server-side.
+   - Only the owner account can start this reconnect flow. Members cannot initiate it or obtain the owner’s Drive credential.
+   - An ordinary owner login does not request Drive scopes and cannot replace the stored library grant. A later login that omits `refresh_token` preserves the existing grant.
+   - The server does not prompt for Drive access on every login and does not create a new refresh token on each sign-in.
+4. Remove `OWNER_BOOTSTRAP_CODE` after setup if you used it. Never enable `ALLOW_OPEN_OWNER_BOOTSTRAP=true` in production.
+
+A non-owner cannot be promoted by a query parameter, request body, client storage, or by signing in later. `POST /api/session` and admin routes cannot mint a second owner.
+
+### 4. Registration and Optional Invitations
+
+When `REQUIRE_INVITE=false` (default for open registration):
+- Any user visits `https://errorrtube.in` or opens the Android app, taps **Sign in with Google**, and is instantly registered as a `member`.
+- No invitation codes, QR codes, or approval steps are required.
+- The shared library is immediately accessible once authenticated.
+- If the owner wants to switch to invite-only mode, set `REQUIRE_INVITE=true` in `server/.env`. In invite-only mode, the owner can generate, track, and revoke invitations with limits and expiration under **Settings → Admin & Invites**.
+
+### 5. Shared library and credentials
+
+The owner’s Google Drive connection is the shared media source. In multi-user mode:
+
+- Member sign-in requests only `openid email profile`; it does not request or store a member Drive grant.
+- Media listing, metadata, thumbnails, subtitles, HLS segments, byte-range streams, and audio-track probes use the owner/library credential server-side.
+- Members may browse only folders and media discovered through the authenticated catalog. Arbitrary Drive IDs are rejected.
+- Only the owner can change the shared library root folder or reconnect the library source.
+- `GET /api/session`, `/api/health`, and `/api/auth/config` return capability flags and profile data only; they never return refresh tokens, access tokens, API keys, or private Drive URLs.
+
+### 6. Sessions and account controls
+
+Every successful web or Android login creates a separate revocable session. The session cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. Users can:
+
+- sign out of the current browser/app only
+- view active sessions and revoke one session
+- sign out all other sessions while keeping the current one
+
+Owner admin controls can disable a member account (which revokes all of that member’s sessions) or revoke all sessions for an account. The owner account cannot be disabled. Disabling an account does not affect any other account.
+
+### 7. Persistence, backup, and restore
+
+Durable runtime files live in `DATA_DIR` (default `server/data`):
+
+| File | Contents |
+| --- | --- |
+| `accounts.json` | Accounts, roles/status, encrypted owner refresh token, per-account preferences |
+| `invites.json` | Invitation codes, limits, expiry, email restrictions, use audit |
+| `device_sessions.json` | SHA-256 hashes of active session tokens and device metadata |
+| `watch_history.json` | Per-account watch progress and favorites |
+| `session.json` | Legacy single-user session (migration compatibility) |
+| `.secret.key` | Auto-generated encryption key when `TOKEN_ENCRYPTION_KEY` is absent |
+
+Account/invite/session writes go through `server/txnStore.js`, which takes a cross-process lock and uses an atomic temp-file rename. Back up the whole `DATA_DIR` (including `.secret.key`) while the server is stopped, or use a filesystem-consistent snapshot. To restore, stop the server, replace `DATA_DIR`, restore file permissions, and start again. `node server/migrate.js --preview|--run|--rollback` migrates a legacy single-user installation and writes timestamped backups under `DATA_DIR/backups/`.
+
+Deployment requirements for a durable library connection:
+
+- **Use durable storage.** `DATA_DIR` (or the filesystem containing it) must survive process restarts, redeploys, and container replacement. An ephemeral filesystem or a per-instance temp directory loses `accounts.json` and the encrypted owner token. Set `DATA_DIR` to an absolute path on the durable volume.
+- **Keep one stable encryption key.** Set `TOKEN_ENCRYPTION_KEY` to a long, private value and never change it after the owner connects Drive. If you rely on the generated `DATA_DIR/.secret.key`, back it up with `DATA_DIR` and restore it exactly. A changed or missing key makes the stored refresh token undecryptable; the server reports the credential as unusable and asks the owner to restore the key or reconnect.
+- **Multi-instance deployments:** use compatible shared persistent storage for `DATA_DIR` and the same `TOKEN_ENCRYPTION_KEY` on every instance. Otherwise use the supported single-instance setup; do not give each instance its own empty data directory.
+- **Server-managed alternative:** `GOOGLE_REFRESH_TOKEN` can hold an owner offline refresh token generated outside the website. It is an alternative for headless deployments, is read only on the server, and must never be committed or exposed to clients. Changing it requires a server restart.
+
+If you lose `.secret.key` and did not set `TOKEN_ENCRYPTION_KEY`, the encrypted owner refresh token cannot be decrypted; the owner must restore the original key/data or reconnect Google Drive, and existing sessions can be revoked.
+
+### 7b. Diagnosing “The owner’s library source is not connected”
+
+The server distinguishes the states instead of calling any stored token “connected”:
+
+| `libraryState` | Meaning | Owner action |
+| --- | --- | --- |
+| `ready` | The stored credential decrypted and a Drive-scoped access token is available or renewable. | None. |
+| `temporary_unavailable` | Google’s token endpoint returned a network error, rate limit, or 5xx. The grant may still be valid. | Retry later; no reconnect unless it persists. |
+| `owner_reconnect_required` | Google confirmed `invalid_grant` (expired/revoked grant). | Owner reconnects Drive once in **Settings → Library Source**. Members cannot do this. |
+| `credential_unreadable` | A token record exists but cannot be decrypted with the current key. | Restore the original `TOKEN_ENCRYPTION_KEY`/`DATA_DIR/.secret.key`, or reconnect Drive. |
+| `configuration_error` | Google OAuth client ID/secret is missing or rejected. | Fix the server’s Google OAuth configuration. |
+| `not_configured` | No owner Drive credential is stored. | Owner connects Drive or the server sets `GOOGLE_REFRESH_TOKEN`. |
+
+`GET /api/session` and library error responses expose only these states, an actionable message, and capability flags. They never return refresh tokens, access tokens, client secrets, ciphertext, or private Drive URLs. Members see that the owner must reconnect; owner-only diagnostics never include the secret itself.
+
+### 8. Android sign-in and release build
+
+The Android app signs in directly with Google; no browser pairing or host device is needed.
+
+- Enter the server URL (for production `https://errorrtube.in`, or a LAN URL during development).
+- Optionally scan or paste the invitation link/code.
+- Tap **Sign in with Google**. The app opens the system browser/Custom Tab, and Google returns through `errorrtube://auth/callback?handoff=...&app_nonce=...`.
+- The app validates the nonce it generated, exchanges the single-use handoff at `POST /api/auth/handoff/exchange`, and lets native `CookieManager` store the server's HttpOnly session cookie. No Google token, password, reusable session token, or admin secret is placed in a deep link, log, clipboard, or preference.
+
+Build and test:
+
+```bash
+cd android-app
+# Use a JDK supported by Gradle 8.9 (the verified build used JDK 18)
+./gradlew testDebugUnitTest
+./gradlew lintDebug
+./gradlew assembleDebug
+./gradlew assembleRelease
+```
+
+Debug APK: `android-app/app/build/outputs/apk/debug/app-debug.apk`.
+Release APK: `android-app/app/build/outputs/apk/release/app-release.apk`.
+
+For a release build, create `android-app/keystore.properties` locally (never commit it):
+
+```properties
+storeFile=/absolute/path/to/errorrtube-release.jks
+storePassword=...
+keyAlias=errorrtube
+keyPassword=...
+```
+
+Relative `storeFile` values resolve from the `android-app/` directory. Without this file, `assembleRelease` produces an unsigned artifact. The server deliberately refuses debug-signed and unsigned APKs, so publish only the signed release artifact:
+
+```bash
+cp android-app/app/build/outputs/apk/release/app-release.apk client/public/errorrtube.apk
+cp android-app/app/build/outputs/apk/release/app-release.apk client/dist/errorrtube.apk
+```
+
+Keep the keystore and passwords out of git, CI logs, and the APK download directory. Preserve the same signing key: an APK signed by a different certificate cannot update an existing installation.
+
+### 9. Deployment checks that are external to this repository
+
+The code can be built and tested locally, but the following still require the owner’s external accounts and DNS/TLS:
+
+- Google Cloud OAuth client creation and exact redirect/origin registration
+- Google OAuth consent-screen publication and any verification/security review required for the requested Drive scope. A Drive-scoped app left in Testing can lose its refresh token after seven days.
+- DNS for `errorrtube.in`, TLS certificate/proxy, and deployment of the built server
+- Android release keystore creation and signing
+- Cloudflare Access or another perimeter if the deployment uses one
+
+These are not performed by the repository and must be verified by the owner.
 
 ---
 
@@ -99,11 +289,12 @@ All runtime state is managed through a clean persistence adapter with atomic wri
 | Storage File | Durability | Description |
 | :--- | :--- | :--- |
 | `data/session.json` | **Durable** | Encrypted session state, target folder ID, and authenticated user profile. |
+| `data/accounts.json` | **Durable** | User accounts, encrypted refresh tokens, and account-scoped preferences. |
 | `data/watch_history.json` | **Durable** | Video playback timestamps, duration, progress percentages, and watched status. |
 | `data/device_sessions.json` | **Durable, seven-day device sessions** | Hashed device-cookie sessions; paired devices can be revoked from the host's Stream on Mobile panel. |
 | `data/media_cache.json` | **Ephemeral** | FFprobe audio/video stream layout cache (rebuilt on-the-fly if missing). |
 
-The directory is configurable using the `DATA_DIR` environment variable (defaults to `./data/`).
+The directory is configurable using the `DATA_DIR` environment variable (defaults to `server/data`). In production, point it at an absolute path on durable storage that survives restarts and redeploys.
 
 ---
 
@@ -142,7 +333,7 @@ Subscriber approvals are stored under `DATA_DIR` in `telegram_subscribers.json`.
 - Pairing links stay valid until the server process stops or restarts; keep it running until the phone claims the link. The paired device cookie then lasts seven days. The cookie does not transfer to a different browser profile, incognito window, or hostname.
 - For LAN use, keep the phone on a network that can route to the host and open its LAN IP and port, for example `http://192.168.1.20:5000`. Do not type `localhost` on the phone. Allow the server through the host firewall if needed.
 - For remote use, start the tunnel and use the current registered HTTPS URL shown in Stream on Mobile. If the Quick Tunnel stops or chooses a different random hostname, open the new hostname. The old URL may not reach the server.
-- The changing Quick Tunnel hostname cannot be reliably pre-registered as a permanent Google OAuth origin or redirect URI. Sign in on the host PC, then pair remote browsers with the one-time QR flow. For direct remote OAuth, configure a stable named tunnel and register its exact HTTPS **Authorized JavaScript origin** and server callback **Authorized redirect URI** in Google Cloud. Google-origin and redirect validation must not be disabled or bypassed.
+- In multi-user production, use the canonical `https://errorrtube.in` origin and register its exact HTTPS **Authorized JavaScript origin** and server callback **Authorized redirect URI** in Google Cloud. A changing Quick Tunnel hostname cannot be reliably pre-registered; direct Google sign-in needs a stable HTTPS origin. Google-origin and redirect validation must not be disabled or bypassed. QR pairing is legacy single-user compatibility only and cannot bypass multi-user authentication.
 - For a stable remote address, configure a Cloudflare named tunnel with a hostname on a domain you control and route it to `http://localhost:5000`. Set `CLOUDFLARE_URL` to its HTTPS origin in the server environment so it becomes the current pairing destination. Keep Cloudflare Access or another access boundary in front of the site and keep app pairing enabled.
 - The app serves its API from the page's same origin. Do not set wildcard CORS; add only exact `ALLOWED_ORIGINS` values if a separate trusted frontend is actually required.
 
@@ -197,21 +388,29 @@ Copy `server/.env.example` to `server/.env` to customize your setup:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PORT` | `5000` | Port for the streaming server and web client. |
-| `NODE_ENV` | `development` | Set to `production` to activate strict CORS checks. |
-| `ACCOUNT_MODE` | `single` | Account architecture: `multi` for independent user accounts & device logins; `single` for legacy shared session. |
-| `TOKEN_ENCRYPTION_KEY` | *Auto-generated* | 32-byte secret for AES-256-GCM refresh token encryption at rest. |
-| `REQUIRE_INVITE` | `true` | When true in multi-user mode, new accounts require an invite link created by the owner. |
-| `DATA_DIR` | `./data` | Custom durable data directory for session, accounts, and watch history files. |
-| `DEFAULT_FOLDER_ID` | *Sample Folder* | The Google Drive folder ID containing your video library. |
-| `GOOGLE_CLIENT_ID` | *Optional* | Your Google OAuth 2.0 Web Client ID. |
-| `GOOGLE_CLIENT_SECRET` | *Optional* | Your Google OAuth 2.0 Client Secret (keeps tokens renewed 24/7). |
-| `GOOGLE_REFRESH_TOKEN` | *Optional* | Pre-generated Google OAuth refresh token for headless operation. |
-| `GOOGLE_API_KEY` | *Optional* | Google Cloud API key for public "anyone with link" Drive folders. |
-| `ADMIN_TOKEN` | *Empty* | Secret bearer token required to modify settings or revoke sessions. |
-| `CLOUDFLARE_URL` | *Empty* | Current HTTPS hostname for a separately managed stable tunnel; Quick Tunnel startup registers its current URL automatically. |
-| `TELEGRAM_BOT_TOKEN` | *Empty* | Telegram bot token (keep private; enables long polling and delivery). |
-| `TELEGRAM_ADMIN_CHAT_ID` | *Empty* | Owner's numeric Telegram chat ID (legacy alias `TELEGRAM_CHAT_ID` supported). |
-| `ALLOWED_ORIGINS` | *Empty* | Comma-separated list of extra web origins allowed in production. |
+| `NODE_ENV` | `development` | Set to `production` for strict origin/CORS checks and startup configuration validation. |
+| `PUBLIC_ORIGIN` | `https://errorrtube.in` in production | Canonical HTTPS origin used for OAuth callbacks and invite links. Never derived from `Host`. |
+| `GOOGLE_REDIRECT_URI` | `${PUBLIC_ORIGIN}/api/auth/google/callback` | Exact Google-registered callback. Must match the Google Cloud configuration. |
+| `ACCOUNT_MODE` | `multi` | `multi` for invited accounts with a shared owner library; `single` for legacy host-paired deployments. |
+| `REQUIRE_INVITE` | `true` | New accounts require an unexpired, unrevoked invitation with remaining uses. |
+| `OWNER_EMAIL` | *Empty* | The verified Google email allowed to claim the one-time owner bootstrap on a fresh install. Recommended for production. |
+| `OWNER_BOOTSTRAP_CODE` | *Empty* | Optional one-time owner bootstrap secret for break-glass setup. Remove after use. |
+| `ALLOW_OPEN_OWNER_BOOTSTRAP` | `false` | Local development only; rejected in production. |
+| `TOKEN_ENCRYPTION_KEY` | *Auto-generated* | Stable, private secret for AES-256-GCM refresh token encryption at rest. Never change it after the owner connects Drive. Back it up with `DATA_DIR` if you use the generated key file. |
+| `DATA_DIR` | `server/data` | Durable account, invitation, session, and watch-history directory. Use an absolute path on persistent storage. |
+| `DEFAULT_FOLDER_ID` | *Sample Folder* | Root folder ID of the owner-managed shared video library. |
+| `GOOGLE_CLIENT_ID` | *Required in multi* | Google OAuth 2.0 Web Client ID. |
+| `GOOGLE_CLIENT_SECRET` | *Required in multi* | Google OAuth 2.0 Client Secret; server-side only. |
+| `GOOGLE_REFRESH_TOKEN` | *Optional* | Server-managed offline refresh token for the owner’s shared library (headless alternative to connecting through the website). |
+| `GOOGLE_API_KEY` | *Optional* | Only used when `SHARED_LIBRARY_ALLOW_API_KEY=true`; never sent to clients. |
+| `SHARED_LIBRARY_ALLOW_API_KEY` | `false` | Allow API-key fallback for a deliberately public library. Keep false for private libraries. |
+| `COOKIE_SECURE` | `auto` | `auto` sets `Secure` on HTTPS; `true` forces it; `false` is for local HTTP development only. |
+| `COOKIE_DOMAIN` | *Empty* | Optional explicit cookie domain. Leave blank for host-only cookies. |
+| `ADMIN_TOKEN` | *Empty* | Optional break-glass bearer secret for host admin endpoints. Owner sessions normally manage administration; do not store this in a client. |
+| `ALLOWED_ORIGINS` | *Empty* | Comma-separated exact extra origins allowed to call the API. |
+| `CLOUDFLARE_URL` | *Empty* | Optional fixed HTTPS tunnel origin for local/LAN deployments. |
+| `TELEGRAM_BOT_TOKEN` | *Empty* | Legacy Telegram pairing helper; not required for multi-user login. |
+| `TELEGRAM_ADMIN_CHAT_ID` | *Empty* | Owner’s numeric Telegram chat ID for the legacy helper. |
 | `MAX_CONCURRENT_TRANSCODES` | `3` | Maximum simultaneous FFmpeg transcoding streams. |
 
 ---
@@ -284,6 +483,8 @@ Here is an honest breakdown of why video streaming backends conflict with free c
 
 **Conclusion**: For personal video streaming, a private self-hosted machine (running locally or accessed remotely via Tailscale) provides a faster, more reliable, and truly \$0 experience compared to restrictive free cloud containers.
 
+If you use any platform with ephemeral storage, mount persistent storage for `DATA_DIR` and keep `TOKEN_ENCRYPTION_KEY` unchanged. Otherwise `accounts.json`, the encrypted owner Drive token, and `.secret.key` can disappear on redeploy, and the owner must reconnect Google Drive every time.
+
 ---
 
 ## 🧪 Testing & Quality Assurance
@@ -294,7 +495,9 @@ The codebase includes server and client checks:
    - Simulates LAN HTTP and the active HTTPS tunnel, checks host-only link creation, fragment-based links, cookie attributes, same-origin paired status, API and byte-range playback access, independent browser links, rate limiting, link/device revocation, tunnel updates, and server restart behavior.
 2. **Pairing Token Unit Checks** (`server/pairing_token_test.js`):
    - Uses a mocked clock to check claims beyond two hours, single use, independent links, finite expiry, global and Telegram per-chat limits, revocation, and fresh-process invalidation.
-3. **Telegram Bot Checks** (`server/telegram_bot_test.js`):
+3. **Shared Library Credential Checks** (`server/test/library_connection_test.js`):
+   - Verifies that a later owner login preserves the stored refresh token, that the encrypted token survives a restart with a persistent data directory/key, that a changed key is reported as unusable without leaking secrets, that `invalid_grant` is distinguished from transient token-service failures, that members cannot reconnect the owner library, and that `/api/session` reports the real credential state.
+4. **Telegram Bot Checks** (`server/telegram_bot_test.js`):
    - Uses a mocked Telegram API and sends no real messages. Checks approval, private link delivery states, separate device links, and chat revocation.
 4. **Comprehensive Streaming Suite** (`server/comprehensive_test_suite.js`):
    - Verifies video metadata retrieval.
@@ -322,4 +525,8 @@ node server/test/migration_test.js
 
 # Client build & check
 npm --prefix client run build
+
+# Native Android and Fire TV unit/lint checks
+(cd android-app && ./gradlew testDebugUnitTest lintDebug)
+(cd fire-tv-app && ./gradlew testDebugUnitTest lintDebug)
 ```

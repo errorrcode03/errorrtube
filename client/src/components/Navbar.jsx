@@ -37,25 +37,27 @@ export default function Navbar() {
   const hasGoogleConnection = Boolean(token || serverOAuthSession);
 
   return (
-    <header className="sticky top-0 z-40 backdrop-blur-xl bg-[#070709]/90 border-b border-[#1c1c24] px-3.5 sm:px-6 lg:px-8 py-2.5 sm:py-3 transition-colors">
-      <div className="max-w-[1920px] mx-auto flex items-center justify-between gap-3 sm:gap-6">
+    <header data-tv-header="true" data-tv-scope="nav" className="sticky top-0 z-40 backdrop-blur-xl bg-[#070709]/90 border-b border-[#1c1c24] px-3.5 sm:px-6 lg:px-8 py-2.5 sm:py-3 transition-colors">
+      <div className="max-w-[1920px] mx-auto flex items-center justify-between gap-3 sm:gap-6 tv-safe-inline">
         {/* Brand Logo & Home Navigation */}
         <div className="flex items-center gap-3 sm:gap-4 shrink-0">
           <div
             role="button"
             tabIndex={0}
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            data-tv-autofocus="true"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'auto' })}
             onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return;
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
-                window.scrollTo({ top: 0, behavior: 'smooth' });
+                window.scrollTo({ top: 0, behavior: 'auto' });
               }
             }}
             className="flex items-center cursor-pointer select-none group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 rounded-xl"
             title="errorrTube - Home"
             aria-label="errorrTube Home"
           >
-            <div className="relative flex items-center h-8 sm:h-9 md:h-10 px-1 py-0.5 rounded-xl">
+            <div className="relative flex items-center gap-2.5 h-8 sm:h-9 md:h-10 px-1 py-0.5 rounded-xl">
               {/* Subtle Ambient Crimson Illumination */}
               <div
                 aria-hidden="true"
@@ -64,8 +66,11 @@ export default function Navbar() {
               <img
                 src={logoImg}
                 alt="errorrTube"
-                className="relative z-10 h-7 sm:h-8 md:h-9 w-auto max-w-[155px] sm:max-w-[185px] md:max-w-[210px] object-contain drop-shadow-[0_2px_12px_rgba(220,38,38,0.35)] transition-transform duration-200 group-hover:scale-[1.02]"
+                className="relative z-10 h-7 sm:h-8 md:h-9 w-7 sm:w-8 md:w-9 rounded-xl object-contain drop-shadow-[0_2px_12px_rgba(220,38,38,0.35)] transition-transform duration-200 group-hover:scale-105"
               />
+              <span className="relative z-10 font-black text-lg sm:text-xl tracking-tight text-white flex items-center">
+                errorr<span className="text-red-500">Tube</span>
+              </span>
             </div>
           </div>
 
@@ -73,7 +78,18 @@ export default function Navbar() {
           <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#101015] border border-[#22222d] text-xs font-semibold text-neutral-300">
             <HardDrive className="w-3.5 h-3.5 text-red-500 shrink-0" />
             <span>Google Drive</span>
-            {isSessionExpired ? (
+            {isMultiUser ? (
+              hasGoogleConnection ? (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-400 font-medium pl-1 border-l border-[#242430]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  Signed In
+                </span>
+              ) : (
+                <span className="text-[11px] text-neutral-500 pl-1 border-l border-[#242430]">
+                  Sign In Required
+                </span>
+              )
+            ) : isSessionExpired ? (
               <span className="inline-flex items-center gap-1.5 text-[11px] text-amber-400 font-medium pl-1 border-l border-[#242430]">
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
                 Session Expired
@@ -125,7 +141,7 @@ export default function Navbar() {
         </div>
 
         {/* Right Actions: Search (mobile), Phone Sync, Auth State, Settings */}
-        <div className="flex items-center gap-2 sm:gap-2.5">
+        <div className="flex items-center gap-2 sm:gap-2.5" data-tv-scope="nav-actions" data-tv-wrap="horizontal">
           {/* Mobile Search Toggle */}
           <button
             type="button"
@@ -137,7 +153,7 @@ export default function Navbar() {
           </button>
 
           {/* Mobile Phone Sync Action - Shown on desktop/host */}
-          {(isLocalhost || !isMultiUser) && (
+          {!isMultiUser && (
             <button
               type="button"
               onClick={() => setIsMobileQRModalOpen(true)}

@@ -91,6 +91,14 @@ export function mergeWatchHistories(base = {}, incoming = {}) {
   return merged;
 }
 
+// Containers that HTML5 <video> cannot demux at all. These must go through the
+// server remuxer instead of a direct byte-range request.
+const UNSUPPORTED_CONTAINERS = [
+  '.mkv', '.avi', '.wmv', '.flv', '.ts', '.3gp',
+  '.mpg', '.mpeg', '.mpe', '.m2ts', '.mts', '.m2v', '.vob',
+  '.asf', '.rm', '.rmvb', '.ogv', '.ogm', '.divx', '.evo'
+];
+
 // Determine if a video can be natively direct-streamed via HTTP 206 byte-ranges without server transcoding
 export function canDirectStream(fileNameOrVideo) {
   if (!fileNameOrVideo) return true;
@@ -102,11 +110,15 @@ export function canDirectStream(fileNameOrVideo) {
   }
   const name = String(fileNameOrVideo).toLowerCase();
   // Containers unsupported natively by browsers in standard HTML5 <video src>:
-  if (name.endsWith('.mkv') || name.endsWith('.avi') || name.endsWith('.wmv') || name.endsWith('.flv') || name.endsWith('.ts') || name.endsWith('.3gp')) {
-    return false;
-  }
-  return true;
+  return !UNSUPPORTED_CONTAINERS.some(ext => name.endsWith(ext));
 }
+
+// Containers whose video track is essentially never browser-decodable, so the
+// visual frames must be re-encoded to H.264 instead of only being remuxed.
+const TRANSCODE_CONTAINERS = [
+  '.avi', '.wmv', '.asf', '.mpg', '.mpeg', '.mpe', '.m2v', '.vob',
+  '.ogv', '.ogm', '.rm', '.rmvb', '.divx', '.flv', '.evo'
+];
 
 // Determine if video visual frames need transcoding (legacy/incompatible codecs only)
 export function needsVideoTranscode(fileNameOrVideo) {
@@ -118,7 +130,41 @@ export function needsVideoTranscode(fileNameOrVideo) {
     return needsVideoTranscode(fileNameOrVideo.name);
   }
   const name = String(fileNameOrVideo).toLowerCase();
-  return name.endsWith('.avi') || name.endsWith('.wmv') || name.includes('xvid') || name.includes('divx') || name.includes('mpeg4');
+  return TRANSCODE_CONTAINERS.some(ext => name.endsWith(ext)) ||
+    name.includes('xvid') || name.includes('divx') || name.includes('mpeg4') || name.includes('h263');
+}
+
+// iPadOS reports a desktop Mac user agent, so touch points are required to
+// distinguish an iPad from a real Mac. All Apple iOS / iPadOS browsers (Safari,
+// Chrome CriOS, Firefox FxiOS, Edge EdgiOS) use Apple WebKit & AVPlayer media engine,
+// which requires HLS for converted streams because progressive chunked MP4 is unsupported.
+export function isAppleMobileDevice() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  return isIOS;
+}
+
+export function isAppleMobileSafari() {
+  return isAppleMobileDevice();
+}
+
+let nativeHlsSupport = null;
+export function supportsNativeHls() {
+  if (nativeHlsSupport !== null) return nativeHlsSupport;
+  if (typeof document === 'undefined') return false;
+  try {
+    const probe = document.createElement('video');
+    nativeHlsSupport = Boolean(probe.canPlayType('application/vnd.apple.mpegurl'));
+  } catch {
+    nativeHlsSupport = false;
+  }
+  return nativeHlsSupport;
+}
+
+export function shouldUseHlsForConversion() {
+  return isAppleMobileDevice() && supportsNativeHls();
 }
 
 // Unified stream URL builder with consistent auth, tokens, range vs convert query parameters
@@ -140,6 +186,13 @@ export function buildStreamUrl(videoObj, options = {}) {
   // neither secrets nor bearer credentials belong in media URLs or logs.
   if (isWarmup) q.push('isWarmup=true');
 
+  const rawDur = options.dur || (videoObj.videoMediaMetadata?.durationMillis
+    ? parseInt(videoObj.videoMediaMetadata.durationMillis, 10) / 1000
+    : (videoObj.duration > 0 ? videoObj.duration : 0));
+  if (rawDur > 0) {
+    q.push(`dur=${Math.round(rawDur * 100) / 100}`);
+  }
+
   if (track === 'direct' && !transcodeVid && boostVal <= 1 && delayVal === 0) {
     // Direct range stream without FFmpeg conversion (native HTTP 206 byte ranges)
   } else {
@@ -160,6 +213,12 @@ export function buildStreamUrl(videoObj, options = {}) {
   }
 
   const qs = q.length ? `?${q.join('&')}` : '';
+  const needsConversion = !(track === 'direct' && !transcodeVid && boostVal <= 1 && delayVal === 0);
+  if (needsConversion && shouldUseHlsForConversion()) {
+    // Same-origin authenticated HLS manifest. Apple WebKit requests the segments
+    // relative to this URL, so the paired-device cookie is sent automatically.
+    return `${getServerUrl()}/api/stream/${videoObj.id}/hls.m3u8${qs}`;
+  }
   return `${getServerUrl()}/api/stream/${videoObj.id}${qs}`;
 }
 

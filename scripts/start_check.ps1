@@ -2,6 +2,21 @@ param(
     [string]$Action = "all"
 )
 
+# Report whether the local errorrTube server is already healthy. The launcher
+# uses this before the port-recovery check so a duplicate start opens the app
+# instead of exiting with no visible result.
+if ($Action -eq "health") {
+    try {
+        $resp = Invoke-RestMethod -Uri 'http://127.0.0.1:5000/api/health' -TimeoutSec 2 -ErrorAction Stop
+        if ($resp.app -eq 'errorrTube' -or $resp.remoteAuthorization -eq 'cookie-v1') {
+            Write-Host "errorrTube is already running and healthy."
+            exit 0
+        }
+    } catch {}
+
+    exit 1
+}
+
 # 1. Port 5000 check: only terminate if errorrTube or node server; reject foreign processes
 if ($Action -eq "port" -or $Action -eq "all") {
     $conn = Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -34,8 +49,10 @@ if ($Action -eq "port" -or $Action -eq "all") {
             $lockFiles = @(
                 (Join-Path $PSScriptRoot "..\server\data\server.lock"),
                 (Join-Path $PSScriptRoot "..\server\data\telegram_poller.lock"),
+                (Join-Path $PSScriptRoot "..\server\data\cloudflare_tunnel.lock"),
                 (Join-Path $PSScriptRoot "..\server\server.lock"),
-                (Join-Path $PSScriptRoot "..\server\telegram_poller.lock")
+                (Join-Path $PSScriptRoot "..\server\telegram_poller.lock"),
+                (Join-Path $PSScriptRoot "..\server\cloudflare_tunnel.lock")
             )
             foreach ($lf in $lockFiles) {
                 if (Test-Path $lf) {

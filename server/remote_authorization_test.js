@@ -19,6 +19,7 @@ const serverEnv = {
     ...process.env,
     PORT: String(PORT),
     NODE_ENV: 'production',
+    ACCOUNT_MODE: 'single',
     DATA_DIR: testDataDir,
     GOOGLE_ACCESS_TOKEN: '',
     GOOGLE_REFRESH_TOKEN: '',
@@ -131,7 +132,16 @@ async function run() {
   ];
   for (const requestPath of unpairedPaths) {
     const response = await request({ path: requestPath });
-    assert.strictEqual(response.status, 401, `unpaired remote GET ${requestPath} must be 401`);
+    if (requestPath === '/api/session') {
+      // The signed-out status endpoint is intentionally readable and returns
+      // capability/profile flags only; it never exposes session content.
+      assert.strictEqual(response.status, 200, 'unpaired /api/session must report signed out');
+      const body = JSON.parse(response.body.toString());
+      assert.strictEqual(body.isAuthenticated, false);
+      assert.strictEqual(body.userEmail, '');
+    } else {
+      assert.strictEqual(response.status, 401, `unpaired remote GET ${requestPath} must be 401`);
+    }
     assert.strictEqual(response.headers['access-control-allow-origin'], `https://${HOST}`);
   }
   const unpairedRange = await request({ path: `/api/stream/${FILE_ID}`, headers: { Range: 'bytes=0-15' } });
@@ -239,9 +249,11 @@ async function run() {
   assert.strictEqual(remoteStatus.status, 200);
   assert.strictEqual(JSON.parse(remoteStatus.body.toString()).isPaired, true, 'follow-up same-host session confirms cookie access');
   const otherBrowserProfile = await request({ path: '/api/session', remoteHost: 'new-quick-tunnel.example.test' });
-  assert.strictEqual(otherBrowserProfile.status, 401, 'another browser profile does not receive the paired profile cookie');
+  assert.strictEqual(otherBrowserProfile.status, 200, 'another browser profile reports signed out');
+  assert.strictEqual(JSON.parse(otherBrowserProfile.body.toString()).isPaired, false, 'another browser profile does not receive the paired profile cookie');
   const otherHostname = await request({ path: '/api/session', lan: true });
-  assert.strictEqual(otherHostname.status, 401, 'the tunnel cookie does not authorize the LAN hostname');
+  assert.strictEqual(otherHostname.status, 200, 'the LAN hostname reports signed out');
+  assert.strictEqual(JSON.parse(otherHostname.body.toString()).isPaired, false, 'the tunnel cookie does not authorize the LAN hostname');
   const remotePreflight = await request({ method: 'OPTIONS', path: '/api/stream/demo', remoteHost: 'new-quick-tunnel.example.test', headers: { Origin: 'https://new-quick-tunnel.example.test', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'range' } });
   assert.strictEqual(remotePreflight.status, 204);
   assert.strictEqual(remotePreflight.headers['access-control-allow-credentials'], 'true', 'HTTPS credentialed requests are allowed for current tunnel origin');

@@ -44,6 +44,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
@@ -64,6 +65,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var preferences: ServerPreferences
+    private lateinit var authAttemptStore: AuthAttemptStore
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var webView: WebView? = null
@@ -82,6 +84,15 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var previousOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private val popupWebViews = mutableListOf<WebView>()
+
+    // Direct Google sign-in state. The nonce binds the one-time handoff to this
+    // login attempt; the invite is kept in memory only and never persisted.
+    private var pendingAuthNonce: String? = null
+    private var pendingInviteCode: String? = null
+    private var authInProgress = false
+    private var authStartedAt = 0L
+    private var signedInEmail: String? = null
+    private var isVideoPlaying = false
 
     private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
         val contents = result.contents?.trim().orEmpty()
@@ -114,12 +125,13 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         preferences = ServerPreferences(this)
+        authAttemptStore = AuthAttemptStore(this)
 
         setSupportActionBar(binding.toolbar)
         supportActionBar?.setDisplayShowTitleEnabled(true)
         supportActionBar?.setDisplayUseLogoEnabled(true)
         supportActionBar?.setDisplayHomeAsUpEnabled(false)
-        supportActionBar?.setLogo(R.mipmap.ic_launcher)
+        supportActionBar?.setLogo(R.drawable.ic_toolbar_logo)
         supportActionBar?.setTitle(R.string.app_name)
 
         WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -133,25 +145,56 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
         setupViews()
 
-        val saved = preferences.serverOrigin
-        if (saved != null) {
-            when (val parsed = ServerTargetParser.parse(saved, null)) {
-                is ParseResult.Success -> {
-                    binding.toolbar.visibility = View.GONE
-                    connectTo(parsed.target)
+        if (!handleIncomingIntent(intent)) {
+            val saved = preferences.serverOrigin
+            if (saved != null) {
+                when (val parsed = ServerTargetParser.parse(saved, null)) {
+                    is ParseResult.Success -> {
+                        binding.toolbar.visibility = View.GONE
+                        connectTo(parsed.target)
+                    }
+                    is ParseResult.Failure -> {
+                        preferences.serverOrigin = null
+                        showSetup(null)
+                    }
                 }
-                is ParseResult.Failure -> {
-                    preferences.serverOrigin = null
-                    showSetup(null)
-                }
+            } else {
+                showSetup(null)
             }
-        } else {
-            showSetup(null)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    /**
+     * Handles app deep links and normal text/URL input. Returns true when the
+     * intent was an OAuth callback and must not be treated as a server address.
+     */
+    private fun handleIncomingIntent(intent: Intent?): Boolean {
+        val data = intent?.dataString?.takeIf { it.isNotBlank() }
+        if (data != null && AndroidAuth.isCallbackUrl(data)) {
+            completeAuthCallback(data)
+            return true
+        }
+        val incoming = data
+            ?: intent?.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+        if (!incoming.isNullOrBlank()) {
+            handleInput(incoming)
+            // The launch intent was a server/pairing/invite link. Do not let
+            // onCreate fall through and overwrite that navigation with the
+            // previously saved origin.
+            return true
+        }
+        return false
     }
 
     private fun setupViews() {
         binding.setup.connectButton.setOnClickListener { handleInputFromField() }
+        binding.setup.signInButton.setOnClickListener { startOAuth() }
         binding.setup.scanButton.setOnClickListener { requestCameraAndScan() }
         binding.setup.pasteButton.setOnClickListener { pasteFromClipboard() }
         binding.setup.closeButton.setOnClickListener { hideSetup() }
@@ -159,6 +202,14 @@ class MainActivity : AppCompatActivity() {
         binding.setup.serverUrlInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
                 handleInputFromField()
+                true
+            } else {
+                false
+            }
+        }
+        binding.setup.inviteInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                startOAuth()
                 true
             } else {
                 false
@@ -185,6 +236,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleInput(raw: String) {
+        // A pasted invitation link or code is captured for the next OAuth start.
+        AndroidAuth.normalizeInviteInput(raw)?.let { invite ->
+            if (AndroidAuth.isCallbackUrl(raw).not()) {
+                pendingInviteCode = invite
+                binding.setup.inviteInput.setText(invite)
+                binding.setup.inviteInput.setSelection(invite.length)
+            }
+        }
         when (val result = ServerTargetParser.parse(raw, preferences.serverOrigin)) {
             is ParseResult.Failure -> {
                 val message = getString(parseErrorString(result.reason))
@@ -196,8 +255,14 @@ class MainActivity : AppCompatActivity() {
             }
             is ParseResult.Success -> {
                 val target = result.target
-                // Strip a one-time pairing fragment from the visible field. The
-                // token remains only in the in-memory WebView load URL.
+                // Strip one-time fragments from the visible field. Pairing tokens
+                // remain only in the in-memory WebView load URL; invite codes are
+                // held in memory for the OAuth start request.
+                pendingInviteCode = target.inviteCode ?: pendingInviteCode
+                if (!target.inviteCode.isNullOrBlank()) {
+                    binding.setup.inviteInput.setText(target.inviteCode)
+                    binding.setup.inviteInput.setSelection(target.inviteCode.length)
+                }
                 binding.setup.serverUrlInput.setText(target.origin)
                 binding.setup.serverUrlInput.setSelection(target.origin.length)
                 binding.setup.serverUrlInput.error = null
@@ -246,6 +311,12 @@ class MainActivity : AppCompatActivity() {
                     getString(R.string.error_detail_http, result.statusCode),
                     target
                 )
+                result.statusCode == 429 -> showError(
+                    getString(R.string.error_http_429_title),
+                    getString(R.string.error_http_429_message),
+                    getString(R.string.error_detail_http, result.statusCode),
+                    target
+                )
                 result.statusCode in 500..599 -> showError(
                     getString(R.string.error_http_5xx_title),
                     getString(R.string.error_http_5xx_message),
@@ -286,6 +357,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun openTarget(target: ServerTarget) {
         currentTarget = target
+        if (!target.inviteCode.isNullOrBlank()) {
+            pendingInviteCode = target.inviteCode
+            binding.setup.inviteInput.setText(target.inviteCode)
+        }
         pendingTarget = null
         preferences.serverOrigin = target.origin
         supportActionBar?.subtitle = target.hostPort
@@ -310,6 +385,257 @@ class MainActivity : AppCompatActivity() {
             target.loadUrl
         }
         webView?.loadUrl(navigationUrl)
+    }
+
+    /**
+     * Starts direct Google sign-in in the system browser / Custom Tabs.
+     * Google's consent page is never embedded in the WebView.
+     */
+    private fun startOAuth(inviteOverride: String? = null) {
+        if (authInProgress && System.currentTimeMillis() - authStartedAt < 5_000L) {
+            Toast.makeText(this, R.string.auth_in_progress, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val target = if (isSetupVisible) {
+            val typed = binding.setup.serverUrlInput.text?.toString()?.trim().orEmpty()
+            if (typed.isNotEmpty()) {
+                when (val parsed = ServerTargetParser.parse(typed, preferences.serverOrigin)) {
+                    is ParseResult.Success -> parsed.target
+                    is ParseResult.Failure -> {
+                        binding.setup.serverUrlInput.error = getString(parseErrorString(parsed.reason))
+                        binding.setup.serverUrlInput.requestFocus()
+                        return
+                    }
+                }
+            } else {
+                currentTarget ?: savedOrEnteredTarget()
+            }
+        } else {
+            currentTarget ?: savedOrEnteredTarget()
+        }
+        if (target == null) {
+            showSetup(pendingTarget?.origin ?: preferences.serverOrigin)
+            binding.setup.serverUrlInput.error = getString(R.string.auth_server_required)
+            binding.setup.serverUrlInput.requestFocus()
+            return
+        }
+
+        val typedInvite = binding.setup.inviteInput.text?.toString()
+        val invite = AndroidAuth.normalizeInviteInput(inviteOverride)
+            ?: AndroidAuth.normalizeInviteInput(typedInvite)
+            ?: pendingInviteCode
+        if (!invite.isNullOrBlank()) {
+            pendingInviteCode = invite
+            binding.setup.inviteInput.setText(invite)
+        }
+        if (typedInvite != null && typedInvite.isNotBlank() && invite == null && inviteOverride == null) {
+            binding.setup.inviteInput.error = getString(R.string.auth_invite_invalid)
+            binding.setup.inviteInput.requestFocus()
+            return
+        }
+
+        val nonce = AndroidAuth.newNonce()
+        // Persist only the nonce/origin/invite so a callback can still be
+        // completed after Android kills the activity while the browser is open.
+        val attempt = PendingAndroidAuthCodec.create(target.origin, nonce, invite)
+        if (attempt == null || !authAttemptStore.save(attempt)) {
+            authInProgress = false
+            pendingAuthNonce = null
+            showAuthDialog(getString(R.string.auth_failed_title), getString(R.string.auth_failed_message))
+            return
+        }
+        pendingAuthNonce = nonce
+        authInProgress = true
+        authStartedAt = System.currentTimeMillis()
+        val url = try {
+            AndroidAuth.buildLoginUrl(target.origin, invite, nonce)
+        } catch (_: Exception) {
+            authInProgress = false
+            authAttemptStore.clear()
+            showAuthDialog(getString(R.string.auth_failed_title), getString(R.string.auth_failed_message))
+            return
+        }
+
+        try {
+            CustomTabsIntent.Builder()
+                .setShowTitle(true)
+                .setUrlBarHidingEnabled(true)
+                .build()
+                .launchUrl(this, Uri.parse(url))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (_: ActivityNotFoundException) {
+                authInProgress = false
+                pendingAuthNonce = null
+                authAttemptStore.clear()
+                Toast.makeText(this, R.string.no_app_for_link, Toast.LENGTH_SHORT).show()
+            } catch (_: SecurityException) {
+                authInProgress = false
+                pendingAuthNonce = null
+                authAttemptStore.clear()
+                Toast.makeText(this, R.string.no_app_for_link, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun savedOrEnteredTarget(): ServerTarget? {
+        val typed = binding.setup.serverUrlInput.text?.toString()?.trim().orEmpty()
+        if (typed.isNotEmpty()) {
+            val parsed = ServerTargetParser.parse(typed, preferences.serverOrigin)
+            if (parsed is ParseResult.Success) return parsed.target
+        }
+        val saved = preferences.serverOrigin
+        if (saved != null) {
+            val parsed = (ServerTargetParser.parse(saved, null) as? ParseResult.Success)?.target
+            if (parsed != null) return parsed
+        }
+        return (ServerTargetParser.parse("https://errorrtube.in", null) as? ParseResult.Success)?.target
+    }
+
+    /**
+     * Completes the app deep-link callback. The handoff code is short-lived and
+     * single-use; the nonce must match the login this app started.
+     */
+    private fun completeAuthCallback(raw: String) {
+        val callback = AndroidAuth.parseCallbackUrl(raw) ?: return
+        val storedAttempt = authAttemptStore.load()
+        val expectedNonce = pendingAuthNonce ?: storedAttempt?.nonce
+        pendingAuthNonce = null
+        authInProgress = false
+
+        if (!callback.errorMessage.isNullOrBlank()) {
+            authAttemptStore.clear()
+            showAuthDialog(getString(R.string.auth_failed_title), callback.errorMessage)
+            return
+        }
+        if (callback.handoffCode.isNullOrBlank()) {
+            authAttemptStore.clear()
+            showAuthDialog(getString(R.string.auth_failed_title), getString(R.string.auth_failed_message))
+            return
+        }
+        if (!AndroidAuth.isValidNonce(callback.appNonce) ||
+            !AndroidAuth.isValidNonce(expectedNonce) ||
+            callback.appNonce != expectedNonce
+        ) {
+            authAttemptStore.clear()
+            showAuthDialog(getString(R.string.auth_failed_title), getString(R.string.auth_nonce_mismatch))
+            return
+        }
+
+        val target = currentTarget
+            ?: storedAttempt?.let { PendingAndroidAuthCodec.restoreTarget(it) }
+            ?: savedOrEnteredTarget()
+        if (target == null) {
+            authAttemptStore.clear()
+            showAuthDialog(getString(R.string.auth_failed_title), getString(R.string.auth_server_required))
+            return
+        }
+
+        val nonce = callback.appNonce ?: return
+        val handoff = callback.handoffCode ?: return
+        binding.loading.root.visibility = View.VISIBLE
+        binding.loading.loadingHost.text = target.hostPort
+        binding.loading.loadingHost.postDelayed({
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    SessionClient.exchange(target.origin, handoff, nonce)
+                }
+                when (result) {
+                    is SessionClient.ExchangeResult.Success -> {
+                        authAttemptStore.clear()
+                        if (!SessionClient.storeSessionCookie(target.origin, result.setCookie)) {
+                            hideLoading()
+                            showAuthDialog(getString(R.string.auth_failed_title), getString(R.string.auth_cookie_failed))
+                            return@launch
+                        }
+                        signedInEmail = result.email
+                        pendingInviteCode = null
+                        binding.setup.inviteInput.setText("")
+                        binding.setup.inviteInput.error = null
+                        showToast(getString(R.string.auth_success))
+                        openTarget(
+                            ServerTarget(
+                                origin = target.origin,
+                                host = target.host,
+                                port = target.port,
+                                isPairing = false,
+                                loadUrl = "${target.origin}/"
+                            )
+                        )
+                    }
+                    is SessionClient.ExchangeResult.Failure -> {
+                        authAttemptStore.clear()
+                        hideLoading()
+                        showAuthDialog(
+                            getString(R.string.auth_failed_title),
+                            result.message.ifBlank { getString(R.string.auth_failed_message) },
+                            retry = true
+                        )
+                    }
+                }
+            }
+        }, 120L)
+    }
+
+    private fun showAuthDialog(title: String, message: String, retry: Boolean = true) {
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setNegativeButton(R.string.close, null)
+        if (retry) {
+            builder.setPositiveButton(R.string.auth_retry) { _, _ -> startOAuth() }
+        }
+        builder.show()
+    }
+
+    private fun signOut() {
+        authAttemptStore.clear()
+        val target = currentTarget ?: savedOrEnteredTarget() ?: return
+        val cookie = try {
+            CookieManager.getInstance().getCookie(target.origin)
+        } catch (_: Exception) {
+            null
+        }
+        binding.loading.root.visibility = View.VISIBLE
+        binding.loading.loadingHost.text = target.hostPort
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                SessionClient.logout(target.origin, cookie)
+            }
+            SessionClient.clearSessionCookie(target.origin)
+            signedInEmail = null
+            supportActionBar?.subtitle = target.hostPort
+            hideLoading()
+            Toast.makeText(this@MainActivity, R.string.auth_signed_out, Toast.LENGTH_SHORT).show()
+            webView?.loadUrl("${target.origin}/")
+        }
+    }
+
+    private fun refreshAccountState() {
+        val target = currentTarget ?: return
+        val cookie = try {
+            CookieManager.getInstance().getCookie(target.origin)
+        } catch (_: Exception) {
+            null
+        }
+        lifecycleScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                SessionClient.sessionInfo(target.origin, cookie)
+            }
+            if (info == null) return@launch
+            if (info.isAuthenticated) {
+                signedInEmail = info.email
+                supportActionBar?.subtitle = target.hostPort
+            } else {
+                signedInEmail = null
+                supportActionBar?.subtitle = target.hostPort
+            }
+        }
+    }
+
+    private fun showToast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -432,6 +758,7 @@ class MainActivity : AppCompatActivity() {
                 binding.toolbar.visibility = View.VISIBLE
                 supportActionBar?.subtitle = currentTarget?.hostPort
                 injectPlaybackBridge(view)
+                refreshAccountState()
             }
 
             override fun onReceivedError(
@@ -647,6 +974,8 @@ class MainActivity : AppCompatActivity() {
             // has loaded; the website strips it before claiming it. Keep it in
             // memory while a Cloudflare Access/login page is still in front.
             currentTarget = active.copy(isPairing = false, loadUrl = "${active.origin}/")
+        } else if (active.inviteCode != null) {
+            currentTarget = active.copy(loadUrl = "${active.origin}/")
         }
     }
 
@@ -681,6 +1010,17 @@ class MainActivity : AppCompatActivity() {
         when (scheme) {
             "about" -> return false
             "http", "https" -> {
+                val host = uri.host.orEmpty()
+                val path = uri.path.orEmpty()
+                // Google OAuth must NEVER be loaded in a WebView (Google blocks WebViews with 403 disallowed_useragent).
+                // Intercept both server OAuth start and direct Google OAuth endpoints, delegating them to Custom Tabs.
+                if ((path.startsWith("/api/auth/google") && matchesOrigin(uri, currentTarget?.origin)) ||
+                    (host.endsWith("google.com") && path.contains("oauth"))
+                ) {
+                    val invite = uri.getQueryParameter("invite")
+                    startOAuth(invite)
+                    return true
+                }
                 if (isSameOrigin(uri)) return false
                 if (isForMainFrame) {
                     if (hasGesture && isOnConfiguredServer()) {
@@ -785,6 +1125,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun injectPlaybackBridge(view: WebView) {
         view.evaluateJavascript(PLAYBACK_BRIDGE_SCRIPT, null)
+    }
+
+    /**
+     * The JavaScript bridge is installed once on the WebView and therefore
+     * remains callable after an external/SSO page loads. Only expose playback
+     * and sign-in actions while the document is on the configured server.
+     */
+    private fun isTrustedBridgePage(): Boolean {
+        val target = currentTarget ?: return false
+        val current = webView?.url ?: return false
+        val uri = try {
+            Uri.parse(current)
+        } catch (_: Exception) {
+            return false
+        }
+        return matchesOrigin(uri, target.origin)
     }
 
     private fun showPageError(code: Int, target: ServerTarget?) {
@@ -910,6 +1266,8 @@ class MainActivity : AppCompatActivity() {
         binding.setup.serverUrlInput.setText(text)
         binding.setup.serverUrlInput.setSelection(text.length)
         binding.setup.serverUrlInput.error = null
+        binding.setup.inviteInput.setText(pendingInviteCode.orEmpty())
+        binding.setup.inviteInput.error = null
         if (webView != null) pauseWebView()
     }
 
@@ -932,6 +1290,7 @@ class MainActivity : AppCompatActivity() {
     private fun pauseWebView() {
         if (webViewPaused) return
         webViewPaused = true
+        isVideoPlaying = false
         // WebView.onPause() does not pause HTML5 media. Pause page media before
         // backgrounding so Home, screen lock, the scanner, and permission
         // dialogs do not leave audio/video running behind the lock screen.
@@ -1034,6 +1393,9 @@ class MainActivity : AppCompatActivity() {
         previousOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         WindowCompat.getInsetsController(window, window.decorView)
             .show(WindowInsetsCompat.Type.systemBars())
+        if (!isVideoPlaying) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     private fun exitFullscreen() {
@@ -1158,10 +1520,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun forgetServer() {
         // This is an explicit local reset. Remove every cookie that belongs to
-        // the WebView profile, including the HttpOnly device cookie, then flush.
+        // the WebView profile, including the HttpOnly session cookie, then flush.
+        val origin = preferences.serverOrigin
         CookieManager.getInstance().removeAllCookies {
             CookieManager.getInstance().flush()
         }
+        if (!origin.isNullOrBlank()) SessionClient.clearSessionCookie(origin)
+        pendingAuthNonce = null
+        pendingInviteCode = null
+        signedInEmail = null
+        authInProgress = false
+        authAttemptStore.clear()
         preferences.serverOrigin = null
 
         connectGeneration++
@@ -1199,6 +1568,8 @@ class MainActivity : AppCompatActivity() {
             ParseError.INVALID_HOST -> R.string.parse_error_invalid_host
             ParseError.PAIR_CODE -> R.string.parse_error_pair_code
             ParseError.PAIR_CODE_WITHOUT_SERVER -> R.string.parse_error_pair_without_server
+            ParseError.INVITE_CODE -> R.string.auth_invite_invalid
+            ParseError.INVITE_CODE_WITHOUT_SERVER -> R.string.auth_invite_without_server
         }
     }
 
@@ -1211,6 +1582,9 @@ class MainActivity : AppCompatActivity() {
         val hasTarget = currentTarget != null
         menu.findItem(R.id.action_reconnect)?.isEnabled = hasTarget
         menu.findItem(R.id.action_open_browser)?.isEnabled = hasTarget
+        menu.findItem(R.id.action_sign_in)?.isEnabled = true
+        menu.findItem(R.id.action_sign_out)?.isEnabled = hasTarget
+        menu.findItem(R.id.action_switch_account)?.isEnabled = hasTarget
         return super.onPrepareOptionsMenu(menu)
     }
 
@@ -1224,12 +1598,21 @@ class MainActivity : AppCompatActivity() {
                 showSetup(currentTarget?.origin ?: preferences.serverOrigin)
                 true
             }
-            R.id.action_scan_pair -> {
-                requestCameraAndScan()
+            R.id.action_sign_in -> {
+                startOAuth()
                 true
             }
-            R.id.action_pairing_help -> {
-                showPairingHelp()
+            R.id.action_sign_out -> {
+                signOut()
+                true
+            }
+            R.id.action_switch_account -> {
+                signOut()
+                startOAuth()
+                true
+            }
+            R.id.action_scan_invite -> {
+                requestCameraAndScan()
                 true
             }
             R.id.action_open_browser -> {
@@ -1247,7 +1630,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isResumed = true
+        if (authInProgress && System.currentTimeMillis() - authStartedAt > 20_000L) {
+            // The browser was closed without returning a callback. Allow a retry.
+            authInProgress = false
+            pendingAuthNonce = null
+            authAttemptStore.clear()
+        }
         if (!isSetupVisible) resumeWebView()
+        if (currentTarget != null && !isSetupVisible) refreshAccountState()
         if (customView != null) {
             WindowCompat.getInsetsController(window, window.decorView).apply {
                 hide(WindowInsetsCompat.Type.systemBars())
@@ -1293,9 +1683,24 @@ class MainActivity : AppCompatActivity() {
 
     inner class VideoPlaybackBridge {
         @JavascriptInterface
+        fun startGoogleSignIn(inviteCode: String?) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (!isTrustedBridgePage()) return@runOnUiThread
+                startOAuth(inviteCode?.takeIf { it.isNotBlank() })
+            }
+        }
+
+        @JavascriptInterface
         fun setVideoPlaying(playing: Boolean) {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                if (!isTrustedBridgePage()) {
+                    isVideoPlaying = false
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    return@runOnUiThread
+                }
+                isVideoPlaying = playing
                 if (playing) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {

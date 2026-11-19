@@ -1,13 +1,100 @@
 const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
 
 const BASE_URL = 'http://localhost:5000';
 const VALID_FILE_ID = '1tIMO9yrH2EO1CbG6xLCTYeb6aIQ8tIiU';
+/**
+ * Resolve the admin token for local verification without embedding it in the
+ * repository. Prefer the process environment, then the gitignored server/.env.
+ */
+function resolveAdminToken() {
+  const fromEnv = (process.env.ADMIN_TOKEN || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const envFile = fs.readFileSync(path.join(__dirname, '.env'), 'utf8');
+    const line = envFile
+      .split('\n')
+      .map((entry) => entry.replace(/\r$/, ''))
+      .find((entry) => entry.trimStart().startsWith('ADMIN_TOKEN'));
+    if (!line) return '';
+    return line.slice(line.indexOf('=') + 1).trim().replace(/^['\"]|['\"]$/g, '');
+  } catch (_) {
+    return '';
+  }
+}
+
+const ADMIN_TOKEN = resolveAdminToken();
+// Tests must never embed a live admin token; supply it through the environment.
+const ADMIN_HEADERS = ADMIN_TOKEN ? { 'x-admin-token': ADMIN_TOKEN } : {};
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+let childServer = null;
+async function ensureServer() {
+  const isRunning = await new Promise(resolve => {
+    const req = http.get(`${BASE_URL}/api/health`, res => {
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.setTimeout(1000, () => { req.destroy(); resolve(false); });
+  });
+  if (isRunning) return;
+
+  const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'errorrtube-stream-test-'));
+  const realSessionPath = path.join(__dirname, 'data', 'session.json');
+  let sessionData = {
+    userEmail: 'test@example.invalid',
+    accessToken: '', refreshToken: '', clientSecret: '', clientId: '', apiKey: '',
+    targetFolderId: 'test-folder', tokenTimestamp: null
+  };
+  if (fs.existsSync(realSessionPath)) {
+    try {
+      sessionData = JSON.parse(fs.readFileSync(realSessionPath, 'utf8'));
+    } catch {}
+  }
+  fs.writeFileSync(path.join(testDataDir, 'session.json'), JSON.stringify(sessionData));
+
+  const realMediaCache = path.join(__dirname, 'data', 'media_cache.json');
+  if (fs.existsSync(realMediaCache)) {
+    try {
+      fs.copyFileSync(realMediaCache, path.join(testDataDir, 'media_cache.json'));
+    } catch {}
+  }
+
+  childServer = spawn(process.execPath, [path.join(__dirname, 'index.js')], {
+    cwd: __dirname,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      PORT: '5000',
+      NODE_ENV: 'production',
+      ACCOUNT_MODE: 'single',
+      REQUIRE_DEVICE_PAIRING: 'false',
+      DATA_DIR: testDataDir,
+      TELEGRAM_BOT_TOKEN: '',
+      TELEGRAM_CHAT_ID: '',
+      CLOUDFLARE_URL: ''
+    }
+  });
+
+  for (let i = 0; i < 40; i++) {
+    await sleep(200);
+    const ready = await new Promise(resolve => {
+      const req = http.get(`${BASE_URL}/api/health`, res => resolve(res.statusCode === 200));
+      req.on('error', () => resolve(false));
+      req.setTimeout(500, () => { req.destroy(); resolve(false); });
+    });
+    if (ready) return;
+  }
+}
+
 async function runCleanupTestSuite() {
+  await ensureServer();
   console.log('======================================================================');
   console.log('STARTING VIDEO STREAMING BUFFERING & DISCONNECT VERIFICATION SUITE');
   console.log('======================================================================\n');
@@ -37,7 +124,7 @@ async function runCleanupTestSuite() {
 
     await new Promise((resolve, reject) => {
       const req = http.request(url, {
-        headers: { 'Range': 'bytes=0-65535' } // 64 KB range
+        headers: { 'Range': 'bytes=0-65535', ...ADMIN_HEADERS } // 64 KB range
       }, (res) => {
         if (res.statusCode !== 206 && res.statusCode !== 200) {
           return reject(new Error(`Unexpected status code: ${res.statusCode}`));
@@ -89,7 +176,7 @@ async function runCleanupTestSuite() {
 
     await new Promise((resolve) => {
       const req = http.get(url, {
-        headers: { 'Range': 'bytes=0-10485759' } // 10 MB range
+        headers: { 'Range': 'bytes=0-10485759', ...ADMIN_HEADERS } // 10 MB range
       }, (res) => {
         res.on('data', () => {
           // Client aborts after reading the first chunk
@@ -132,7 +219,7 @@ async function runCleanupTestSuite() {
     let gotVideoData = false;
 
     await new Promise((resolve, reject) => {
-      const req = http.get(url, (res) => {
+      const req = http.get(url, { headers: { ...ADMIN_HEADERS } }, (res) => {
         if (res.statusCode !== 200) {
           return reject(new Error(`Transcode stream returned status ${res.statusCode}`));
         }
@@ -187,7 +274,7 @@ async function runCleanupTestSuite() {
     let disconnectedCleanly = false;
 
     await new Promise((resolve) => {
-      const req = http.get(url, (res) => {
+      const req = http.get(url, { headers: { ...ADMIN_HEADERS } }, (res) => {
         res.on('data', () => {
           // Immediately disconnect
           req.destroy();
@@ -228,7 +315,7 @@ async function runCleanupTestSuite() {
 
     await new Promise((resolve, reject) => {
       const req = http.request(url, {
-        headers: { 'Range': 'bytes=0-32767' } // 32 KB chunk
+        headers: { 'Range': 'bytes=0-32767', ...ADMIN_HEADERS } // 32 KB chunk
       }, (res) => {
         if (res.statusCode !== 206 && res.statusCode !== 200) {
           return reject(new Error(`Demo stream returned status ${res.statusCode}`));
@@ -287,12 +374,18 @@ async function runCleanupTestSuite() {
   console.log('======================================================================');
   console.log(`SUMMARY: ${passed}/${total} STREAMING CLEANUP TESTS PASSED`);
   console.log('======================================================================');
+  if (childServer) {
+    try { childServer.kill(); } catch {}
+  }
   if (passed !== total) {
     process.exitCode = 1;
   }
 }
 
 runCleanupTestSuite().catch(err => {
+  if (childServer) {
+    try { childServer.kill(); } catch {}
+  }
   console.error(err);
   process.exitCode = 1;
 });

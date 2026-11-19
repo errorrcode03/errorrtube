@@ -192,6 +192,23 @@ class ServerTargetParserTest {
             ParseError.LOOPBACK,
             failure("http://127.0.0.1:5000/?pair=55555555555555555555555555555555&network=lan")
         )
+        assertEquals(ParseError.LOOPBACK, failure("http://localhost"))
+        assertEquals(ParseError.LOOPBACK, failure("http://127.0.0.1"))
+        assertEquals(ParseError.LOOPBACK, failure("localhost"))
+        assertEquals(ParseError.LOOPBACK, failure("127.0.0.1"))
+    }
+
+    @Test
+    fun newRemotePairingLinkDoesNotFallBackToPreviousRemoteOrigin() {
+        val code = "9".repeat(32)
+        val target = success(
+            "https://new-tunnel.trycloudflare.com/#pair=$code&network=remote",
+            "https://old-stale-tunnel.trycloudflare.com"
+        )
+        assertEquals("https://new-tunnel.trycloudflare.com", target.origin)
+        assertEquals("new-tunnel.trycloudflare.com", target.host)
+        assertTrue(target.loadUrl.startsWith("https://new-tunnel.trycloudflare.com/"))
+        assertFalse(target.loadUrl.contains("old-stale-tunnel"))
     }
 
     @Test
@@ -227,6 +244,34 @@ class ServerTargetParserTest {
         val target = success("e".repeat(32), "https://stream.example.com")
         assertTrue(target.isPairing)
         assertTrue(target.loadUrl.contains("network=remote"))
+    }
+
+    @Test
+    fun inviteLinkIsAcceptedAndKeptOutOfTheLoadUrl() {
+        val target = success("https://errorrtube.in/?invite=inv_1234567890abcdef")
+        assertEquals("https://errorrtube.in", target.origin)
+        assertEquals("inv_1234567890abcdef", target.inviteCode)
+        assertEquals("https://errorrtube.in/", target.loadUrl)
+        assertFalse(target.isPairing)
+    }
+
+    @Test
+    fun bareInviteCodeUsesSavedOrigin() {
+        val target = success("inv_1234567890abcdef", "https://errorrtube.in")
+        assertEquals("https://errorrtube.in", target.origin)
+        assertEquals("inv_1234567890abcdef", target.inviteCode)
+    }
+
+    @Test
+    fun invalidInviteCodeIsRejected() {
+        assertEquals(
+            ParseError.INVITE_CODE,
+            failure("https://errorrtube.in/?invite=not%20a%20code")
+        )
+        assertEquals(
+            ParseError.INVITE_CODE_WITHOUT_SERVER,
+            failure("inv_1234567890abcdef")
+        )
     }
 
     @Test

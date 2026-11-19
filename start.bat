@@ -4,10 +4,21 @@ cd /d "%~dp0"
 
 echo ==============================================================
 echo                 errorrTube Streaming Server
-echo   Direct LAN streaming for Mobile and PC on Port 5000
-echo   No PC browser required - open directly from your phone!
+echo   Permanent Website: https://errorrtube.in
+echo   Stream anywhere on mobile or PC - no LAN or pairing needed!
 echo ==============================================================
 echo.
+
+REM If an earlier launcher already started the app, bring it up instead of exiting silently.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_check.ps1" -Action health
+if not errorlevel 1 (
+    echo Opening the already-running errorrTube app...
+    start "" "http://localhost:5000"
+    echo.
+    echo The server is already running in another window or background process.
+    pause
+    exit /b 0
+)
 
 REM 1. Safe port check: verify errorrTube ownership before terminating; prevent killing external services
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_check.ps1" -Action port

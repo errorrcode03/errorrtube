@@ -2,6 +2,18 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
+        android:id="@+id/action_sign_in"
+        android:title="@string/menu_sign_in"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_sign_out"
+        android:title="@string/menu_sign_out"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_switch_account"
+        android:title="@string/menu_switch_account"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_reconnect"
         android:title="@string/menu_reconnect"
         app:showAsAction="never" />
@@ -10,12 +22,8 @@
         android:title="@string/menu_change_server"
         app:showAsAction="never" />
     <item
-        android:id="@+id/action_scan_pair"
-        android:title="@string/menu_scan_pair"
-        app:showAsAction="never" />
-    <item
-        android:id="@+id/action_pairing_help"
-        android:title="@string/menu_pairing_help"
+        android:id="@+id/action_scan_invite"
+        android:title="@string/menu_scan_invite"
         app:showAsAction="never" />
     <item
         android:id="@+id/action_open_browser"

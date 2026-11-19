@@ -17,7 +17,7 @@
             android:layout_height="48dp"
             android:background="@drawable/bg_toolbar"
             android:theme="@style/ThemeOverlay.AppCompat.Dark.ActionBar"
-            app:logo="@mipmap/ic_launcher"
+            app:logo="@drawable/ic_toolbar_logo"
             app:popupTheme="@style/ThemeOverlay.AppCompat.Dark"
             app:subtitleTextAppearance="@style/TextAppearance.ErrorrTube.ToolbarSubtitle"
             app:subtitleTextColor="@color/text_secondary"
