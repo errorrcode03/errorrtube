@@ -34,7 +34,6 @@ yarn-debug.log*
 Thumbs.db
 .vscode/
 .idea/
-/nul
 
 # Android release signing secrets
 android-app/keystore.properties
