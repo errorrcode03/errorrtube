@@ -42,7 +42,7 @@ export function buildGoogleAuthUrl(serverUrl, { inviteCode = '', client = '', pu
   if (invite) {
     url.searchParams.set('invite', invite);
   }
-  if (client === 'android' || client === 'firetv') url.searchParams.set('client', client);
+  if (client === 'android') url.searchParams.set('client', client);
   if (purpose === 'library') url.searchParams.set('purpose', 'library');
   return url.toString();
 }

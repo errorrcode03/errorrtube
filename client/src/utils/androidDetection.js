@@ -1,4 +1,4 @@
-import { isFireTvUserAgent } from './fireTvDetection.js';
+import { isTvUserAgent } from './tvDetection.js';
 
 /**
  * Utility functions to detect Android device and native app WebView environment.
@@ -13,19 +13,19 @@ export function isAndroidUserAgent(uaString) {
 
 export function isInsideNativeApp(win, uaString) {
   const targetWindow = win !== undefined ? win : (typeof window !== 'undefined' ? window : null);
-  if (targetWindow && (targetWindow.ErrorrTubeAndroid || targetWindow.ErrorrTubeFireTV || targetWindow.ErrorrTubeFireTVHost)) {
+  if (targetWindow && targetWindow.ErrorrTubeAndroid) {
     return true;
   }
   const ua = typeof uaString === 'string'
     ? uaString
     : (typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '');
-  return /ErrorrTubeApp|ErrorrTubeFireTV/i.test(ua);
+  return /ErrorrTubeApp/i.test(ua);
 }
 
-export function shouldShowAndroidDownloadPopup({ isAndroid, isNative, isFireTv, dismissedSession, dismissedPermanent, uaString }) {
-  // If explicitly flagged as Fire TV or user-agent is Fire TV, do NOT show generic mobile Android popup
-  if (isFireTv === true) return false;
-  if (isFireTv === undefined && isFireTvUserAgent(uaString)) return false;
+export function shouldShowAndroidDownloadPopup({ isAndroid, isNative, isTv, dismissedSession, dismissedPermanent, uaString }) {
+  // TV browsers keep their 10-foot website; the phone APK prompt is not for them.
+  if (isTv === true) return false;
+  if (isTv === undefined && isTvUserAgent(uaString)) return false;
 
   if (!isAndroid) return false;
   if (isNative) return false;

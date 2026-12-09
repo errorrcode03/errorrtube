@@ -1,45 +1,123 @@
-import React from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { DriveProvider, useDrive } from './context/DriveContext';
-import { TvProvider, useTv } from './tv/TvProvider';
+import { TvProvider } from './tv/TvProvider';
 import Navbar from './components/Navbar';
 import VideoGrid from './components/VideoGrid';
 import VideoPlayer from './components/VideoPlayer';
+import WatchPage from './components/WatchPage';
+import DiscoveryHome from './components/DiscoveryHome';
+import CatalogSearch from './components/CatalogSearch';
 import ErrorBoundary from './components/ErrorBoundary';
 import MobileQRModal from './components/MobileQRModal';
 import SettingsModal from './components/SettingsModal';
+import HistoryModal from './components/HistoryModal';
 import PWAInstallBanner from './components/PWAInstallBanner';
 import AndroidDownloadModal from './components/AndroidDownloadModal';
-import FireTvDownloadModal from './components/FireTvDownloadModal';
 import ToastContainer from './components/Toast';
 import logoImg from './assets/logo.png';
 import { getServerUrl } from './utils/helpers';
-import { Wifi, ShieldCheck, Film, Smartphone, Tv } from 'lucide-react';
+import { parseWatchPath, buildWatchPath } from './utils/watchRoute';
+import { catalogItemToVideo } from './utils/catalogApi';
+import { Wifi, ShieldCheck, Film, Smartphone } from 'lucide-react';
+
+// A direct hit on /watch/:id has no in-app history behind it. Seed a home
+// entry first so Back, the player's close path and the watch page all have a
+// safe place to return to. A module guard keeps StrictMode/HMR from pushing
+// the same entry twice.
+let watchBootstrapComplete = false;
+function bootstrapWatchRoute() {
+ const current = parseWatchPath(window.location.pathname);
+ if (!current) return null;
+ if (!watchBootstrapComplete) {
+  watchBootstrapComplete = true;
+  window.history.replaceState({ errorrTubeRoot: true }, '', '/');
+  window.history.pushState({ errorrTubeWatch: current }, '', buildWatchPath(current));
+ }
+ return current;
+}
 
 function AppContent() {
-  const {
-    activeVideo,
-    setActiveVideo,
+ const {
+ activeVideo,
+ setActiveVideo,
     networkInfo,
     isMultiUser,
     setIsMobileQRModalOpen,
     isPlayerMinimized,
     setIsPlayerMinimized,
+    isHistoryOpen,
     toasts,
-    dismissToast
-  } = useDrive();
-  const { isTv } = useTv();
+ dismissToast,
+ searchQuery,
+ setSearchQuery,
+ folderStack,
+ userRole
+} = useDrive();
 
-  // While the full-screen player owns the screen, the library behind it must not
-  // be reachable by remote focus, screen readers or the tab order.
-  const playerOwnsScreen = Boolean(activeVideo) && !isPlayerMinimized;
+// While the full-screen player owns the screen, the library behind it must not
+// be reachable by remote focus, screen readers or the tab order.
+const playerOwnsScreen = Boolean(activeVideo) && !isPlayerMinimized;
+// Both the full-screen player and the History section own the screen while
+// open; everything behind them stays out of focus and the tab order.
+const overlayOwnsScreen = playerOwnsScreen || isHistoryOpen;
+ const isCatalogOwner = !isMultiUser || userRole === 'owner';
+ const atLibraryRoot = folderStack.length <= 1;
+const [watchRouteId, setWatchRouteId] = useState(() => bootstrapWatchRoute());
+
+const openVideo = useCallback((video) => {
+ if (!video || !video.id) return;
+ const path = buildWatchPath(video.id);
+ if (window.location.pathname !== path) {
+  window.history.pushState({ errorrTubeWatch: video.id }, '', path);
+ }
+ setWatchRouteId(video.id);
+ setActiveVideo(video);
+ setIsPlayerMinimized(false);
+}, [setActiveVideo, setIsPlayerMinimized]);
+
+const openRelated = useCallback((catalogItem) => {
+ const video = catalogItemToVideo(catalogItem);
+ if (video) openVideo(video);
+}, [openVideo]);
+
+const goHome = useCallback(() => {
+ if (window.location.pathname !== '/') {
+  window.history.pushState({ errorrTubeRoot: true }, '', '/');
+ }
+ setWatchRouteId(null);
+ setActiveVideo(null);
+ setIsPlayerMinimized(false);
+}, [setActiveVideo, setIsPlayerMinimized]);
+
+const clearSearchAndGoHome = useCallback(() => {
+ setSearchQuery('');
+ goHome();
+}, [goHome, setSearchQuery]);
+
+// Browser Back/Forward updates the page. It never auto-opens the player: only
+// an explicit card/Play action starts playback, so a restored tab cannot
+// surprise the viewer with audio. The player owns its own #player popstate.
+useEffect(() => {
+ const onPopState = () => {
+  const nextId = parseWatchPath(window.location.pathname);
+  setWatchRouteId(nextId);
+  if (!nextId) {
+   setActiveVideo(null);
+   setIsPlayerMinimized(false);
+  }
+ };
+ window.addEventListener('popstate', onPopState);
+ return () => window.removeEventListener('popstate', onPopState);
+}, [setActiveVideo, setIsPlayerMinimized]);
+
 
   return (
     <div
       data-tv-root="true"
       data-tv-scope="root"
-      className="min-h-screen bg-[#070709] text-neutral-100 flex flex-col selection:bg-red-600 selection:text-white font-sans antialiased"
+      className="min-h-screen bg-rf-page text-rf-ink flex flex-col selection:bg-rf-accent selection:text-rf-ink font-sans antialiased"
     >
-      <div inert={playerOwnsScreen ? true : undefined} className="flex min-h-screen flex-col">
+      <div inert={overlayOwnsScreen ? true : undefined} className="flex min-h-screen flex-col">
         {/* Primary Cinema Top Navigation */}
         <Navbar />
 
@@ -48,73 +126,82 @@ function AppContent() {
           id="main-content"
           className={`flex-1 transition-all duration-300 ${activeVideo && isPlayerMinimized ? 'pb-24 sm:pb-28' : ''}`}
         >
-          <VideoGrid
-            onPlayVideo={(video) => {
-              setActiveVideo(video);
-              setIsPlayerMinimized(false);
-            }}
-          />
+{watchRouteId ? (
+ <WatchPage
+ fileId={watchRouteId}
+ isOwner={isCatalogOwner}
+ onPlay={openVideo}
+ onBack={goHome}
+ onSelectRelated={openRelated}
+ />
+) : searchQuery.trim() ? (
+ <CatalogSearch
+ query={searchQuery}
+ onPlayVideo={openVideo}
+ onClearSearch={clearSearchAndGoHome}
+ isOwner={isCatalogOwner}
+ />
+ ) : (
+ <>
+ {atLibraryRoot && (
+ <div className="max-w-[1920px] mx-auto px-3.5 sm:px-6 lg:px-8 pt-5 sm:pt-8">
+ <DiscoveryHome onPlayVideo={openVideo} />
+ </div>
+ )}
+ <VideoGrid onPlayVideo={openVideo} />
+ </>
+ )}
         </main>
 
         {/* Quiet Cinema Footer */}
-        <footer className="border-t border-[#181822] bg-[#050507] py-6 sm:py-8 px-4 sm:px-6 lg:px-8 mt-12 sm:mt-16 text-xs text-neutral-500">
-          <div className={`max-w-[1920px] mx-auto ${isTv ? 'tv-safe-inline' : ''}`}>
+        <footer data-nosnippet className="border-t border-rf-line bg-rf-page py-6 sm:py-8 px-4 sm:px-6 lg:px-8 mt-12 sm:mt-16 text-xs text-rf-muted/80">
+          <div className="max-w-[1920px] mx-auto">
             <div className="flex flex-col sm:flex-row items-center justify-between gap-4 sm:gap-6">
               <div className="flex items-center gap-2.5 select-none">
                 <img
                   src={logoImg}
                   alt="errorrTube"
-                  className="h-6 sm:h-7 w-6 sm:w-7 rounded-lg object-contain opacity-90 drop-shadow-[0_2px_10px_rgba(220,38,38,0.25)]"
+                  className="h-6 sm:h-7 w-6 sm:w-7 rounded-lg object-contain opacity-90 drop-shadow-[0_2px_10px_rgba(240,68,82,0.20)]"
                 />
-                <span className="font-black text-sm tracking-tight text-white">
-                  errorr<span className="text-red-500">Tube</span>
+                <span className="font-black text-sm tracking-tight text-rf-ink">
+                  errorr<span className="text-rf-accent">Tube</span>
                 </span>
-                <span className="text-neutral-700" aria-hidden="true">•</span>
-                <span className="text-neutral-400 font-medium">Personal Cinema & Video Library</span>
+                <span className="text-rf-muted/40" aria-hidden="true">•</span>
+                <span className="text-rf-muted font-medium">Personal Cinema & Video Library</span>
               </div>
 
-              <div data-tv-scope="footer" className="flex flex-wrap items-center justify-center gap-4 text-[11px] text-neutral-400">
+              <div data-tv-scope="footer" className="flex flex-wrap items-center justify-center gap-4 text-[11px] text-rf-muted">
                 {!isMultiUser && networkInfo?.ip && (
                   <button
                     type="button"
                     onClick={() => setIsMobileQRModalOpen(true)}
-                    className="flex items-center gap-1.5 text-neutral-400 hover:text-red-400 transition-colors cursor-pointer"
+                    className="flex items-center gap-1.5 text-rf-muted hover:text-rf-accent transition-colors cursor-pointer"
                     title="Click to view QR code for mobile streaming"
                   >
-                    <Wifi className="w-3.5 h-3.5 text-red-500" />
-                    <span>LAN Host: <span className="font-mono text-neutral-300">{networkInfo.ip}</span></span>
+                    <Wifi className="w-3.5 h-3.5 text-rf-accent" />
+                    <span>LAN Host: <span className="font-mono text-rf-muted">{networkInfo.ip}</span></span>
                   </button>
                 )}
-                <span className="hidden sm:inline text-neutral-700" aria-hidden="true">•</span>
+                <span className="hidden sm:inline text-rf-muted/40" aria-hidden="true">•</span>
                 <a
                   href={`${getServerUrl()}/api/download-apk`}
                   download="errorrTube.apk"
-                  className="flex items-center gap-1.5 text-neutral-400 hover:text-red-400 transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 text-rf-muted hover:text-rf-accent transition-colors cursor-pointer"
                   title="Download errorrTube Android App (APK)"
                 >
-                  <Smartphone className="w-3.5 h-3.5 text-red-500" />
+                  <Smartphone className="w-3.5 h-3.5 text-rf-accent" />
                   <span>Android App (.apk)</span>
                 </a>
-                <span className="hidden sm:inline text-neutral-700" aria-hidden="true">•</span>
-                <a
-                  href={`${getServerUrl()}/api/download-fire-tv-apk`}
-                  download="errorrTube-fire-tv.apk"
-                  className="flex items-center gap-1.5 text-neutral-400 hover:text-red-400 transition-colors cursor-pointer"
-                  title="Download errorrTube for Amazon Fire TV (APK)"
-                >
-                  <Tv className="w-3.5 h-3.5 text-red-500" />
-                  <span>Fire TV App (.apk)</span>
-                </a>
-                <span className="hidden sm:inline text-neutral-700" aria-hidden="true">•</span>
-                <div className="flex items-center gap-1.5 text-neutral-500 font-medium">
-                  <ShieldCheck className="w-3.5 h-3.5 text-neutral-400" />
+                <span className="hidden sm:inline text-rf-muted/40" aria-hidden="true">•</span>
+                <div className="flex items-center gap-1.5 text-rf-muted/80 font-medium">
+                  <ShieldCheck className="w-3.5 h-3.5 text-rf-muted" />
                   <span>Direct Drive Stream • Zero Subscriptions</span>
                 </div>
               </div>
             </div>
 
-            <p className="mt-5 border-t border-[#181822] pt-3 text-center text-[10px] sm:text-[11px] text-neutral-600">
-              Developer reference: <a href="mailto:sayan2003mistri@gmail.com" className="text-neutral-500 hover:text-neutral-300 transition-colors">sayan2003mistri@gmail.com</a>
+            <p className="mt-5 border-t border-rf-line pt-3 text-center text-[10px] sm:text-[11px] text-rf-muted/60">
+              Developer reference: <a href="mailto:sayan2003mistri@gmail.com" className="text-rf-muted/80 hover:text-rf-ink transition-colors">sayan2003mistri@gmail.com</a>
             </p>
           </div>
         </footer>
@@ -125,25 +212,25 @@ function AppContent() {
         <ErrorBoundary
           key={activeVideo.id}
           fallback={({ error, resetError }) => (
-            <div className="tv-safe-overlay fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
-              <div className="max-w-md w-full bg-[#121212] border border-[#2a1616] rounded-2xl p-6 shadow-2xl text-center">
-                <div className="w-12 h-12 rounded-2xl bg-[#200f0f] border border-[#3b1515] text-[#dc2626] flex items-center justify-center mx-auto mb-4">
+            <div className="fixed inset-0 z-50 bg-rf-page/90 backdrop-blur-md flex items-center justify-center p-4">
+              <div className="max-w-md w-full bg-rf-surface border border-rf-accent/30 rounded-2xl p-6 shadow-2xl text-center">
+                <div className="w-12 h-12 rounded-2xl bg-rf-accent/10 border border-rf-accent/30 text-rf-accent flex items-center justify-center mx-auto mb-4">
                   <Film className="w-6 h-6 stroke-[1.8]" />
                 </div>
-                <h2 className="text-lg font-bold text-white mb-2">Video Player Error</h2>
-                <p className="text-xs text-neutral-400 mb-4 leading-relaxed">
+                <h2 className="text-lg font-bold text-rf-ink mb-2">Video Player Error</h2>
+                <p className="text-xs text-rf-muted mb-4 leading-relaxed">
                   The video player encountered an unexpected error while playing this title. You can retry or return to your library.
                 </p>
                 {error && (
-                  <div className="bg-[#080808] border border-[#222222] rounded-xl p-3 mb-5 text-left overflow-auto max-h-24">
-                    <p className="text-xs font-mono text-[#dc2626] font-semibold break-words">{error.toString()}</p>
+                  <div className="bg-rf-page border border-rf-line rounded-xl p-3 mb-5 text-left overflow-auto max-h-24">
+                    <p className="text-xs font-mono text-rf-accent font-semibold break-words">{error.toString()}</p>
                   </div>
                 )}
                 <div className="flex items-center justify-center gap-3">
                   <button
                     type="button"
                     onClick={() => resetError()}
-                    className="px-4 py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-colors cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold transition-colors cursor-pointer"
                   >
                     Retry Playback
                   </button>
@@ -153,7 +240,7 @@ function AppContent() {
                       setActiveVideo(null);
                       setIsPlayerMinimized(false);
                     }}
-                    className="px-4 py-2 rounded-xl bg-[#1c1c1c] hover:bg-[#262626] text-neutral-300 hover:text-white border border-[#2e2e2e] text-xs font-medium transition-colors cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-rf-surface hover:bg-rf-raised text-rf-muted hover:text-rf-ink border border-rf-line text-xs font-medium transition-colors cursor-pointer"
                   >
                     Close Player
                   </button>
@@ -175,9 +262,9 @@ function AppContent() {
       {/* Global In-App Modals & Dialogs */}
       <MobileQRModal />
       <SettingsModal />
+      <HistoryModal />
       <PWAInstallBanner />
       <AndroidDownloadModal />
-      <FireTvDownloadModal />
 
       {/* Non-blocking Toast Notification Stack */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

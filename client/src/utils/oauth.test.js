@@ -71,11 +71,3 @@ test('Android OAuth start requests the Android client flow', () => {
   assert.equal(url.searchParams.get('purpose'), 'library');
 });
 
-test('Fire TV OAuth start requests the firetv client flow', () => {
-  const url = new URL(buildGoogleAuthUrl('https://errorrtube.in', {
-    client: 'firetv',
-    inviteCode: 'inv_firetv123'
-  }));
-  assert.equal(url.searchParams.get('client'), 'firetv');
-  assert.equal(url.searchParams.get('invite'), 'inv_firetv123');
-});

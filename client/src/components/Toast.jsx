@@ -22,14 +22,14 @@ export default function ToastContainer({ toasts = [], onDismiss }) {
               isSuccess
                 ? 'bg-[#0f1712]/95 border-emerald-500/30 text-emerald-200 shadow-emerald-950/20'
                 : isError
-                ? 'bg-[#180e0e]/95 border-red-500/30 text-rose-200 shadow-red-950/20'
-                : 'bg-[#121217]/95 border-[#282836] text-neutral-200 shadow-black/40'
+                ? 'bg-[#180e0e]/95 border-rf-accent/40 text-rose-200 shadow-rf-accent/10'
+                : 'bg-rf-surface border-rf-line text-rf-ink shadow-black/40'
             }`}
           >
             <div className="flex items-center gap-2.5 min-w-0">
               {isSuccess && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
               {isError && <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />}
-              {!isSuccess && !isError && <Info className="w-4 h-4 text-neutral-400 shrink-0" />}
+              {!isSuccess && !isError && <Info className="w-4 h-4 text-rf-muted shrink-0" />}
               <span className="truncate">{toast.message}</span>
             </div>
 
@@ -38,7 +38,7 @@ export default function ToastContainer({ toasts = [], onDismiss }) {
                 type="button"
                 onClick={() => onDismiss(toast.id)}
                 aria-label="Dismiss notification"
-                className="text-neutral-400 hover:text-white p-1 rounded-lg hover:bg-white/5 transition-colors shrink-0"
+                className="text-rf-muted hover:text-rf-ink p-1 rounded-lg hover:bg-rf-ink/5 transition-colors shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
               </button>

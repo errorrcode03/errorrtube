@@ -21,11 +21,18 @@ import {
   LogOut,
   Clock,
   Mail,
-  Tv
+ Database
 } from 'lucide-react';
-import { buildGoogleAuthUrl } from '../utils/oauth';
 import { useTvTrap } from '../tv/TvProvider';
-import TvDisplaySettings from './TvDisplaySettings';
+import CatalogAdminPanel from './CatalogAdminPanel';
+import {
+  canRevokeSessions,
+  canSignOutOtherSessions,
+  canViewSessionDetails,
+  getMemberDeviceSummary,
+  getSessionRowAction,
+  getSessionRowLabel
+} from '../utils/sessionPermissions';
 
 export default function SettingsModal() {
   const {
@@ -52,7 +59,9 @@ export default function SettingsModal() {
     isMultiUser,
     userRole,
     activeSessions,
+    deviceSummary,
     fetchDevices,
+    fetchAccountSessions,
     revokeDevice,
     invites,
     fetchInvites,
@@ -68,7 +77,9 @@ export default function SettingsModal() {
     libraryState,
     libraryMessage,
     libraryOwnerActionRequired,
-    libraryAction
+    libraryAction,
+    reconnectLibrary,
+    refreshLibraryStatus
   } = useDrive();
 
   const [inputClientId, setInputClientId] = useState(googleClientId || '');
@@ -89,6 +100,8 @@ export default function SettingsModal() {
   const [copiedCode, setCopiedCode] = useState('');
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [loadingAdmin, setLoadingAdmin] = useState(false);
+  const [openAccountSessions, setOpenAccountSessions] = useState({});
+  const [loadingAccountSessions, setLoadingAccountSessions] = useState('');
 
   // Keep members on an account-safe tab and never show owner-only settings.
   useEffect(() => {
@@ -109,16 +122,27 @@ export default function SettingsModal() {
   useEffect(() => {
     if (isSettingsModalOpen && activeTab === 'admin' && isMultiUser && userRole === 'owner') {
       setLoadingAdmin(true);
+      // Fresh account data means any expanded device detail is stale.
+      setOpenAccountSessions({});
       Promise.all([fetchInvites(), fetchAccounts()]).finally(() => setLoadingAdmin(false));
     }
   }, [isSettingsModalOpen, activeTab, isMultiUser, userRole, fetchInvites, fetchAccounts]);
 
   useEffect(() => {
     if (!isSettingsModalOpen) return;
-    axios.get(`${getServerUrl()}/api/session`)
-      .then((res) => setServerOAuthReady(Boolean(res.data?.canRefreshOAuth)))
-      .catch(() => setServerOAuthReady(false));
-  }, [isSettingsModalOpen]);
+    if (isMultiUser && userRole === 'owner' && !libraryAvailable) {
+      setActiveTab('oauth');
+    }
+    if (isMultiUser) {
+      refreshLibraryStatus().then((sessionData) => {
+        setServerOAuthReady(Boolean(sessionData?.canRefreshOAuth));
+      });
+    } else {
+      axios.get(`${getServerUrl()}/api/session`)
+        .then((res) => setServerOAuthReady(Boolean(res.data?.canRefreshOAuth)))
+        .catch(() => setServerOAuthReady(false));
+    }
+  }, [isSettingsModalOpen, isMultiUser, userRole, libraryAvailable, refreshLibraryStatus]);
 
   useEffect(() => {
     if (!isSettingsModalOpen) return;
@@ -143,6 +167,35 @@ export default function SettingsModal() {
       window.history.back();
     } else {
       setIsSettingsModalOpen(false);
+    }
+  };
+
+  // Session administration is owner-only. Members keep the self sign-out action
+  // for the device they are using; the server rejects everything else.
+  const isSessionAdmin = canRevokeSessions(userRole);
+  const showSignOutOthers = canSignOutOtherSessions(userRole);
+  const canSeeDeviceDetails = canViewSessionDetails(userRole);
+  const memberDeviceStatus = getMemberDeviceSummary(deviceSummary);
+  const signOutThisDevice = async () => {
+    await logout();
+    handleClose();
+  };
+
+  // Owner/admin: expand one managed account's detailed session rows.
+  const toggleAccountSessions = async (accountId) => {
+    if (openAccountSessions[accountId]) {
+      setOpenAccountSessions((prev) => {
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
+      return;
+    }
+    setLoadingAccountSessions(accountId);
+    const data = await fetchAccountSessions(accountId);
+    setLoadingAccountSessions('');
+    if (data) {
+      setOpenAccountSessions((prev) => ({ ...prev, [accountId]: data.sessions }));
     }
   };
 
@@ -198,13 +251,12 @@ export default function SettingsModal() {
   const inviteStatusMeta = (invite) => {
     if (invite.status === 'revoked' || invite.revoked) return { label: 'Revoked', cls: 'bg-rose-950/70 text-rose-300 border-rose-800/50' };
     if (invite.status === 'expired' || invite.isExpired) return { label: 'Expired', cls: 'bg-amber-950/70 text-amber-300 border-amber-800/50' };
-    if (invite.status === 'used' || invite.isExhausted) return { label: 'Used', cls: 'bg-neutral-800 text-neutral-300 border-neutral-700' };
+    if (invite.status === 'used' || invite.isExhausted) return { label: 'Used', cls: 'bg-rf-raised text-rf-muted border-rf-line' };
     return { label: 'Active', cls: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/50' };
   };
 
   const handleLibraryReconnect = () => {
-    const url = buildGoogleAuthUrl(getServerUrl(), { purpose: 'library' });
-    window.location.assign(url);
+    reconnectLibrary();
   };
 
   const libraryStatusLabel = (() => {
@@ -240,39 +292,39 @@ export default function SettingsModal() {
       aria-labelledby="settings-modal-title"
       ref={dialogRef}
       data-tv-scope="settings-dialog"
-      className="tv-safe-overlay fixed inset-0 z-50 bg-[#080808]/90 flex items-center justify-center p-4"
+      className="tv-safe-overlay fixed inset-0 z-50 bg-rf-page flex items-center justify-center p-4"
     >
-      <div className="bg-[#121212] border border-[#222222] rounded-2xl max-w-xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
+      <div className="bg-rf-surface border border-rf-line rounded-2xl max-w-xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
         {/* Header */}
-        <div className="p-4 border-b border-[#1f1f1f] flex items-center justify-between">
+        <div className="p-4 border-b border-rf-line flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="p-2 rounded-xl bg-[#1e0f0f] text-[#dc2626] border border-[#3d1616]">
+            <div className="p-2 rounded-xl bg-rf-accent/10 text-rf-accent border border-rf-accent/30">
               <Settings className="w-5 h-5" />
             </div>
             <div>
-              <h3 id="settings-modal-title" className="text-base font-black text-white">errorrTube Configuration</h3>
-              <p className="text-xs text-neutral-400">{isMultiUser ? 'Account, shared library & sessions' : 'Folder ID, Google Drive Auth & LAN Network'}</p>
+              <h3 id="settings-modal-title" className="text-base font-black text-rf-ink">errorrTube Configuration</h3>
+              <p className="text-xs text-rf-muted">{isMultiUser ? 'Account, shared library & sessions' : 'Folder ID, Google Drive Auth & LAN Network'}</p>
             </div>
           </div>
           <button
             onClick={handleClose}
             aria-label="Close settings"
-            className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-[#1a1a1a] transition-colors"
+            className="p-1.5 rounded-lg text-rf-muted hover:text-rf-ink hover:bg-rf-raised transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Tab Selection */}
-        <div className="flex border-b border-[#1f1f1f] bg-[#0c0c0c] px-5 pt-3 gap-3 text-xs font-bold overflow-x-auto">
+        <div className="flex border-b border-rf-line bg-rf-page px-5 pt-3 gap-3 text-xs font-bold overflow-x-auto">
           {(!isMultiUser || userRole === 'owner') && (
             <button
               onClick={() => setActiveTab('folder')}
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap ${
                 activeTab === 'folder'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               {isMultiUser ? 'Shared Library' : 'Target Folder'}
@@ -284,8 +336,8 @@ export default function SettingsModal() {
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap ${
                 activeTab === 'oauth'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               {isMultiUser ? 'Library Source' : 'Google Sign-In (OAuth)'}
@@ -297,8 +349,8 @@ export default function SettingsModal() {
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap ${
                 activeTab === 'apikey'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               Public Folder (API Key)
@@ -309,8 +361,8 @@ export default function SettingsModal() {
               data-tv-autofocus
             className={`pb-3 border-b-2 transition-all whitespace-nowrap ${
               activeTab === 'playback'
-                ? 'border-[#dc2626] text-[#dc2626]'
-                : 'border-transparent text-neutral-400 hover:text-white'
+                ? 'border-rf-accent/30 text-rf-accent'
+                : 'border-transparent text-rf-muted hover:text-rf-ink'
             }`}
           >
             Playback & Autoplay
@@ -321,8 +373,8 @@ export default function SettingsModal() {
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap ${
                 activeTab === 'network'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               Local Server Info
@@ -334,8 +386,8 @@ export default function SettingsModal() {
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap ${
                 activeTab === 'security'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               Security
@@ -347,8 +399,8 @@ export default function SettingsModal() {
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap flex items-center gap-1.5 ${
                 activeTab === 'account'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               <User className="w-3.5 h-3.5" />
@@ -361,8 +413,8 @@ export default function SettingsModal() {
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap flex items-center gap-1.5 ${
                 activeTab === 'devices'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               <Smartphone className="w-3.5 h-3.5" />
@@ -375,34 +427,44 @@ export default function SettingsModal() {
               data-tv-autofocus
               className={`pb-3 border-b-2 transition-all whitespace-nowrap flex items-center gap-1.5 ${
                 activeTab === 'admin'
-                  ? 'border-[#dc2626] text-[#dc2626]'
-                  : 'border-transparent text-neutral-400 hover:text-white'
+                  ? 'border-rf-accent/30 text-rf-accent'
+                  : 'border-transparent text-rf-muted hover:text-rf-ink'
               }`}
             >
               <Users className="w-3.5 h-3.5" />
-              <span>Admin & Invites</span>
-            </button>
-          )}
+ <span>Admin & Invites</span>
+ </button>
+ )}
+ {(!isMultiUser || userRole === 'owner') && (
+ <button
+ onClick={() => setActiveTab('catalog')}
+ className={`pb-3 border-b-2 transition-all whitespace-nowrap flex items-center gap-1.5 ${
+ activeTab === 'catalog'
+ ? 'border-rf-accent/30 text-rf-accent'
+ : 'border-transparent text-rf-muted hover:text-rf-ink'
+ }`}
+ >
+ <Database className="w-3.5 h-3.5" />
+ <span>Catalog</span>
+ </button>
+ )}
         </div>
 
         {/* Body */}
         <div className="p-6 flex-1 overflow-y-auto">
           {savedSuccess && (
-            <div className="mb-4 p-3 bg-[#1e0f0f] border border-[#3d1616] rounded-xl text-red-200 text-xs flex items-center gap-2">
-              <Check className="w-4 h-4 text-[#dc2626]" />
+            <div className="mb-4 p-3 bg-rf-accent/10 border border-rf-accent/30 rounded-xl text-rf-accent/80 text-xs flex items-center gap-2">
+              <Check className="w-4 h-4 text-rf-accent" />
               <span>Settings saved! Reloading video library...</span>
             </div>
           )}
-
-          {/* TV display calibration (Fire TV only) */}
-          <TvDisplaySettings />
 
           {/* TAB: Target Folder */}
           {activeTab === 'folder' && (
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-neutral-300 mb-1.5 flex items-center gap-1.5">
-                  <Folder className="w-3.5 h-3.5 text-[#dc2626]" />
+                <label className="block text-xs font-bold text-rf-muted mb-1.5 flex items-center gap-1.5">
+                  <Folder className="w-3.5 h-3.5 text-rf-accent" />
                   Google Drive Target Folder ID:
                 </label>
                 <input
@@ -410,23 +472,23 @@ export default function SettingsModal() {
                   value={inputFolderId}
                   onChange={(e) => setInputFolderId(e.target.value)}
                   placeholder="1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z"
-                  className="w-full bg-[#0a0a0a] text-xs rounded-xl px-3.5 py-2.5 border border-[#222222] text-[#dc2626] font-mono focus:outline-none focus:border-[#dc2626]"
+                  className="w-full bg-rf-page text-xs rounded-xl px-3.5 py-2.5 border border-rf-line text-rf-accent font-mono focus:outline-none focus:border-rf-accent"
                 />
-                <p className="text-[11px] text-neutral-400 mt-1.5">
-                  Your folder link is pre-loaded: <span className="font-mono text-neutral-300">1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z</span>
+                <p className="text-[11px] text-rf-muted mt-1.5">
+                  Your folder link is pre-loaded: <span className="font-mono text-rf-muted">1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z</span>
                 </p>
               </div>
 
-              <div className="bg-[#141414] border border-[#222222] rounded-xl p-4 text-xs text-neutral-300 space-y-2">
-                <div className="font-bold text-white">{isMultiUser ? 'Shared library' : 'How to stream this folder:'}</div>
+              <div className="bg-rf-surface border border-rf-line rounded-xl p-4 text-xs text-rf-muted space-y-2">
+                <div className="font-bold text-rf-ink">{isMultiUser ? 'Shared library' : 'How to stream this folder:'}</div>
                 {isMultiUser ? (
-                  <div className="space-y-1.5 text-neutral-400 text-[11px]">
+                  <div className="space-y-1.5 text-rf-muted text-[11px]">
                     <div>• All invited users browse this owner-managed folder. Testers cannot change it.</div>
                     <div>• Subfolders and videos are discovered through the authenticated catalog; arbitrary Drive IDs are rejected.</div>
                     <div>• The owner’s Drive credential stays server-side and is never shared with browsers or the Android APK.</div>
                   </div>
                 ) : (
-                  <div className="space-y-1.5 text-neutral-400 text-[11px]">
+                  <div className="space-y-1.5 text-rf-muted text-[11px]">
                     <div>
                       • <strong>Shared folder ("Anyone with link can view"):</strong> Enter a free Google API Key in the <em>Public Folder (API Key)</em> tab. Zero login required!
                     </div>
@@ -439,7 +501,7 @@ export default function SettingsModal() {
 
               <button
                 onClick={handleSaveAll}
-                className="w-full py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-colors"
+                className="w-full py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold transition-colors"
               >
                 Save Folder Setting
               </button>
@@ -467,7 +529,7 @@ export default function SettingsModal() {
                   type="button"
                   onClick={isMultiUser ? handleLibraryReconnect : handleGoogleLogin}
                   disabled={!isMultiUser && !serverOAuthReady}
-                  className="mt-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 enabled:hover:bg-emerald-500 disabled:bg-neutral-800 disabled:text-neutral-500 text-white font-bold text-xs transition-colors shadow-md text-center"
+                  className="mt-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 enabled:hover:bg-emerald-500 disabled:bg-rf-raised disabled:text-rf-muted/80 text-rf-ink font-bold text-xs transition-colors shadow-md text-center"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
                   {isMultiUser ? 'Reconnect owner Google Drive' : (serverOAuthReady ? 'Connect with automatic renewal' : 'Save credentials below to enable')}
@@ -486,7 +548,7 @@ export default function SettingsModal() {
                   )}
                   {canReconnectLibrary && libraryAction === 'restore_or_reconnect' && (
                     <div className="mt-1.5">
-                      Restore the original <code className="text-neutral-200">TOKEN_ENCRYPTION_KEY</code> and <code className="text-neutral-200">DATA_DIR</code> first if possible. Reconnecting creates a new Drive grant and cannot decrypt the old credential.
+                      Restore the original <code className="text-rf-ink">TOKEN_ENCRYPTION_KEY</code> and <code className="text-rf-ink">DATA_DIR</code> first if possible. Reconnecting creates a new Drive grant and cannot decrypt the old credential.
                     </div>
                   )}
                 </div>
@@ -501,19 +563,19 @@ export default function SettingsModal() {
               {!isMultiUser && (
               <div className="space-y-3">
                 <div>
-                  <label className="block text-xs font-bold text-neutral-300 mb-1.5">
+                  <label className="block text-xs font-bold text-rf-muted mb-1.5">
                     Google OAuth Client ID:
                   </label>
                   <input
                     type="text"
-                    placeholder="1055156763404-iqfilae93iilp80uo35kepc68dnrrta9.apps.googleusercontent.com"
+                    placeholder="562111348778-fssj2h4jjsaujlc7u574aao1vghmo3dl.apps.googleusercontent.com"
                     value={inputClientId}
                     onChange={(e) => setInputClientId(e.target.value)}
-                    className="w-full bg-[#0a0a0a] text-xs rounded-xl px-3.5 py-2.5 border border-[#222222] text-neutral-200 font-mono focus:outline-none focus:border-[#dc2626]"
+                    className="w-full bg-rf-page text-xs rounded-xl px-3.5 py-2.5 border border-rf-line text-rf-ink font-mono focus:outline-none focus:border-rf-accent"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-neutral-300 mb-1.5">
+                  <label className="block text-xs font-bold text-rf-muted mb-1.5">
                     Or Paste OAuth Access Token Directly:
                   </label>
                   <textarea
@@ -521,11 +583,11 @@ export default function SettingsModal() {
                     placeholder="ya29.a0AfH6S..."
                     value={inputToken}
                     onChange={(e) => setInputToken(e.target.value)}
-                    className="w-full bg-[#0a0a0a] text-xs rounded-xl p-2.5 border border-[#222222] text-neutral-200 font-mono focus:outline-none focus:border-[#dc2626]"
+                    className="w-full bg-rf-page text-xs rounded-xl p-2.5 border border-rf-line text-rf-ink font-mono focus:outline-none focus:border-rf-accent"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-neutral-300 mb-1.5">
+                  <label className="block text-xs font-bold text-rf-muted mb-1.5">
                     Optional: Google OAuth Refresh Token (Headless 24/7):
                   </label>
                   <input
@@ -533,11 +595,11 @@ export default function SettingsModal() {
                     placeholder="1//04..."
                     value={inputRefreshToken}
                     onChange={(e) => setInputRefreshToken(e.target.value)}
-                    className="w-full bg-[#0a0a0a] text-xs rounded-xl px-3.5 py-2.5 border border-[#222222] text-neutral-200 font-mono focus:outline-none focus:border-[#dc2626]"
+                    className="w-full bg-rf-page text-xs rounded-xl px-3.5 py-2.5 border border-rf-line text-rf-ink font-mono focus:outline-none focus:border-rf-accent"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-neutral-300 mb-1.5">
+                  <label className="block text-xs font-bold text-rf-muted mb-1.5">
                     Google OAuth Client Secret (required for automatic renewal):
                   </label>
                   <input
@@ -545,12 +607,12 @@ export default function SettingsModal() {
                     placeholder="GOCSPX-..."
                     value={inputClientSecret}
                     onChange={(e) => setInputClientSecret(e.target.value)}
-                    className="w-full bg-[#0a0a0a] text-xs rounded-xl px-3.5 py-2.5 border border-[#222222] text-neutral-200 font-mono focus:outline-none focus:border-[#dc2626]"
+                    className="w-full bg-rf-page text-xs rounded-xl px-3.5 py-2.5 border border-rf-line text-rf-ink font-mono focus:outline-none focus:border-rf-accent"
                   />
                 </div>
                 <button
                   onClick={handleSaveAll}
-                  className="px-4 py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-colors"
+                  className="px-4 py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold transition-colors"
                 >
                   Save OAuth Settings
                 </button>
@@ -558,12 +620,12 @@ export default function SettingsModal() {
               )}
 
               {!isMultiUser && (
-              <div className="bg-[#141414] border border-[#222222] rounded-xl p-4 text-xs text-neutral-300 space-y-2">
-                <div className="font-bold text-white flex items-center gap-1.5">
-                  <Info className="w-4 h-4 text-[#dc2626]" />
+              <div className="bg-rf-surface border border-rf-line rounded-xl p-4 text-xs text-rf-muted space-y-2">
+                <div className="font-bold text-rf-ink flex items-center gap-1.5">
+                  <Info className="w-4 h-4 text-rf-accent" />
                   <span>Test User Note:</span>
                 </div>
-                <p className="text-neutral-400 text-[11px]">
+                <p className="text-rf-muted text-[11px]">
                   Ensure your Gmail address is added under <strong>Test Users</strong> in Google Cloud Console.
                 </p>
               </div>
@@ -574,12 +636,12 @@ export default function SettingsModal() {
           {/* TAB: API Key */}
           {activeTab === 'apikey' && (
             <div className="space-y-4">
-              <p className="text-xs text-neutral-300 leading-relaxed">
+              <p className="text-xs text-rf-muted leading-relaxed">
                 If your folder is set to <em>"Anyone with the link can view"</em> on Google Drive, enter an API Key to stream without logging in!
               </p>
 
               <div>
-                <label className="block text-xs font-bold text-neutral-300 mb-1.5">
+                <label className="block text-xs font-bold text-rf-muted mb-1.5">
                   Google API Key:
                 </label>
                 <input
@@ -587,7 +649,7 @@ export default function SettingsModal() {
                   placeholder="AIzaSyB..."
                   value={inputApiKey}
                   onChange={(e) => setInputApiKey(e.target.value)}
-                  className="w-full bg-[#0a0a0a] text-xs rounded-xl px-3.5 py-2.5 border border-[#222222] text-neutral-200 font-mono focus:outline-none focus:border-[#dc2626]"
+                  className="w-full bg-rf-page text-xs rounded-xl px-3.5 py-2.5 border border-rf-line text-rf-ink font-mono focus:outline-none focus:border-rf-accent"
                 />
               </div>
 
@@ -601,7 +663,7 @@ export default function SettingsModal() {
                     <button
                       type="button"
                       onClick={disconnectGoogleAccount}
-                      className="px-2.5 py-1 bg-red-950/60 border border-red-800/60 text-red-300 hover:text-white rounded-lg text-[11px] font-semibold whitespace-nowrap"
+                      className="px-2.5 py-1 bg-rf-accent/10 border border-rf-accent/40 text-rf-accent/80 hover:text-rf-ink rounded-lg text-[11px] font-semibold whitespace-nowrap"
                     >
                       Clear OAuth
                     </button>
@@ -611,7 +673,7 @@ export default function SettingsModal() {
 
               <button
                 onClick={handleSaveAll}
-                className="w-full py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-colors"
+                className="w-full py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold transition-colors"
               >
                 Save API Key
               </button>
@@ -621,21 +683,21 @@ export default function SettingsModal() {
           {/* TAB: Playback & Autoplay */}
           {activeTab === 'playback' && (
             <div className="space-y-4">
-              <div className="bg-[#141414] border border-[#222222] rounded-2xl p-4 flex items-center justify-between">
+              <div className="bg-rf-surface border border-rf-line rounded-2xl p-4 flex items-center justify-between">
                 <div>
-                  <div className="text-sm font-bold text-white flex items-center gap-2">
+                  <div className="text-sm font-bold text-rf-ink flex items-center gap-2">
                     <span>Autoplay Next Video</span>
                     <span
                       className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
                         autoPlayNext
-                          ? 'bg-red-950/80 text-[#dc2626] border border-[#521717]'
-                          : 'bg-[#222] text-neutral-400 border border-[#333]'
+                          ? 'bg-rf-accent/10 text-rf-accent border border-rf-accent/30'
+                          : 'bg-rf-surface text-rf-muted border border-rf-line'
                       }`}
                     >
                       {autoPlayNext ? 'ON' : 'OFF'}
                     </span>
                   </div>
-                  <p className="text-xs text-neutral-400 mt-1">
+                  <p className="text-xs text-rf-muted mt-1">
                     When a video ends, automatically play the next video in the folder playlist seamlessly without any popup message.
                   </p>
                 </div>
@@ -643,22 +705,22 @@ export default function SettingsModal() {
                   type="button"
                   onClick={toggleAutoPlayNext}
                   className={`w-11 h-6 flex items-center rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ml-4 ${
-                    autoPlayNext ? 'bg-[#dc2626]' : 'bg-[#333]'
+                    autoPlayNext ? 'bg-rf-accent/10' : 'bg-rf-raised'
                   }`}
                   title={`Toggle Autoplay: currently ${autoPlayNext ? 'ON' : 'OFF'}`}
                 >
                   <div
-                    className={`bg-white w-5 h-5 rounded-full transition-transform duration-200 shadow-md ${
+                    className={`bg-rf-ink w-5 h-5 rounded-full transition-transform duration-200 shadow-md ${
                       autoPlayNext ? 'translate-x-5' : 'translate-x-0'
                     }`}
                   />
                 </button>
               </div>
 
-              <div className="bg-[#101010] border border-[#1f1f1f] rounded-xl p-3.5 text-xs text-neutral-400 space-y-1.5">
-                <div className="text-neutral-300 font-semibold">Video Player Autoplay Features:</div>
+              <div className="bg-rf-surface border border-rf-line rounded-xl p-3.5 text-xs text-rf-muted space-y-1.5">
+                <div className="text-rf-muted font-semibold">Video Player Autoplay Features:</div>
                 <div>• In the video player: tap the <strong>Autoplay</strong> toggle in the bottom control bar or top header (Shift + A).</div>
-                <div>• Skip immediately to next video: click next button or press <kbd className="px-1.5 py-0.5 bg-[#222] border border-[#333] rounded text-neutral-200 font-mono text-[11px]">N</kbd>.</div>
+                <div>• Skip immediately to next video: click next button or press <kbd className="px-1.5 py-0.5 bg-rf-surface border border-rf-line rounded text-rf-ink font-mono text-[11px]">N</kbd>.</div>
               </div>
             </div>
           )}
@@ -666,49 +728,35 @@ export default function SettingsModal() {
           {/* TAB: Local Network */}
           {activeTab === 'network' && (
             <div className="space-y-3 text-xs">
-              <div className="bg-[#0a0a0a] p-4 rounded-xl border border-[#222222] space-y-2.5">
-                <div className="flex items-center justify-between text-neutral-300">
-                  <span className="text-neutral-400">Local Wi-Fi IP:</span>
-                  <span className="font-mono text-[#dc2626] font-bold">{networkInfo?.ip || 'Detecting...'}</span>
+              <div className="bg-rf-page p-4 rounded-xl border border-rf-line space-y-2.5">
+                <div className="flex items-center justify-between text-rf-muted">
+                  <span className="text-rf-muted">Local Wi-Fi IP:</span>
+                  <span className="font-mono text-rf-accent font-bold">{networkInfo?.ip || 'Detecting...'}</span>
                 </div>
-                <div className="flex items-center justify-between text-neutral-300">
-                  <span className="text-neutral-400">Streaming Server Port:</span>
-                  <span className="font-mono text-neutral-200">5000</span>
+                <div className="flex items-center justify-between text-rf-muted">
+                  <span className="text-rf-muted">Streaming Server Port:</span>
+                  <span className="font-mono text-rf-ink">5000</span>
                 </div>
-                <div className="flex items-center justify-between text-neutral-300">
-                  <span className="text-neutral-400">Client Web App Port:</span>
-                  <span className="font-mono text-neutral-200">{networkInfo?.clientPort || 5000}</span>
+                <div className="flex items-center justify-between text-rf-muted">
+                  <span className="text-rf-muted">Client Web App Port:</span>
+                  <span className="font-mono text-rf-ink">{networkInfo?.clientPort || 5000}</span>
                 </div>
-                <div className="flex items-center justify-between text-neutral-300">
-                  <span className="text-neutral-400">Target Folder ID:</span>
-                  <span className="font-mono text-[#dc2626]">{targetFolderId}</span>
+                <div className="flex items-center justify-between text-rf-muted">
+                  <span className="text-rf-muted">Target Folder ID:</span>
+                  <span className="font-mono text-rf-accent">{targetFolderId}</span>
                 </div>
-                <div className="pt-2.5 border-t border-[#1c1c1c] flex items-center justify-between">
+                <div className="pt-2.5 border-t border-rf-line flex items-center justify-between">
                   <div>
-                    <span className="text-white font-semibold block text-xs">errorrTube for Android</span>
-                    <span className="text-neutral-500 text-[11px]">Native app with hardware acceleration & QR pairing</span>
+                    <span className="text-rf-ink font-semibold block text-xs">errorrTube for Android</span>
+                    <span className="text-rf-muted/80 text-[11px]">Native app with hardware acceleration & QR pairing</span>
                   </div>
                   <a
                     href="/api/download-apk"
                     download="errorrTube.apk"
-                    className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
+                    className="px-3 py-1.5 rounded-lg bg-rf-accent hover:bg-rf-accent/85 text-rf-ink font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Download APK</span>
-                  </a>
-                </div>
-                <div className="pt-2.5 border-t border-[#1c1c1c] flex items-center justify-between">
-                  <div>
-                    <span className="text-white font-semibold block text-xs">errorrTube for Amazon Fire TV</span>
-                    <span className="text-neutral-500 text-[11px]">Dedicated 10-foot edition with D-pad remote navigation</span>
-                  </div>
-                  <a
-                    href="/api/download-fire-tv-apk"
-                    download="errorrTube-fire-tv.apk"
-                    className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <Tv className="w-3.5 h-3.5" />
-                    <span>Fire TV APK</span>
                   </a>
                 </div>
               </div>
@@ -718,12 +766,12 @@ export default function SettingsModal() {
           {/* TAB: Security & Admin */}
           {activeTab === 'security' && (
             <div className="space-y-4 text-xs">
-              <div className="bg-[#121212] border border-[#222] rounded-xl p-3.5 space-y-2">
-                <div className="text-white font-bold flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-[#dc2626]" />
+              <div className="bg-rf-surface border border-rf-line rounded-xl p-3.5 space-y-2">
+                <div className="text-rf-ink font-bold flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-rf-accent" />
                   <span>{isMultiUser ? 'Deployment Mode: Production Multi-User (errorrtube.in)' : 'Deployment Mode: Private Single-User Self-Hosted'}</span>
                 </div>
-                <p className="text-neutral-400 text-[11px] leading-relaxed">
+                <p className="text-rf-muted text-[11px] leading-relaxed">
                   {isMultiUser
                     ? 'errorrTube is deployed on https://errorrtube.in. Users sign in securely with Google accounts without needing LAN or pairing. Google Drive owner credentials remain isolated on the server.'
                     : 'errorrTube is configured for self-hosted streaming. Google Drive tokens and credentials stay securely stored on your local server filesystem and are never exposed in public URLs.'}
@@ -731,7 +779,7 @@ export default function SettingsModal() {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-neutral-300 mb-1.5">
+                <label className="block text-xs font-bold text-rf-muted mb-1.5">
                   Server Admin Token (Optional):
                 </label>
                 <input
@@ -739,16 +787,16 @@ export default function SettingsModal() {
                   placeholder="Set if ADMIN_TOKEN is active in server/.env"
                   value={inputAdminToken}
                   onChange={(e) => setInputAdminToken(e.target.value)}
-                  className="w-full bg-[#0a0a0a] text-xs rounded-xl px-3.5 py-2.5 border border-[#222222] text-neutral-200 font-mono focus:outline-none focus:border-[#dc2626]"
+                  className="w-full bg-rf-page text-xs rounded-xl px-3.5 py-2.5 border border-rf-line text-rf-ink font-mono focus:outline-none focus:border-rf-accent"
                 />
-                <p className="text-[11px] text-neutral-400 mt-1">
-                  Required only if you configured <code className="text-neutral-300">ADMIN_TOKEN</code> on your server to restrict settings modifications and session revocation.
+                <p className="text-[11px] text-rf-muted mt-1">
+                  Required only if you configured <code className="text-rf-muted">ADMIN_TOKEN</code> on your server to restrict settings modifications and session revocation.
                 </p>
               </div>
 
               <button
                 onClick={handleSaveAll}
-                className="w-full py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold transition-colors"
+                className="w-full py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold transition-colors"
               >
                 Save Security Settings
               </button>
@@ -758,26 +806,26 @@ export default function SettingsModal() {
           {/* TAB: Account */}
           {activeTab === 'account' && isMultiUser && (
             <div className="space-y-4 text-xs">
-              <div className="bg-[#141414] border border-[#222222] rounded-xl p-4 flex items-center gap-3">
+              <div className="bg-rf-surface border border-rf-line rounded-xl p-4 flex items-center gap-3">
                 {user?.picture ? (
-                  <img src={user.picture} alt="" className="w-12 h-12 rounded-full border border-red-500/40 object-cover" />
+                  <img src={user.picture} alt="" className="w-12 h-12 rounded-full border border-rf-accent/40 object-cover" />
                 ) : (
-                  <div className="w-12 h-12 rounded-full bg-red-950/60 border border-red-800/40 text-red-300 flex items-center justify-center text-lg font-black">
+                  <div className="w-12 h-12 rounded-full bg-rf-accent/10 border border-rf-accent/40 text-rf-accent/80 flex items-center justify-center text-lg font-black">
                     {(user?.name || user?.email || 'U')[0]?.toUpperCase()}
                   </div>
                 )}
                 <div className="min-w-0 flex-1">
-                  <div className="font-bold text-white truncate">{user?.name || user?.email}</div>
-                  <div className="text-neutral-400 font-mono truncate">{user?.email}</div>
+                  <div className="font-bold text-rf-ink truncate">{user?.name || user?.email}</div>
+                  <div className="text-rf-muted font-mono truncate">{user?.email}</div>
                   <div className="mt-1 flex items-center gap-2">
                     <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold uppercase ${
                       userRole === 'owner'
-                        ? 'bg-red-950/80 text-red-400 border border-red-800/40'
-                        : 'bg-neutral-800 text-neutral-300'
+                        ? 'bg-rf-accent/10 text-rf-accent border border-rf-accent/40'
+                        : 'bg-rf-raised text-rf-muted'
                     }`}>
                       {userRole || 'member'}
                     </span>
-                    <span className="text-[10px] text-neutral-500">
+                    <span className="text-[10px] text-rf-muted/80">
                       {libraryAvailable ? 'Shared library available' : `Library source: ${libraryStatusLabel.toLowerCase()}`}
                     </span>
                   </div>
@@ -793,66 +841,91 @@ export default function SettingsModal() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={async () => { await logout(); handleClose(); }}
-                  className="px-3 py-2 rounded-xl bg-red-950/40 hover:bg-red-950/80 border border-red-900/40 text-red-200 font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                  onClick={signOutThisDevice}
+                  className="px-3 py-2 rounded-xl bg-rf-accent/10 hover:bg-rf-accent/15 border border-rf-accent/40 text-rf-accent/80 font-semibold flex items-center justify-center gap-1.5 transition-colors"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span>Sign out of this device</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => revokeOtherDevices()}
-                  className="px-3 py-2 rounded-xl bg-[#1a1a1a] hover:bg-[#262626] border border-[#333] text-neutral-200 font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Sign out other sessions</span>
-                </button>
+                {showSignOutOthers && (
+                  <button
+                    type="button"
+                    onClick={() => revokeOtherDevices()}
+                    className="px-3 py-2 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-ink font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Sign out other sessions</span>
+                  </button>
+                )}
               </div>
 
               <div className="flex items-center justify-between pt-2">
                 <div>
-                  <h4 className="text-xs font-bold text-white">Your active sessions</h4>
-                  <p className="text-[11px] text-neutral-400">Each browser or app login is separate and revocable.</p>
+                  <h4 className="text-xs font-bold text-rf-ink">Your active sessions</h4>
+                  <p className="text-[11px] text-rf-muted">
+                    {isSessionAdmin
+                      ? 'Each browser or app login is separate and revocable.'
+                      : 'Only the library owner can revoke sessions. You can sign out of this device.'}
+                  </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => { setLoadingDevices(true); fetchDevices().finally(() => setLoadingDevices(false)); }}
-                  className="p-1.5 rounded-lg bg-[#1a1a1a] hover:bg-[#262626] text-neutral-400 hover:text-white"
+                  className="p-1.5 rounded-lg bg-rf-surface hover:bg-rf-raised text-rf-muted hover:text-rf-ink"
                   title="Refresh sessions"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingDevices ? 'animate-spin' : ''}`} />
                 </button>
               </div>
               <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
-                {activeSessions.length === 0 ? (
-                  <div className="p-4 text-center bg-[#0a0a0a] rounded-xl border border-[#222] text-neutral-500">
+                {!canSeeDeviceDetails ? (
+                  <div className="p-3 bg-rf-page rounded-xl border border-rf-line space-y-1.5">
+                    <div className="font-semibold text-rf-ink flex items-center gap-2">
+                      <Smartphone className="w-3.5 h-3.5 text-rf-muted" />
+                      {memberDeviceStatus.currentDevice}
+                    </div>
+                    <div className="text-[11px] text-rf-muted/80">
+                      {memberDeviceStatus.others}
+                    </div>
+                    <p className="text-[11px] text-rf-muted/80 leading-relaxed pt-1">
+                      Device details are visible to the library owner only.
+                    </p>
+                  </div>
+                ) : activeSessions.length === 0 ? (
+                  <div className="p-4 text-center bg-rf-page rounded-xl border border-rf-line text-rf-muted/80">
                     {loadingDevices ? 'Loading sessions…' : 'No active sessions found.'}
                   </div>
-                ) : activeSessions.map((session) => (
-                  <div key={session.id} className="p-3 bg-[#0a0a0a] rounded-xl border border-[#222] flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="font-semibold text-neutral-200 truncate flex items-center gap-2">
-                        {session.deviceType === 'android' ? 'Android App' : 'Web Browser'}
-                        {session.isCurrent && <span className="text-[10px] bg-emerald-950/80 text-emerald-400 border border-emerald-800/40 px-1.5 py-0.2 rounded font-bold">This device</span>}
+                ) : activeSessions.map((session) => {
+                  const rowAction = getSessionRowAction(userRole, session.isCurrent);
+                  return (
+                    <div key={session.id} className="p-3 bg-rf-page rounded-xl border border-rf-line flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-rf-ink truncate flex items-center gap-2">
+                          {session.deviceType === 'android' ? 'Android App' : 'Web Browser'}
+                          {session.isCurrent && <span className="text-[10px] bg-emerald-950/80 text-emerald-400 border border-emerald-800/40 px-1.5 py-0.2 rounded font-bold">This device</span>}
+                        </div>
+                        <div className="text-[11px] text-rf-muted/80 font-mono truncate">
+                          {session.ip || 'unknown IP'} · {session.lastSeenAt ? new Date(session.lastSeenAt).toLocaleString() : 'now'}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-neutral-500 font-mono truncate">
-                        {session.ip || 'unknown IP'} · {session.lastSeenAt ? new Date(session.lastSeenAt).toLocaleString() : 'now'}
-                      </div>
+                      {rowAction && (
+                        <button
+                          type="button"
+                          onClick={() => (rowAction === 'sign-out' ? signOutThisDevice() : revokeDevice(session.id))}
+                          className="px-2.5 py-1 rounded-lg bg-rf-accent/10 hover:bg-rf-accent/15 border border-rf-accent/40 text-rf-accent/80 text-[11px] font-semibold shrink-0"
+                          title={rowAction === 'sign-out' ? 'Sign out of this device' : 'Revoke this session'}
+                        >
+                          {getSessionRowLabel(rowAction)}
+                        </button>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => revokeDevice(session.id)}
-                      className="px-2.5 py-1 rounded-lg bg-red-950/40 hover:bg-red-950/80 border border-red-900/40 text-red-300 text-[11px] font-semibold shrink-0"
-                    >
-                      {session.isCurrent ? 'Sign out' : 'Revoke'}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {userRole === 'owner' && (
-                <div className="rounded-xl border border-[#2a2a2a] bg-[#0d0d0d] p-3 text-[11px] text-neutral-400 leading-relaxed">
-                  As the owner, you can create invitations and manage accounts in <strong className="text-neutral-200">Admin &amp; Invites</strong>. The shared library uses your Google Drive connection; testers never receive or control it.
+                <div className="rounded-xl border border-rf-line bg-rf-page p-3 text-[11px] text-rf-muted leading-relaxed">
+                  As the owner, you can create invitations and manage accounts in <strong className="text-rf-ink">Admin &amp; Invites</strong>. The shared library uses your Google Drive connection; testers never receive or control it.
                 </div>
               )}
             </div>
@@ -863,12 +936,14 @@ export default function SettingsModal() {
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                    <Smartphone className="w-3.5 h-3.5 text-[#dc2626]" />
+                  <h4 className="text-xs font-bold text-rf-ink flex items-center gap-1.5">
+                    <Smartphone className="w-3.5 h-3.5 text-rf-accent" />
                     Connected Devices & Sessions
                   </h4>
-                  <p className="text-[11px] text-neutral-400">
-                    Each device receives its own independently revocable session.
+                  <p className="text-[11px] text-rf-muted">
+                    {isSessionAdmin
+                      ? 'Each device receives its own independently revocable session.'
+                      : 'Only the library owner can revoke sessions. You can sign out of this device.'}
                   </p>
                 </div>
                 <button
@@ -877,27 +952,50 @@ export default function SettingsModal() {
                     setLoadingDevices(true);
                     fetchDevices().finally(() => setLoadingDevices(false));
                   }}
-                  className="p-1.5 rounded-lg bg-[#1a1a1a] hover:bg-[#262626] text-neutral-400 hover:text-white transition-colors"
+                  className="p-1.5 rounded-lg bg-rf-surface hover:bg-rf-raised text-rf-muted hover:text-rf-ink transition-colors"
                   title="Refresh device sessions"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingDevices ? 'animate-spin' : ''}`} />
                 </button>
               </div>
 
-              {activeSessions.length === 0 ? (
-                <div className="p-6 text-center bg-[#0a0a0a] rounded-xl border border-[#222222] text-neutral-500 text-xs">
+              {!canSeeDeviceDetails ? (
+                <div className="p-4 bg-rf-page rounded-xl border border-rf-line space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-rf-ink">
+                    <Smartphone className="w-3.5 h-3.5 text-rf-muted" />
+                    {memberDeviceStatus.currentDevice}
+                  </div>
+                  <div className="text-[11px] text-rf-muted/80">
+                    {memberDeviceStatus.others}
+                  </div>
+                  <p className="text-[11px] text-rf-muted/80 leading-relaxed">
+                    Device names, types, addresses, and activity times are visible to the library owner only.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={signOutThisDevice}
+                    className="px-2.5 py-1 rounded-lg bg-rf-accent/10 hover:bg-rf-accent/15 border border-rf-accent/40 text-rf-accent/80 text-[11px] font-semibold flex items-center gap-1"
+                  >
+                    <LogOut className="w-3 h-3" />
+                    <span>Sign out of this device</span>
+                  </button>
+                </div>
+              ) : activeSessions.length === 0 ? (
+                <div className="p-6 text-center bg-rf-page rounded-xl border border-rf-line text-rf-muted/80 text-xs">
                   {loadingDevices ? 'Loading active sessions...' : 'No other devices currently connected.'}
                 </div>
               ) : (
                 <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
-                  {activeSessions.map((session) => (
+                  {activeSessions.map((session) => {
+                    const rowAction = getSessionRowAction(userRole, session.isCurrent);
+                    return (
                     <div
                       key={session.id}
-                      className="p-3 bg-[#0a0a0a] rounded-xl border border-[#222222] flex items-center justify-between gap-3 text-xs"
+                      className="p-3 bg-rf-page rounded-xl border border-rf-line flex items-center justify-between gap-3 text-xs"
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
-                          <span className="font-semibold text-neutral-200 truncate max-w-[200px]">
+                          <span className="font-semibold text-rf-ink truncate max-w-[200px]">
                             {session.deviceType === 'android' ? 'Android App' :
                               session.userAgent ? (
                                 session.userAgent.includes('errorrTubeAndroid') ? 'Android App' :
@@ -913,24 +1011,27 @@ export default function SettingsModal() {
                             </span>
                           )}
                         </div>
-                        <div className="text-[11px] text-neutral-500 mt-0.5 flex items-center gap-2 font-mono">
+                        <div className="text-[11px] text-rf-muted/80 mt-0.5 flex items-center gap-2 font-mono">
                           <span>IP: {session.ip || 'Unknown'}</span>
                           <span>•</span>
                           <span>Active: {session.lastSeenAt ? new Date(session.lastSeenAt).toLocaleDateString() : 'Now'}</span>
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => revokeDevice(session.id)}
-                        className="px-2.5 py-1 rounded-lg bg-red-950/40 hover:bg-red-950/80 border border-red-900/40 text-red-300 text-xs font-semibold transition-colors shrink-0 flex items-center gap-1"
-                        title={session.isCurrent ? 'Log out this device' : 'Revoke device session'}
-                      >
-                        <Trash2 className="w-3 h-3 text-red-400" />
-                        <span>{session.isCurrent ? 'Sign Out' : 'Revoke'}</span>
-                      </button>
+                      {rowAction && (
+                        <button
+                          type="button"
+                          onClick={() => (rowAction === 'sign-out' ? signOutThisDevice() : revokeDevice(session.id))}
+                          className="px-2.5 py-1 rounded-lg bg-rf-accent/10 hover:bg-rf-accent/15 border border-rf-accent/40 text-rf-accent/80 text-xs font-semibold transition-colors shrink-0 flex items-center gap-1"
+                          title={rowAction === 'sign-out' ? 'Sign out of this device' : 'Revoke device session'}
+                        >
+                          <Trash2 className="w-3 h-3 text-rf-accent" />
+                          <span>{getSessionRowLabel(rowAction)}</span>
+                        </button>
+                      )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -940,22 +1041,22 @@ export default function SettingsModal() {
           {activeTab === 'admin' && (
             <div className="space-y-5 text-xs max-h-[460px] overflow-y-auto pr-1">
               {/* Generate Invite Section */}
-              <div className="bg-[#141414] border border-[#222222] rounded-xl p-4 space-y-3">
+              <div className="bg-rf-surface border border-rf-line rounded-xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
-                  <div className="font-bold text-white flex items-center gap-1.5">
-                    <Key className="w-3.5 h-3.5 text-[#dc2626]" />
+                  <div className="font-bold text-rf-ink flex items-center gap-1.5">
+                    <Key className="w-3.5 h-3.5 text-rf-accent" />
                     <span>Create User Invite</span>
                   </div>
-                  <span className="text-[10px] text-neutral-400 bg-[#1e1e1e] px-2 py-0.5 rounded">
+                  <span className="text-[10px] text-rf-muted bg-rf-surface px-2 py-0.5 rounded">
                     Invite-Only Mode
                   </span>
                 </div>
-                <p className="text-[11px] text-neutral-400 leading-relaxed">
+                <p className="text-[11px] text-rf-muted leading-relaxed">
                   Create invitation links for testers. The tester opens the link, signs in with their own Google account, and gains access to the owner-managed shared library. Invitations are validated and consumed on the server.
                 </p>
 
                 <div className="grid grid-cols-2 gap-2">
-                  <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
+                  <label className="flex flex-col gap-1 text-[11px] text-rf-muted">
                     Max uses
                     <input
                       type="number"
@@ -963,10 +1064,10 @@ export default function SettingsModal() {
                       max="10000"
                       value={newInviteMaxUses}
                       onChange={(e) => setNewInviteMaxUses(Math.max(1, parseInt(e.target.value) || 1))}
-                      className="bg-[#0a0a0a] border border-[#222] rounded-lg px-2.5 py-1.5 text-white font-bold focus:outline-none focus:border-red-500/60"
+                      className="bg-rf-page border border-rf-line rounded-lg px-2.5 py-1.5 text-rf-ink font-bold focus:outline-none focus:border-rf-accent"
                     />
                   </label>
-                  <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
+                  <label className="flex flex-col gap-1 text-[11px] text-rf-muted">
                     Expires in (hours)
                     <input
                       type="number"
@@ -974,23 +1075,23 @@ export default function SettingsModal() {
                       max="2160"
                       value={newInviteExpiryHours}
                       onChange={(e) => setNewInviteExpiryHours(Math.max(1, parseInt(e.target.value) || 168))}
-                      className="bg-[#0a0a0a] border border-[#222] rounded-lg px-2.5 py-1.5 text-white font-bold focus:outline-none focus:border-red-500/60"
+                      className="bg-rf-page border border-rf-line rounded-lg px-2.5 py-1.5 text-rf-ink font-bold focus:outline-none focus:border-rf-accent"
                     />
                   </label>
                 </div>
 
-                <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
+                <label className="flex flex-col gap-1 text-[11px] text-rf-muted">
                   Restrict to email (optional)
                   <input
                     type="email"
                     value={newInviteEmail}
                     onChange={(e) => setNewInviteEmail(e.target.value)}
                     placeholder="tester@gmail.com"
-                    className="bg-[#0a0a0a] border border-[#222] rounded-lg px-2.5 py-1.5 text-white placeholder-neutral-600 focus:outline-none focus:border-red-500/60"
+                    className="bg-rf-page border border-rf-line rounded-lg px-2.5 py-1.5 text-rf-ink placeholder-rf-muted/60 focus:outline-none focus:border-rf-accent"
                   />
                 </label>
 
-                <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
+                <label className="flex flex-col gap-1 text-[11px] text-rf-muted">
                   Note (optional)
                   <input
                     type="text"
@@ -998,7 +1099,7 @@ export default function SettingsModal() {
                     value={newInviteNote}
                     onChange={(e) => setNewInviteNote(e.target.value)}
                     placeholder="e.g. Family tester"
-                    className="bg-[#0a0a0a] border border-[#222] rounded-lg px-2.5 py-1.5 text-white placeholder-neutral-600 focus:outline-none focus:border-red-500/60"
+                    className="bg-rf-page border border-rf-line rounded-lg px-2.5 py-1.5 text-rf-ink placeholder-rf-muted/60 focus:outline-none focus:border-rf-accent"
                   />
                 </label>
 
@@ -1018,21 +1119,21 @@ export default function SettingsModal() {
                       setNewInviteNote('');
                     }
                   }}
-                  className="w-full py-2 px-3 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white font-bold transition-colors flex items-center justify-center gap-1.5"
+                  className="w-full py-2 px-3 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink font-bold transition-colors flex items-center justify-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Create invitation</span>
                 </button>
 
                 {createdInviteUrl && (
-                  <div className="p-2.5 bg-[#0a0a0a] rounded-xl border border-red-900/50 flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] text-red-300 truncate">
+                  <div className="p-2.5 bg-rf-page rounded-xl border border-rf-accent/40 flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-rf-accent/80 truncate">
                       {createdInviteUrl}
                     </span>
                     <button
                       type="button"
                       onClick={() => copyText(createdInviteUrl, 'Invite link')}
-                      className="px-2 py-1 rounded bg-[#1e1e1e] hover:bg-[#2a2a2a] text-neutral-200 text-[11px] font-semibold shrink-0 flex items-center gap-1"
+                      className="px-2 py-1 rounded bg-rf-surface hover:bg-rf-raised text-rf-ink text-[11px] font-semibold shrink-0 flex items-center gap-1"
                     >
                       {copiedCode === 'Invite link' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                       <span>{copiedCode === 'Invite link' ? 'Copied' : 'Copy'}</span>
@@ -1041,20 +1142,20 @@ export default function SettingsModal() {
                 )}
 
                 {/* Invites List */}
-                <div className="space-y-1.5 pt-2 border-t border-[#222]">
-                  <div className="font-semibold text-neutral-300 text-[11px] flex items-center justify-between">
+                <div className="space-y-1.5 pt-2 border-t border-rf-line">
+                  <div className="font-semibold text-rf-muted text-[11px] flex items-center justify-between">
                     <span>Invitations ({invites.length})</span>
                     <button
                       type="button"
                       onClick={fetchInvites}
-                      className="text-neutral-500 hover:text-white"
+                      className="text-rf-muted/80 hover:text-rf-ink"
                       title="Refresh invites"
                     >
                       <RefreshCw className="w-3 h-3" />
                     </button>
                   </div>
                   {invites.length === 0 ? (
-                    <div className="text-[11px] text-neutral-500 py-1">No invitations yet</div>
+                    <div className="text-[11px] text-rf-muted/80 py-1">No invitations yet</div>
                   ) : (
                     invites.map((inv) => {
                       const meta = inviteStatusMeta(inv);
@@ -1062,18 +1163,18 @@ export default function SettingsModal() {
                       const used = inv.status === 'used' || inv.isExhausted;
                       const revoked = inv.status === 'revoked' || inv.revoked;
                       return (
-                        <div key={inv.code} className="p-2.5 bg-[#0a0a0a] rounded-lg border border-[#1f1f1f] space-y-1.5">
+                        <div key={inv.code} className="p-2.5 bg-rf-page rounded-lg border border-rf-line space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold border ${meta.cls}`}>{meta.label}</span>
-                              <span className="font-mono text-neutral-300 truncate">…{String(inv.code).slice(-10)}</span>
+                              <span className="font-mono text-rf-muted truncate">…{String(inv.code).slice(-10)}</span>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                               {!revoked && !expired && !used && (
                                 <button
                                   type="button"
                                   onClick={() => copyInviteLink(inv)}
-                                  className="text-neutral-300 hover:text-white p-1"
+                                  className="text-rf-muted hover:text-rf-ink p-1"
                                   title="Copy invitation link"
                                 >
                                   <Copy className="w-3 h-3" />
@@ -1083,7 +1184,7 @@ export default function SettingsModal() {
                                 <button
                                   type="button"
                                   onClick={() => revokeInvite(inv.code)}
-                                  className="text-red-400 hover:text-red-300 p-1"
+                                  className="text-rf-accent hover:text-rf-accent p-1"
                                   title="Revoke invitation"
                                 >
                                   <Trash2 className="w-3 h-3" />
@@ -1091,7 +1192,7 @@ export default function SettingsModal() {
                               )}
                             </div>
                           </div>
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-neutral-500">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-rf-muted/80">
                             <span className="inline-flex items-center gap-1">
                               <Users className="w-3 h-3" /> {inv.usesCount ?? 0}/{inv.maxUses} uses
                             </span>
@@ -1113,16 +1214,16 @@ export default function SettingsModal() {
               </div>
 
               {/* Registered Accounts Section */}
-              <div className="bg-[#141414] border border-[#222222] rounded-xl p-4 space-y-3">
+              <div className="bg-rf-surface border border-rf-line rounded-xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
-                  <div className="font-bold text-white flex items-center gap-1.5">
-                    <Users className="w-3.5 h-3.5 text-[#dc2626]" />
+                  <div className="font-bold text-rf-ink flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-rf-accent" />
                     <span>Registered Accounts ({accounts.length})</span>
                   </div>
                   <button
                     type="button"
                     onClick={fetchAccounts}
-                    className="p-1 rounded bg-[#1e1e1e] hover:bg-[#2a2a2a] text-neutral-400 hover:text-white transition-colors"
+                    className="p-1 rounded bg-rf-surface hover:bg-rf-raised text-rf-muted hover:text-rf-ink transition-colors"
                     title="Refresh accounts"
                   >
                     <RefreshCw className={`w-3 h-3 ${loadingAdmin ? 'animate-spin' : ''}`} />
@@ -1136,16 +1237,16 @@ export default function SettingsModal() {
                     return (
                       <div
                         key={acc.id}
-                        className="p-3 bg-[#0a0a0a] rounded-xl border border-[#222] space-y-2"
+                        className="p-3 bg-rf-page rounded-xl border border-rf-line space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="font-bold text-neutral-200 truncate flex items-center gap-2">
+                            <div className="font-bold text-rf-ink truncate flex items-center gap-2">
                               <span>{acc.name || acc.email}</span>
                               <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold uppercase ${
                                 acc.role === 'owner'
-                                  ? 'bg-red-950/80 text-red-400 border border-red-800/40'
-                                  : 'bg-neutral-800 text-neutral-300'
+                                  ? 'bg-rf-accent/10 text-rf-accent border border-rf-accent/40'
+                                  : 'bg-rf-raised text-rf-muted'
                               }`}>
                                 {acc.role}
                               </span>
@@ -1157,13 +1258,13 @@ export default function SettingsModal() {
                                 {acc.status}
                               </span>
                             </div>
-                            <div className="text-[11px] text-neutral-500 font-mono truncate">
-                              {acc.email} • {acc.activeSessionsCount || 0} active device(s)
+                            <div className="text-[11px] text-rf-muted/80 font-mono truncate">
+                              {acc.email} • {acc.sessionCount || 0} active device(s)
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 pt-1 border-t border-[#1a1a1a]">
+                        <div className="flex items-center gap-2 pt-1 border-t border-rf-line">
                           {!isSelf && (
                             <button
                               type="button"
@@ -1180,25 +1281,75 @@ export default function SettingsModal() {
                           <button
                             type="button"
                             onClick={() => revokeAccountSessions(acc.id)}
-                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[#1a1a1a] hover:bg-[#262626] text-neutral-300 border border-[#333] transition-colors"
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-rf-surface hover:bg-rf-raised text-rf-muted border border-rf-line transition-colors"
                           >
                             Revoke All Sessions
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleAccountSessions(acc.id)}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-rf-surface hover:bg-rf-raised text-rf-muted border border-rf-line transition-colors"
+                            aria-expanded={Boolean(openAccountSessions[acc.id])}
+                            disabled={loadingAccountSessions === acc.id}
+                          >
+                            {loadingAccountSessions === acc.id
+                              ? 'Loading…'
+                              : openAccountSessions[acc.id] ? 'Hide devices' : 'View devices'}
+                          </button>
                         </div>
+
+                        {/* Administrator-only device detail for this managed account. */}
+                        {openAccountSessions[acc.id] && (
+                          <div className="space-y-1.5">
+                            {openAccountSessions[acc.id].length === 0 ? (
+                              <div className="text-[11px] text-rf-muted/80 px-1">No active sessions.</div>
+                            ) : openAccountSessions[acc.id].map((session) => (
+                              <div
+                                key={session.id}
+                                className="p-2 rounded-lg bg-rf-page border border-rf-line text-[11px] text-rf-muted space-y-0.5"
+                              >
+                                <div className="font-semibold text-rf-ink truncate" title={session.deviceName}>
+                                  {session.deviceName || 'Unknown device'}
+                                  {session.isCurrent && (
+                                    <span className="ml-2 text-[10px] bg-emerald-950/80 text-emerald-400 border border-emerald-800/40 px-1.5 py-0.2 rounded font-bold uppercase">
+                                      this device
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="font-mono truncate">
+                                  type: {session.deviceType || 'unknown'} · IP: {session.ip || 'unknown'}
+                                </div>
+                                <div className="font-mono truncate">
+                                  signed in: {session.createdAt ? new Date(session.createdAt).toLocaleString() : 'unknown'}
+                                  {' · '}last seen: {session.lastSeenAt ? new Date(session.lastSeenAt).toLocaleString() : 'unknown'}
+                                </div>
+                                <div className="font-mono truncate">
+                                  expires: {session.expiresAt ? new Date(session.expiresAt).toLocaleString() : 'never'}
+                                  {' · '}device id: {session.deviceId || 'unknown'}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
                 </div>
               </div>
             </div>
-          )}
-        </div>
+ )}
 
-        {/* Footer */}
-        <div className="p-4 bg-[#0a0a0a] border-t border-[#1f1f1f] flex justify-end">
+ {/* TAB: Catalog (owner only) */}
+ {activeTab === 'catalog' && (!isMultiUser || userRole === 'owner') && (
+ <CatalogAdminPanel />
+ )}
+ </div>
+
+ {/* Footer */}
+        <div className="p-4 bg-rf-page border-t border-rf-line flex justify-end">
           <button
             onClick={() => setIsSettingsModalOpen(false)}
-            className="px-5 py-2 rounded-xl bg-[#1c1c1c] hover:bg-[#262626] text-neutral-200 text-xs font-semibold transition-colors"
+            className="px-5 py-2 rounded-xl bg-rf-surface hover:bg-rf-raised text-rf-ink text-xs font-semibold transition-colors"
           >
             Close
           </button>

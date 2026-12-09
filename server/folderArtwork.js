@@ -6,6 +6,23 @@ const artworkCache = storage.loadFolderArtwork ? storage.loadFolderArtwork() : {
 const cachedArtworkUrl = (entry) => (typeof entry === 'string' ? entry : entry?.url);
 const usedArtworkUrls = new Set(Object.values(artworkCache).map(cachedArtworkUrl).filter(Boolean));
 const inFlightSearches = new Map();
+const ALLOWED_ARTWORK_HOSTS = [
+  'tvmaze.com', 'kitsu.io', 'mzstatic.com', 'wikimedia.org', 'unsplash.com',
+  'uhdpaper.com', 'wallpaperaccess.com', 'wallpapercave.com', 'alphacoders.com',
+  'sonyliv.com', 'amazon.com', 'wixmp.com'
+];
+
+function isAllowedArtworkUrl(value) {
+  if (typeof value !== 'string' || !value) return false;
+  try {
+    const url = new URL(value);
+    const hostname = url.hostname.toLowerCase();
+    return url.protocol === 'https:' && (!url.port || url.port === '443') && !url.username && !url.password &&
+      ALLOWED_ARTWORK_HOSTS.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
 
 let saveDebounceTimer = null;
 function persistArtworkCache() {
@@ -119,7 +136,7 @@ const CURATED_ENTERTAINMENT_MAP = {
  * Fast accessibility check: sends a lightweight HEAD request to verify the image is reachable.
  */
 async function isImageAccessible(url) {
-  if (!url || typeof url !== 'string' || !url.startsWith('http')) return false;
+  if (!isAllowedArtworkUrl(url)) return false;
 
   // Skip known hotlink-blocking or non-image domains
   const blockedDomains = ['besthdwallpaper.com', 'facebook.com', 'twitter.com', 'instagram.com', 'tiktok.com'];
@@ -134,7 +151,8 @@ async function isImageAccessible(url) {
         'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
       },
       timeout: 3500,
-      validateStatus: (status) => status >= 200 && status < 400
+      maxRedirects: 0,
+      validateStatus: (status) => status >= 200 && status < 300
     });
 
     const contentType = (res.headers['content-type'] || '').toLowerCase();
@@ -474,7 +492,7 @@ async function fetchInternetFolderArtwork(folderName) {
   // 6. Strictly Filtered Wikimedia Commons Entertainment Artwork
   try {
     const commonsArtwork = await fetchCommonsFolderArtwork(cleanQuery);
-    if (commonsArtwork && !usedArtworkUrls.has(commonsArtwork.url) && !isContaminatedCommonsUrl(commonsArtwork.url)) {
+    if (commonsArtwork && isAllowedArtworkUrl(commonsArtwork.url) && !usedArtworkUrls.has(commonsArtwork.url) && !isContaminatedCommonsUrl(commonsArtwork.url)) {
       return commonsArtwork;
     }
   } catch {}
@@ -486,13 +504,14 @@ async function fetchInternetFolderArtwork(folderName) {
  * Resolves artwork for a folder (or entertainment item) with local caching & concurrency lock.
  */
 async function getOrFetchFolderArtwork(folderName) {
-  if (!folderName) return null;
-  const key = folderName.trim().toLowerCase();
+  if (typeof folderName !== 'string' || !folderName.trim()) return null;
+  const normalizedName = folderName.trim().slice(0, 200);
+  const key = normalizedName.toLowerCase();
 
   // Return cached result if already assigned and not contaminated
   if (artworkCache[key]) {
     const url = cachedArtworkUrl(artworkCache[key]);
-    if (url && !isContaminatedCommonsUrl(url)) {
+    if (isAllowedArtworkUrl(url) && !isContaminatedCommonsUrl(url)) {
       return url;
     }
     delete artworkCache[key];
@@ -506,7 +525,7 @@ async function getOrFetchFolderArtwork(folderName) {
 
   const searchPromise = (async () => {
     try {
-      const foundArtwork = await fetchInternetFolderArtwork(folderName);
+      const foundArtwork = await fetchInternetFolderArtwork(normalizedName);
       const foundUrl = typeof foundArtwork === 'string' ? foundArtwork : foundArtwork?.url;
       if (foundUrl) {
         artworkCache[key] = foundArtwork;
@@ -543,10 +562,10 @@ function getFolderArtworkAttribution(folderName) {
  * Handles HTTP image streaming with streaming proxy, caching & headers.
  */
 async function handleArtworkImageStream(req, res) {
-  const folderName = req.query.name;
-  let targetUrl = req.query.url;
+  const folderName = typeof req.query.name === 'string' ? req.query.name.slice(0, 200) : '';
+  let targetUrl = null;
 
-  if (!targetUrl && folderName) {
+  if (folderName) {
     targetUrl = await getOrFetchFolderArtwork(folderName);
   }
 
@@ -557,6 +576,7 @@ async function handleArtworkImageStream(req, res) {
   }
 
   try {
+    if (!isAllowedArtworkUrl(targetUrl)) throw new Error('Artwork URL is not an approved HTTPS image host');
     const origin = new URL(targetUrl).origin;
     const streamRes = await axios.get(targetUrl, {
       responseType: 'stream',
@@ -565,7 +585,8 @@ async function handleArtworkImageStream(req, res) {
         'Referer': origin,
         'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
       },
-      timeout: 8000
+      timeout: 8000,
+      maxRedirects: 0
     });
 
     res.setHeader('Content-Type', streamRes.headers['content-type'] || 'image/jpeg');

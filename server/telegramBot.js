@@ -2,6 +2,23 @@ const https = require('https');
 const storage = require('./storage');
 const processLock = require('./processLock');
 
+function sanitizeError(msg, botToken) {
+  if (!msg) return '';
+  let str = String(msg);
+  if (botToken) str = str.replaceAll(botToken, '[REDACTED]');
+  return str.replace(/\b\d+:[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]');
+}
+
+function isRecoverableApiError(response) {
+  if (!response) return true;
+  const code = response.error_code;
+  const desc = String(response.description || response.error || '').toLowerCase();
+  if (code === 401 || code === 404 || desc.includes('unauthorized') || desc.includes('not found') || desc.includes('token invalid')) {
+    return false;
+  }
+  return true;
+}
+
 class TelegramBotEngine {
   constructor({ storageAdapter = storage, logger = console, lockManager = processLock } = {}) {
     this.storage = storageAdapter;
@@ -25,6 +42,10 @@ class TelegramBotEngine {
     this.lastApiError = null;
     this.lastConflictTime = null;
     this.conflictCount = 0;
+    this.ownsLock = false;
+    this.lastStatusReason = null;
+    this.lastSuccessfulPollAt = null;
+    this._lastStartRecoverable = false;
   }
 
   init({ botToken, adminChatId, getLocalIp, getPort, getActiveCloudflareUrl, getPublicOrigin, isOpenRegistration, isMultiUser, createPairingToken, revokeTelegramChat, revokeTelegramPairingTokens, getDeviceCount } = {}) {
@@ -109,6 +130,27 @@ class TelegramBotEngine {
     this._saveTimer.unref?.();
   }
 
+  _acquireLock() {
+    if (this.ownsLock) {
+      return { acquired: true, pid: process.pid };
+    }
+    const res = this.lockManager?.acquirePollerLock?.() || { acquired: false, reason: 'no_lock_manager' };
+    if (res && res.acquired) {
+      this.ownsLock = true;
+    }
+    return res;
+  }
+
+  _releaseLock() {
+    if (!this.ownsLock) return;
+    this.ownsLock = false;
+    try {
+      this.lockManager?.releasePollerLock?.();
+    } catch (err) {
+      this.logger.warn('[TelegramBot] Could not release poller lock:', err.message);
+    }
+  }
+
   callApi(method, payload = {}, { signal } = {}) {
     if (!this.botToken) return Promise.resolve({ ok: false, error: 'Telegram bot is not configured' });
     return new Promise((resolve) => {
@@ -127,11 +169,13 @@ class TelegramBotEngine {
         res.on('end', () => {
           try {
             const parsed = JSON.parse(body);
-            if (typeof parsed.description === 'string') parsed.description = parsed.description.replaceAll(this.botToken, '[REDACTED]');
+            if (typeof parsed.description === 'string') {
+              parsed.description = sanitizeError(parsed.description, this.botToken);
+            }
             if (parsed.ok) {
               this.lastApiError = null;
             } else {
-              this.lastApiError = parsed.description || parsed.error || `HTTP ${res.statusCode}`;
+              this.lastApiError = sanitizeError(parsed.description || parsed.error || `HTTP ${res.statusCode}`, this.botToken);
             }
             resolve(parsed);
           } catch {
@@ -146,7 +190,7 @@ class TelegramBotEngine {
         req.destroy(new Error('Telegram request timed out'));
       });
       req.on('error', err => {
-        const sanitizedMsg = err.name === 'AbortError' ? 'Request cancelled' : err.message.replaceAll(this.botToken, '[REDACTED]');
+        const sanitizedMsg = err.name === 'AbortError' ? 'Request cancelled' : sanitizeError(err.message, this.botToken);
         if (err.name !== 'AbortError') {
           this.lastApiError = sanitizedMsg;
         }
@@ -156,11 +200,34 @@ class TelegramBotEngine {
     });
   }
 
-  async start() {
+  async start(options = {}) {
     if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(this.botToken)) return false;
     if (this.isPolling) return true;
     if (this.startPromise) return this.startPromise;
-    this.startPromise = this.startOnce();
+
+    const maxAttempts = Number.isFinite(options.maxAttempts) && options.maxAttempts > 0 ? options.maxAttempts : 3;
+    const initialDelay = Number.isFinite(options.initialDelayMs) && options.initialDelayMs >= 0 ? options.initialDelayMs : 1000;
+    const maxDelay = Number.isFinite(options.maxDelayMs) && options.maxDelayMs >= initialDelay ? options.maxDelayMs : 5000;
+    const factor = Number.isFinite(options.backoffFactor) && options.backoffFactor >= 1 ? options.backoffFactor : 2;
+
+    this.startPromise = (async () => {
+      let currentDelay = initialDelay;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const started = await this.startOnce();
+        if (started) return true;
+        if (this.isPolling) return true;
+
+        if (!this._lastStartRecoverable || attempt >= maxAttempts) {
+          break;
+        }
+
+        this.logger.warn(`[TelegramBot] Startup attempt ${attempt}/${maxAttempts} failed (${this.lastApiError || 'recoverable error'}). Retrying in ${currentDelay}ms...`);
+        await this.sleep(currentDelay);
+        currentDelay = Math.min(maxDelay, Math.round(currentDelay * factor));
+      }
+      return false;
+    })();
+
     try {
       return await this.startPromise;
     } finally {
@@ -169,43 +236,95 @@ class TelegramBotEngine {
   }
 
   async startOnce() {
+    if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(this.botToken)) {
+      this.lastStatusReason = 'token_invalid';
+      this.lastApiError = 'TELEGRAM_BOT_TOKEN format is invalid';
+      this._lastStartRecoverable = false;
+      return false;
+    }
+
+    if (this.isPolling) {
+      this._lastStartRecoverable = false;
+      return true;
+    }
+
     // Acquire cooperative poller lock
-    const pollerLock = this.lockManager.acquirePollerLock();
-    if (!pollerLock.acquired) {
-      this.logger.warn(`[TelegramBot] Another errorrTube process (PID ${pollerLock.existingPid}) holds the polling lock. Skipping duplicate listener in PID ${process.pid}.`);
+    const pollerLock = this._acquireLock();
+    if (!pollerLock || !pollerLock.acquired) {
+      this.lastConflictTime = Date.now();
+      this.lastStatusReason = 'another_process_polling';
+      const existingPid = pollerLock?.existingPid || 'unknown';
+      this.lastApiError = `Another errorrTube process (PID ${existingPid}) holds the polling lock`;
+      this.logger.warn(`[TelegramBot] Another errorrTube process (PID ${existingPid}) holds the polling lock. Skipping duplicate listener in PID ${process.pid}.`);
+      this._lastStartRecoverable = false;
       return false;
     }
 
-    const webhook = await this.callApi('getWebhookInfo');
-    if (!webhook.ok) {
-      this.logger.error(`[TelegramBot] Could not check webhook configuration (${webhook.description || webhook.error || 'API error'}).`);
-      return false;
-    }
-    if (webhook.result?.url) {
-      this.logger.error('[TelegramBot] A Telegram webhook is configured; long polling cannot run simultaneously. Remove the webhook with deleteWebhook or switch this app to webhook mode.');
-      return false;
-    }
+    try {
+      const webhook = await this.callApi('getWebhookInfo');
+      if (!webhook.ok) {
+        const err = webhook.description || webhook.error || 'API error';
+        this.logger.error(`[TelegramBot] Could not check webhook configuration (${err}).`);
+        this.lastStatusReason = 'webhook_check_failed';
+        this.lastApiError = `Could not check webhook configuration: ${err}`;
+        this._lastStartRecoverable = isRecoverableApiError(webhook);
+        return false;
+      }
+      if (webhook.result?.url) {
+        this.logger.error('[TelegramBot] A Telegram webhook is configured; long polling cannot run simultaneously. Remove the webhook with deleteWebhook or switch this app to webhook mode.');
+        this.lastStatusReason = 'webhook_configured';
+        this.lastApiError = 'A Telegram webhook is configured; long polling cannot run simultaneously.';
+        this._lastStartRecoverable = false;
+        return false;
+      }
 
-    const me = await this.callApi('getMe');
-    if (!me.ok || !me.result) {
-      this.logger.error(`[TelegramBot] Bot authentication failed (${me.description || me.error || 'API error'}). Verify TELEGRAM_BOT_TOKEN in Telegram BotFather settings.`);
+      const me = await this.callApi('getMe');
+      if (!me.ok || !me.result) {
+        const err = me.description || me.error || 'API error';
+        this.logger.error(`[TelegramBot] Bot authentication failed (${err}). Verify TELEGRAM_BOT_TOKEN in Telegram BotFather settings.`);
+        this.lastStatusReason = 'auth_failed';
+        this.lastApiError = `Bot authentication failed: ${err}`;
+        this._lastStartRecoverable = isRecoverableApiError(me);
+        return false;
+      }
+
+      this.botUsername = me.result.username || '';
+      this.botName = me.result.first_name || 'errorrTube Bot';
+      this.isPolling = true;
+      this.conflictCount = 0;
+      this.lastConflictTime = null;
+      this.lastStatusReason = 'polling';
+      this.lastSuccessfulPollAt = Date.now();
+      this.lastApiError = null;
+      this._lastStartRecoverable = false;
+      this.logger.log(`[TelegramBot] Verified @${this.botUsername || 'bot'}; starting one long-polling listener (PID ${process.pid}).`);
+      this.pollPromise = this.pollLoop();
+      return true;
+    } catch (err) {
+      this.logger.error(`[TelegramBot] Unexpected startup error: ${err.message}`);
+      this.lastStatusReason = 'startup_exception';
+      this.lastApiError = `Startup exception: ${err.message}`;
+      this._lastStartRecoverable = true;
       return false;
+    } finally {
+      if (!this.isPolling) {
+        this._releaseLock();
+      }
     }
-    this.botUsername = me.result.username || '';
-    this.botName = me.result.first_name || 'errorrTube Bot';
-    this.isPolling = true;
-    this.conflictCount = 0;
-    this.lastConflictTime = null;
-    this.logger.log(`[TelegramBot] Verified @${this.botUsername || 'bot'}; starting one long-polling listener (PID ${process.pid}).`);
-    this.pollPromise = this.pollLoop();
-    return true;
   }
 
   async stop() {
     this.isPolling = false;
-    this.pollAbortController?.abort();
-    this.lockManager?.releasePollerLock();
-    if (this.pollPromise) await this.pollPromise;
+    this.lastStatusReason = 'stopped';
+    try {
+      this.pollAbortController?.abort();
+    } catch {}
+    this._releaseLock();
+    if (this.pollPromise) {
+      try {
+        await this.pollPromise;
+      } catch {}
+    }
     this.pollPromise = null;
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
@@ -215,57 +334,88 @@ class TelegramBotEngine {
   }
 
   async pollLoop() {
-    while (this.isPolling) {
-      this.pollAbortController = new AbortController();
-      const response = await this.callApi('getUpdates', {
-        offset: this.lastUpdateId ? this.lastUpdateId + 1 : 0,
-        timeout: 20,
-        allowed_updates: ['message']
-      }, { signal: this.pollAbortController.signal });
-      if (!this.isPolling) break;
+    try {
+      while (this.isPolling) {
+        this.pollAbortController = new AbortController();
+        const response = await this.callApi('getUpdates', {
+          offset: this.lastUpdateId ? this.lastUpdateId + 1 : 0,
+          timeout: 20,
+          allowed_updates: ['message']
+        }, { signal: this.pollAbortController.signal });
+        if (!this.isPolling) break;
 
-      if (response.ok && Array.isArray(response.result)) {
-        this.conflictCount = 0;
-        this.lastConflictTime = null;
-        for (const update of response.result) {
-          this.lastUpdateId = Math.max(this.lastUpdateId, update.update_id || 0);
-          if (update.message) await this.handleIncomingMessage(update.message);
-        }
-        continue;
-      }
-
-      if (response.error === 'Request cancelled') continue;
-
-      if (response.error_code === 409 || /conflict/i.test(response.description || '')) {
-        this.lastConflictTime = Date.now();
-        this.conflictCount = (this.conflictCount || 0) + 1;
-        if (this.conflictCount <= 3) {
-          this.logger.warn(`[TelegramBot] Telegram polling conflict (HTTP 409). Backing off 10s before retry (${this.conflictCount}/3)...`);
-          await this.sleep(10000);
+        if (response.ok && Array.isArray(response.result)) {
+          this.conflictCount = 0;
+          this.lastConflictTime = null;
+          this.lastSuccessfulPollAt = Date.now();
+          this.lastApiError = null;
+          this.lastStatusReason = 'polling';
+          for (const update of response.result) {
+            this.lastUpdateId = Math.max(this.lastUpdateId, update.update_id || 0);
+            if (update.message) {
+              try {
+                await this.handleIncomingMessage(update.message);
+              } catch (msgErr) {
+                this.logger.error(`[TelegramBot] Error handling message ${update.message.message_id || 'unknown'}:`, msgErr.message);
+              }
+            }
+          }
           continue;
         }
-        this.logger.error('[TelegramBot] Persistent Telegram polling conflict (HTTP 409). Another poller or webhook is active; stopping polling listener.');
-        this.isPolling = false;
-        this.lockManager?.releasePollerLock();
-        break;
-      }
 
-      if (response.error_code === 429) {
-        const seconds = Math.max(1, Number(response.parameters?.retry_after) || 5);
-        this.logger.warn(`[TelegramBot] Telegram rate limit reached; retrying after ${seconds} seconds.`);
-        await this.sleep(seconds * 1000);
-        continue;
-      }
+        if (response.error === 'Request cancelled') continue;
 
-      this.logger.warn(`[TelegramBot] Long polling failed (${response.description || response.error || 'API error'}); retrying in 5 seconds.`);
-      await this.sleep(5000);
+        if (response.error_code === 409 || /conflict/i.test(response.description || '')) {
+          this.lastConflictTime = Date.now();
+          this.conflictCount = (this.conflictCount || 0) + 1;
+          this.lastStatusReason = 'polling_conflict';
+          this.lastApiError = 'Telegram polling conflict (HTTP 409). Another poller or webhook is active.';
+          if (this.conflictCount <= 3) {
+            this.logger.warn(`[TelegramBot] Telegram polling conflict (HTTP 409). Backing off 10s before retry (${this.conflictCount}/3)...`);
+            await this.sleep(10000);
+            continue;
+          }
+          this.logger.error('[TelegramBot] Persistent Telegram polling conflict (HTTP 409). Another poller or webhook is active; stopping polling listener.');
+          this.isPolling = false;
+          break;
+        }
+
+        if (response.error_code === 429) {
+          const seconds = Math.max(1, Number(response.parameters?.retry_after) || 5);
+          this.logger.warn(`[TelegramBot] Telegram rate limit reached; retrying after ${seconds} seconds.`);
+          await this.sleep(seconds * 1000);
+          continue;
+        }
+
+        if (response.error_code === 401 || response.error_code === 404) {
+          this.logger.error(`[TelegramBot] Telegram token invalidated or revoked (${response.description || 'Unauthorized'}). Stopping poller.`);
+          this.lastStatusReason = 'auth_revoked';
+          this.lastApiError = response.description || 'Unauthorized';
+          this.isPolling = false;
+          break;
+        }
+
+        const safeErr = response.description || response.error || 'API error';
+        this.lastApiError = safeErr;
+        this.logger.warn(`[TelegramBot] Long polling failed (${safeErr}); retrying in 5 seconds.`);
+        await this.sleep(5000);
+      }
+    } catch (unexpectedErr) {
+      this.logger.error('[TelegramBot] Unexpected exception in poll loop:', unexpectedErr.message);
+      this.lastStatusReason = 'poll_loop_exception';
+      this.lastApiError = sanitizeError(`Poll loop exception: ${unexpectedErr.message}`, this.botToken);
+    } finally {
+      this.isPolling = false;
+      this._releaseLock();
+      if (!this.lastStatusReason || this.lastStatusReason === 'polling') {
+        this.lastStatusReason = 'stopped';
+      }
     }
   }
 
   sleep(ms) {
     return new Promise(resolve => {
-      const timer = setTimeout(resolve, ms);
-      timer.unref?.();
+      setTimeout(resolve, ms);
     });
   }
 
@@ -757,10 +907,14 @@ class TelegramBotEngine {
       readinessReason = 'token missing';
     } else if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(this.botToken)) {
       readinessReason = 'token invalid';
+    } else if (this.lastStatusReason === 'webhook_configured') {
+      readinessReason = 'webhook configured';
+    } else if (this.lastStatusReason === 'another_process_polling') {
+      readinessReason = 'waiting on another poller';
     } else if (this.lastConflictTime && Date.now() - this.lastConflictTime < 60000) {
       readinessReason = 'webhook or another poller conflict';
     } else if (this.lastApiError && !this.isPolling) {
-      readinessReason = 'Telegram API unreachable';
+      readinessReason = this.lastStatusReason === 'auth_failed' ? 'authentication failed' : 'Telegram API unreachable';
     } else if (!this.isPolling) {
       readinessReason = 'polling inactive';
     } else if (!ownerInitiated) {
@@ -771,6 +925,10 @@ class TelegramBotEngine {
       readinessReason = 'no approved recipients';
     }
 
+    const sanitizedError = this.lastApiError
+      ? sanitizeError(this.lastApiError, this.botToken)
+      : null;
+
     return {
       configured: Boolean(this.botToken),
       isPolling: this.isPolling,
@@ -779,6 +937,9 @@ class TelegramBotEngine {
       adminChatConfigured: Boolean(this.adminChatId),
       ownerInitiated,
       readinessReason,
+      lastError: sanitizedError,
+      lastSuccessfulPollAt: this.lastSuccessfulPollAt || null,
+      pollerLockHeld: Boolean(this.ownsLock),
       approvedRecipientsCount: approvedCount,
       pendingRecipientsCount: pendingCount,
       revokedRecipientsCount: revokedCount,

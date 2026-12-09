@@ -283,12 +283,12 @@ function startServer({ port, dataDir, mockGooglePort, ownerEmail = 'alice@exampl
   });
 }
 
-async function signIn(client, profileKey, { invite = null, androidNonce = null, clientType = null, appNonce = null } = {}) {
+async function signIn(client, profileKey, { invite = null, androidNonce = null } = {}) {
   const params = new URLSearchParams({ format: 'json' });
-  const nativeClientType = clientType || (androidNonce ? 'android' : null);
-  const nonce = appNonce || androidNonce;
-  if (nativeClientType) params.set('client', nativeClientType);
-  if (nonce) params.set('app_nonce', nonce);
+  if (androidNonce) {
+    params.set('client', 'android');
+    params.set('app_nonce', androidNonce);
+  }
   if (invite) params.set('invite', invite);
   const start = await client.get(`/api/auth/google?${params.toString()}`);
   assert.strictEqual(start.statusCode, 200, `OAuth start failed: ${start.body}`);
@@ -543,67 +543,6 @@ async function run() {
     const replay = await android2.post('/api/auth/handoff/exchange', { handoffCode: handoff2, appNonce: nonce2 });
     assert.strictEqual(replay.statusCode, 400);
     console.log('  ✓ Android handoff rejects wrong nonce and replays; successful exchange creates a session');
-
-    // -------------------------------------------------------------
-    // 8b. Fire TV client handoff and device metadata.
-    // -------------------------------------------------------------
-    console.log('Test 10b: Fire TV sign-in uses firetv client, firetv callback, and Fire TV metadata...');
-    const fireTv = createHttpClient(baseUrl);
-    const fireTvNonce = 'test_firetv_nonce_0123456789';
-    const fireTvStart = await signIn(fireTv, 'alice', { clientType: 'firetv', appNonce: fireTvNonce });
-    assert.strictEqual(fireTvStart.callback.statusCode, 200, fireTvStart.callback.body);
-    assert(fireTvStart.callback.body.includes('Open errorrTube Fire TV'));
-    const fireTvReturnLink = fireTvStart.callback.body.match(/id="return-to-app" href="([^"]+)"/);
-    assert(fireTvReturnLink, 'Expected a selectable Fire TV app return link');
-    const fireTvCallback = new URL(fireTvReturnLink[1].replace(/&amp;/g, '&').replace('errorrtubetv://', 'https://'));
-    const fireTvHandoff = fireTvCallback.searchParams.get('handoff');
-    assert(fireTvHandoff, 'Expected Fire TV handoff code');
-    assert.strictEqual(fireTvCallback.searchParams.get('app_nonce'), fireTvNonce);
-
-    const pendingFireTvHandoff = await fireTv.post('/api/auth/handoff/pending', { appNonce: fireTvNonce });
-    assert.strictEqual(pendingFireTvHandoff.statusCode, 200, pendingFireTvHandoff.body);
-    assert.strictEqual(pendingFireTvHandoff.json.handoffCode, fireTvHandoff);
-    assert.strictEqual(pendingFireTvHandoff.headers['cache-control'], 'no-store');
-    const unmatchedFireTvHandoff = await fireTv.post('/api/auth/handoff/pending', {
-      appNonce: 'different_firetv_nonce_0123456789'
-    });
-    assert.strictEqual(unmatchedFireTvHandoff.statusCode, 204);
-
-    const fireTvExchange = await fireTv.post('/api/auth/handoff/exchange', {
-      handoffCode: fireTvHandoff,
-      appNonce: fireTvNonce
-    });
-    assert.strictEqual(fireTvExchange.statusCode, 200, fireTvExchange.body);
-    assert(fireTv.getCookies()['errorrtube_session'], 'Expected a Fire TV session cookie');
-    const consumedPendingHandoff = await fireTv.post('/api/auth/handoff/pending', { appNonce: fireTvNonce });
-    assert.strictEqual(consumedPendingHandoff.statusCode, 204);
-    const fireTvSession = await fireTv.get('/api/session');
-    assert.strictEqual(fireTvSession.json.isAuthenticated, true);
-
-    const fireTvDevices = await fireTv.get('/api/auth/devices');
-    const currentFireTvDevice = fireTvDevices.json.devices.find((device) => device.isCurrent);
-    assert(currentFireTvDevice, 'Expected the new Fire TV device session');
-    assert.strictEqual(currentFireTvDevice.deviceType, 'firetv');
-    assert.strictEqual(currentFireTvDevice.deviceName, 'Fire TV App');
-
-    const fireTvReplay = await fireTv.post('/api/auth/handoff/exchange', {
-      handoffCode: fireTvHandoff,
-      appNonce: fireTvNonce
-    });
-    assert.strictEqual(fireTvReplay.statusCode, 400);
-
-    // Early OAuth-start errors still echo the nonce so the app can bind the
-    // error callback to this sign-in attempt and offer a retry.
-    const fireTvError = createHttpClient(baseUrl);
-    const fireTvErrorStart = await fireTvError.get(
-      `/api/auth/google?client=firetv&app_nonce=${fireTvNonce}&invite=inv_missing_for_test`
-    );
-    assert.strictEqual(fireTvErrorStart.statusCode, 200);
-    const fireTvErrorLink = fireTvErrorStart.body.match(/id="return-to-app" href="([^"]+)"/);
-    assert(fireTvErrorLink, 'Expected a selectable return link for Fire TV sign-in errors');
-    assert(fireTvErrorLink[1].startsWith('errorrtubetv://auth/callback?error='));
-    assert(fireTvErrorLink[1].includes(`app_nonce=${fireTvNonce}`));
-    console.log('  ✓ Fire TV handoff returns through a selectable app link, creates an authenticated session, and binds error callbacks');
 
     // -------------------------------------------------------------
     // 9. CSRF/origin validation for state-changing requests.

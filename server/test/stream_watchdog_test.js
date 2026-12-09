@@ -20,6 +20,7 @@ const {
   buildResumeRange,
   validateResumeResponse,
   createInactivityWatchdog,
+  attachBackpressureAwareUpstream,
   DEFAULTS
 } = require('../streamWatchdog');
 const { runProgressiveAttempt } = require('../progressiveTranscode');
@@ -29,6 +30,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function createFakeSpawn() {
   const proc = new EventEmitter();
   proc.stdout = new EventEmitter();
+  proc.stdout.paused = false;
+  proc.stdout.pause = () => { proc.stdout.paused = true; };
+  proc.stdout.resume = () => { proc.stdout.paused = false; };
   proc.stderr = new EventEmitter();
   proc.killed = false;
   proc.killSignal = null;
@@ -266,6 +270,16 @@ async function testInactivityWatchdogResetsAndStops() {
   second.stop();
   await sleep(80);
   assert.strictEqual(fired, 1, 'a stopped watchdog never fires');
+
+  // Backpressure pauses the timer without stopping it; draining re-arms it.
+  const third = createInactivityWatchdog({ timeoutMs: 50, onTimeout: () => { fired += 1; } });
+  third.start();
+  third.pause();
+  await sleep(90);
+  assert.strictEqual(fired, 1, 'a paused watchdog must not count backpressure as inactivity');
+  third.resume();
+  await sleep(80);
+  assert.strictEqual(fired, 2, 'draining resumes the inactivity window');
 }
 
 function testStreamTimeoutsAreConfigurableAndBounded() {
@@ -273,29 +287,235 @@ function testStreamTimeoutsAreConfigurableAndBounded() {
   assert.strictEqual(defaults.ffmpegInactivityMs, DEFAULTS.ffmpegInactivityMs);
   assert.strictEqual(defaults.upstreamHeaderMs, DEFAULTS.upstreamHeaderMs);
   assert.strictEqual(defaults.upstreamStallMs, DEFAULTS.upstreamStallMs);
+  assert.strictEqual(defaults.backpressureMs, DEFAULTS.backpressureMs);
   assert.strictEqual(defaults.maxUpstreamRecoveryAttempts, DEFAULTS.maxUpstreamRecoveryAttempts);
 
   const configured = resolveStreamTimeouts({
     FFMPEG_INACTIVITY_TIMEOUT_MS: '9000',
     STREAM_UPSTREAM_HEADER_TIMEOUT_MS: '4000',
     STREAM_UPSTREAM_STALL_TIMEOUT_MS: '12000',
+    STREAM_BACKPRESSURE_TIMEOUT_MS: '60000',
     STREAM_UPSTREAM_MAX_RECOVERY_ATTEMPTS: '2'
   });
   assert.strictEqual(configured.ffmpegInactivityMs, 9000);
   assert.strictEqual(configured.upstreamHeaderMs, 4000);
   assert.strictEqual(configured.upstreamStallMs, 12000);
+  assert.strictEqual(configured.backpressureMs, 60000);
   assert.strictEqual(configured.maxUpstreamRecoveryAttempts, 2);
 
   const invalid = resolveStreamTimeouts({
     FFMPEG_INACTIVITY_TIMEOUT_MS: 'not-a-number',
     STREAM_UPSTREAM_HEADER_TIMEOUT_MS: '-5',
     STREAM_UPSTREAM_STALL_TIMEOUT_MS: '0',
+    STREAM_BACKPRESSURE_TIMEOUT_MS: '0',
     STREAM_UPSTREAM_MAX_RECOVERY_ATTEMPTS: '0'
   });
   assert.strictEqual(invalid.ffmpegInactivityMs, DEFAULTS.ffmpegInactivityMs);
   assert.strictEqual(invalid.upstreamHeaderMs, DEFAULTS.upstreamHeaderMs);
   assert.strictEqual(invalid.upstreamStallMs, DEFAULTS.upstreamStallMs);
+  assert.strictEqual(invalid.backpressureMs, DEFAULTS.backpressureMs);
   assert.strictEqual(invalid.maxUpstreamRecoveryAttempts, DEFAULTS.maxUpstreamRecoveryAttempts);
+}
+
+async function testProgressiveBackpressureDoesNotTriggerInactivity() {
+  const { proc, spawn } = createFakeSpawn();
+  const res = createFakeResponse();
+  res.write = (chunk) => {
+    res.headersSent = true;
+    res.chunks.push(Buffer.from(chunk));
+    return false;
+  };
+
+  const promise = runProgressiveAttempt({
+    command: 'fake-ffmpeg',
+    args: [],
+    res,
+    spawn,
+    startupTimeoutMs: 500,
+    inactivityTimeoutMs: 40,
+    backpressureTimeoutMs: 500,
+    onTerminal: () => assert.fail('backpressure alone must not release the transcode slot')
+  });
+
+  proc.stdout.emit('data', MEDIA_HEADER);
+  await sleep(120);
+  assert.strictEqual(proc.killed, false, 'a paused response must not be treated as FFmpeg inactivity');
+  assert.strictEqual(proc.stdout.paused, true, 'stdout pauses while the client is not reading');
+
+  res.emit('drain');
+  assert.strictEqual(proc.stdout.paused, false, 'draining resumes stdout');
+  proc.stdout.emit('data', Buffer.from([1, 2, 3]));
+  proc.emit('close', 0);
+
+  const result = await promise;
+  assert.deepStrictEqual(result, { ok: true });
+}
+
+async function testProgressiveBackpressureTimeoutIsBounded() {
+  const { proc, spawn } = createFakeSpawn();
+  const res = createFakeResponse();
+  res.write = () => { res.headersSent = true; return false; };
+
+  const promise = runProgressiveAttempt({
+    command: 'fake-ffmpeg',
+    args: [],
+    res,
+    spawn,
+    startupTimeoutMs: 500,
+    inactivityTimeoutMs: 1000,
+    backpressureTimeoutMs: 50
+  });
+
+  proc.stdout.emit('data', MEDIA_HEADER);
+  const result = await promise;
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'client-backpressure-timeout');
+  assert.strictEqual(proc.killed, true, 'a client that never drains eventually releases the slot');
+}
+
+async function testUpstreamPumpPausesStallWatchdogOnBackpressure() {
+  const upstream = new EventEmitter();
+  upstream.paused = false;
+  upstream.pause = () => { upstream.paused = true; };
+  upstream.resume = () => { upstream.paused = false; };
+
+  const res = createFakeResponse();
+  let allowWrite = false;
+  res.writableNeedDrain = false;
+  res.write = (chunk) => {
+    res.chunks.push(Buffer.from(chunk));
+    res.writableNeedDrain = !allowWrite;
+    return allowWrite;
+  };
+
+  let stalls = 0;
+  let ends = 0;
+  const pump = attachBackpressureAwareUpstream({
+    upstreamStream: upstream,
+    res,
+    stallTimeoutMs: 45,
+    onStall: () => { stalls += 1; },
+    onEnd: () => { ends += 1; },
+    onError: (err) => assert.fail(`unexpected error: ${err.message}`)
+  });
+
+  // First chunk triggers downstream backpressure: upstream must pause and the
+  // stall watchdog must not fire even after 120ms (> 45ms stall window).
+  upstream.emit('data', Buffer.from('chunk-1'));
+  assert.strictEqual(upstream.paused, true);
+  assert.strictEqual(pump.backpressured, true);
+  await sleep(120);
+  assert.strictEqual(stalls, 0, 'downstream backpressure must not be reported as an upstream stall');
+
+  // Once the client drains, upstream resumes and a genuine stall (no data) is
+  // detected within the configured stall window.
+  allowWrite = true;
+  res.writableNeedDrain = false;
+  res.emit('drain');
+  assert.strictEqual(upstream.paused, false);
+  assert.strictEqual(pump.backpressured, false);
+  await sleep(90);
+  assert.strictEqual(stalls, 1, 'real upstream inactivity after drain must trigger stall recovery');
+  assert.strictEqual(ends, 0);
+}
+
+async function testUpstreamPumpStartsPausedWhenResponseNeedsDrain() {
+  const upstream = new EventEmitter();
+  upstream.paused = false;
+  upstream.pause = () => { upstream.paused = true; };
+  upstream.resume = () => { upstream.paused = false; };
+
+  const res = createFakeResponse();
+  res.writableNeedDrain = true;
+
+  let stalls = 0;
+  let ends = 0;
+  const pump = attachBackpressureAwareUpstream({
+    upstreamStream: upstream,
+    res,
+    stallTimeoutMs: 40,
+    onStall: () => { stalls += 1; },
+    onEnd: () => { ends += 1; },
+    onError: (err) => assert.fail(`unexpected error: ${err.message}`)
+  });
+
+  assert.strictEqual(upstream.paused, true, 'recovery stream must start paused while response still needs drain');
+  assert.strictEqual(pump.backpressured, true);
+  await sleep(90);
+  assert.strictEqual(stalls, 0);
+
+  res.writableNeedDrain = false;
+  res.emit('drain');
+  assert.strictEqual(upstream.paused, false);
+  upstream.emit('end');
+  assert.strictEqual(ends, 1);
+  assert.strictEqual(stalls, 0);
+}
+
+async function testProgressiveBackpressureLoggingIsThrottled() {
+  const originalLog = console.log;
+  const capturedLogs = [];
+  console.log = (...args) => { capturedLogs.push(args.join(' ')); };
+
+  try {
+    // 1. Brief backpressure/drain cycles (< backpressureLogDelayMs) stay silent.
+    {
+      const { proc, spawn } = createFakeSpawn();
+      const res = createFakeResponse();
+      res.write = () => { res.headersSent = true; return false; };
+
+      const promise = runProgressiveAttempt({
+        command: 'fake-ffmpeg',
+        args: [],
+        res,
+        spawn,
+        startupTimeoutMs: 500,
+        inactivityTimeoutMs: 500,
+        backpressureTimeoutMs: 1000,
+        backpressureLogDelayMs: 80
+      });
+
+      proc.stdout.emit('data', MEDIA_HEADER);
+      await sleep(15);
+      res.emit('drain');
+      proc.emit('close', 0);
+      await promise;
+
+      const spamLines = capturedLogs.filter((line) => line.includes('Client backpressure') || line.includes('Client drained'));
+      assert.strictEqual(spamLines.length, 0, 'brief backpressure must not spam console logs');
+    }
+
+    // 2. Sustained backpressure (>= backpressureLogDelayMs) logs once on pause and once on drain.
+    {
+      const { proc, spawn } = createFakeSpawn();
+      const res = createFakeResponse();
+      res.write = () => { res.headersSent = true; return false; };
+
+      const promise = runProgressiveAttempt({
+        command: 'fake-ffmpeg',
+        args: [],
+        res,
+        spawn,
+        startupTimeoutMs: 500,
+        inactivityTimeoutMs: 500,
+        backpressureTimeoutMs: 1000,
+        backpressureLogDelayMs: 25
+      });
+
+      proc.stdout.emit('data', MEDIA_HEADER);
+      await sleep(50);
+      res.emit('drain');
+      proc.emit('close', 0);
+      await promise;
+
+      const bpLogs = capturedLogs.filter((line) => line.includes('Client backpressure'));
+      const drainLogs = capturedLogs.filter((line) => line.includes('Client drained'));
+      assert.strictEqual(bpLogs.length, 1, 'sustained backpressure logs once');
+      assert.strictEqual(drainLogs.length, 1, 'draining after logged backpressure logs once');
+    }
+  } finally {
+    console.log = originalLog;
+  }
 }
 
 async function runTests() {
@@ -306,6 +526,16 @@ async function runTests() {
   console.log('[PASS] FFmpeg startup timeout stays retryable and sends no headers');
   await testProgressiveHealthyStreamCompletes();
   console.log('[PASS] healthy progressive stream still completes');
+  await testProgressiveBackpressureDoesNotTriggerInactivity();
+  console.log('[PASS] backpressure pauses the inactivity watchdog and draining resumes it');
+  await testProgressiveBackpressureTimeoutIsBounded();
+  console.log('[PASS] a client that never drains is bounded by the backpressure timeout');
+  await testUpstreamPumpPausesStallWatchdogOnBackpressure();
+  console.log('[PASS] upstream Drive pump pauses stall watchdog during client backpressure');
+  await testUpstreamPumpStartsPausedWhenResponseNeedsDrain();
+  console.log('[PASS] upstream Drive pump stays paused when recovery starts under backpressure');
+  await testProgressiveBackpressureLoggingIsThrottled();
+  console.log('[PASS] progressive backpressure logging is throttled to sustained pauses');
   testDirectResumeRangeKeepsByteOffset();
   console.log('[PASS] direct stream resumes from the delivered byte offset');
   testUnknownLengthNeverBuildsRange();

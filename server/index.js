@@ -69,6 +69,7 @@ axios.defaults.httpAgent = sharedHttpAgent;
 const storage = require('./storage');
 const txnStore = require('./txnStore');
 const folderArtwork = require('./folderArtwork');
+const { createThumbnailService } = require('./thumbnail');
 const telegramBot = require('./telegramBot');
 const PairingTokenRegistry = require('./pairingTokens');
 const processLock = require('./processLock');
@@ -76,18 +77,61 @@ const cryptoUtils = require('./cryptoUtils');
 const AccountManager = require('./accountManager');
 const { createAuthMiddleware, classifyRefreshFailure } = require('./authMiddleware');
 const { createLibraryConnection } = require('./libraryConnection');
+const { createCatalogService, CatalogValidationError, CatalogNotFoundError } = require('./catalog');
+const { createCatalogBackfill } = require('./catalogBackfill');
 const { startKeepAwake, stopKeepAwake, installKeepAwakeLifecycle } = require('./keepAwake');
-const { buildResumeRange, validateResumeResponse, resolveStreamTimeouts } = require('./streamWatchdog');
+const { buildResumeRange, validateResumeResponse, resolveStreamTimeouts, attachBackpressureAwareUpstream } = require('./streamWatchdog');
 const { runProgressiveAttempt } = require('./progressiveTranscode');
+const {
+  resolveMaxOutputBitrateKbps,
+  estimateBitrateKbps,
+  bitrateCeilingForDimensions,
+  outputDimensionsForBitrate,
+  outputDimensionsForQuality,
+  maxQualityHeightForBitrate,
+  planVideoDelivery,
+  availableQualityTiers,
+  QUALITY_TIERS
+} = require('./streamBitrate');
 
 const accountManager = new AccountManager({
   dataDir: storage.DATA_DIR,
   tokenEncryptionKey: process.env.TOKEN_ENCRYPTION_KEY
 });
 
+// AI-generated thumbnails are stored under DATA_DIR/thumbnails and keyed by
+// the stable Google Drive file ID. Generation runs in a background queue so a
+// library listing (or a future upload hook) never waits for the provider.
+const thumbnailService = createThumbnailService({
+  dataDir: storage.DATA_DIR,
+  logger: console,
+  ffmpegPath,
+  ffprobePath
+});
+
+// Owner-managed structured catalog. Metadata only: it never copies video bytes
+// and never grants access. See server/catalog.js for the schema and migration.
+const catalogService = createCatalogService({
+  dataDir: storage.DATA_DIR,
+  logger: console
+});
+
 const isMultiUserMode = () => (process.env.ACCOUNT_MODE || 'multi').toLowerCase() !== 'single';
 const isProduction = () => (process.env.NODE_ENV || '').toLowerCase() === 'production';
 const REQUIRE_INVITE = (process.env.REQUIRE_INVITE || 'false').toLowerCase() === 'true';
+
+const catalogBackfill = createCatalogBackfill({
+ catalog: catalogService,
+ listFolder: listDriveFolderForBackfill,
+ logger: console,
+ onObserved: ({ files, restricted }) => {
+  if (restricted) return;
+  for (const file of files) {
+   rememberLibraryFile(file.id);
+   for (const subtitle of file.subtitles || []) rememberLibraryFile(subtitle.id);
+  }
+ }
+});
 const GOOGLE_DRIVE_API_BASE = (process.env.GOOGLE_DRIVE_API_BASE || 'https://www.googleapis.com/drive/v3').replace(/\/+$/, '');
 
 const PUBLIC_ORIGIN = (() => {
@@ -200,7 +244,6 @@ function createRateLimiter({ windowMs, max, name }) {
 const authStartLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 40, name: 'auth-start' });
 const authCallbackLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 40, name: 'auth-callback' });
 const handoffLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 30, name: 'handoff' });
-const handoffPendingLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120, name: 'handoff-pending' });
 const adminWriteLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 60, name: 'admin-write' });
 const sessionActionLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 60, name: 'session-action' });
 
@@ -247,7 +290,11 @@ function saveMediaCacheDebounced() {
 
 // Hardware video encoder detection for near-instant zero-lag transcoding when needed
 let hardwareVideoEncoder = 'libx264';
-try {
+const forcedVideoEncoder = String(process.env.VIDEO_ENCODER || '').trim().toLowerCase();
+if (['h264_mf', 'h264_qsv', 'h264_nvenc', 'libx264'].includes(forcedVideoEncoder)) {
+  hardwareVideoEncoder = forcedVideoEncoder;
+  console.log(`[Hardware Video] Encoder explicitly selected: ${hardwareVideoEncoder}.`);
+} else try {
   execFile(ffmpegPath, ['-encoders'], (err, stdout) => {
     if (!err && stdout) {
       if (stdout.includes('h264_mf')) {
@@ -282,8 +329,9 @@ process.on('unhandledRejection', (reason) => {
 const oauthStates = new Map();
 setInterval(() => {
   const now = Date.now();
-  for (const [state, createdAt] of oauthStates.entries()) {
-    if (now - createdAt > 10 * 60 * 1000) oauthStates.delete(state);
+  for (const [state, entry] of oauthStates.entries()) {
+    const createdAt = typeof entry === 'number' ? entry : entry?.createdAt;
+    if (!createdAt || now - createdAt > 10 * 60 * 1000) oauthStates.delete(state);
   }
 }, 15 * 60 * 1000);
 
@@ -291,12 +339,134 @@ setInterval(() => {
 const metadataCache = new Map();
 const METADATA_TTL_MS = 5 * 60 * 1000;
 
+// Google Drive 403 reasons that describe a real authorization/credential problem.
+// Quota and per-file permission failures must not discard a still-valid access
+// token: refreshing it would only add OAuth traffic without fixing the cause.
+const DRIVE_NON_AUTH_FAILURE_REASONS = new Set([
+  'dailyLimitExceeded',
+  'downloadQuotaExceeded',
+  'rateLimitExceeded',
+  'userRateLimitExceeded',
+  'insufficientFilePermissions',
+  'appNotAuthorizedToFile',
+  'cannotDownloadFile',
+  'cannotDownloadAbusiveFile'
+]);
+
+function normalizeDriveReason(value) {
+  return String(value || '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 96);
+}
+
+function normalizeDriveMessage(value) {
+  if (value === undefined || value === null) return '';
+  const text = typeof value === 'string' ? value : String(value);
+  return sanitizeForLog(text)
+    .replace(/https?:\/\/[^\s"']+/g, '[drive-url]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 320);
+}
+
+function extractDriveErrorPayload(payload, fallbackMessage = '') {
+  let parsed = payload;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch { parsed = null; }
+  } else if (Buffer.isBuffer(parsed)) {
+    try { parsed = JSON.parse(parsed.toString('utf8')); } catch { parsed = null; }
+  }
+
+  const googleErr = parsed && typeof parsed === 'object' ? parsed.error : null;
+  const googleMessage = typeof googleErr === 'string'
+    ? googleErr
+    : (googleErr && typeof googleErr.message === 'string' ? googleErr.message : fallbackMessage);
+  const reason = googleErr && Array.isArray(googleErr.errors) && googleErr.errors[0]
+    ? googleErr.errors[0].reason
+    : '';
+  return {
+    reason: normalizeDriveReason(reason),
+    message: normalizeDriveMessage(googleMessage)
+  };
+}
+
+// Error bodies from a streaming axios request are themselves Readables. Read a
+// bounded prefix so the Google reason is available to the error mapper without
+// buffering a whole media response or leaking credentials into logs.
+function readStreamPrefix(stream, maxBytes = 16384, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    let timer = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { stream.removeListener?.('data', onData); } catch {}
+      try { stream.removeListener?.('end', finish); } catch {}
+      try { stream.removeListener?.('error', finish); } catch {}
+      try { if (stream && !stream.destroyed) stream.destroy(); } catch {}
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    const onData = (chunk) => {
+      if (settled) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      const remaining = maxBytes - size;
+      if (remaining <= 0) return finish();
+      if (buffer.length >= remaining) {
+        chunks.push(buffer.subarray(0, remaining));
+        size = maxBytes;
+        return finish();
+      }
+      chunks.push(buffer);
+      size += buffer.length;
+    };
+
+    stream.on('data', onData);
+    stream.once('end', finish);
+    stream.once('error', finish);
+    timer = setTimeout(finish, timeoutMs);
+    if (timer.unref) timer.unref();
+  });
+}
+
+async function captureDriveErrorDetails(err) {
+  if (err?.driveErrorDetails) return err.driveErrorDetails;
+
+  const responseData = err?.response?.data;
+  let payload = responseData;
+  if (responseData && typeof responseData === 'object' && typeof responseData.pipe === 'function') {
+    payload = await readStreamPrefix(responseData);
+  }
+
+  const extracted = extractDriveErrorPayload(payload, err?.message || '');
+  const details = {
+    status: err?.response?.status || null,
+    reason: extracted.reason,
+    message: extracted.message
+  };
+  if (err && typeof err === 'object') err.driveErrorDetails = details;
+  return details;
+}
+
+function shouldInvalidateDriveToken(status, reason) {
+  if (status === 401) return true;
+  if (status !== 403) return false;
+  const normalized = normalizeDriveReason(reason);
+  if (!normalized) return true;
+  return !DRIVE_NON_AUTH_FAILURE_REASONS.has(normalized);
+}
+
 // Structured Error Mapper: Returns predictable API responses without leaking secrets or tokens
 function mapDriveError(err, context = 'drive_operation') {
   const status = err.response?.status;
-  const googleErr = err.response?.data?.error;
-  const googleMessage = typeof googleErr === 'string' ? googleErr : (googleErr?.message || err.message || '');
-  const reason = googleErr?.errors?.[0]?.reason || '';
+  const details = err.driveErrorDetails || {};
+  const rawGoogleErr = err.response?.data?.error;
+  const rawGoogleMessage = typeof rawGoogleErr === 'string'
+    ? rawGoogleErr
+    : (rawGoogleErr?.message || err.message || '');
+  const googleMessage = normalizeDriveMessage(details.message || rawGoogleMessage);
+  const reason = normalizeDriveReason(details.reason || rawGoogleErr?.errors?.[0]?.reason || '');
 
   // Structured server log without credentials
   console.error(`[Drive API Error] context="${context}" status=${status || 'NETWORK_ERR'} reason="${reason || 'none'}" msg="${googleMessage.replace(/key=[^&]+/, 'key=[REDACTED]')}"`);
@@ -307,19 +477,49 @@ function mapDriveError(err, context = 'drive_operation') {
       body: {
         code: 'UNAUTHORIZED',
         error: 'Authentication failed or token expired',
-        message: 'Your Google Drive session has expired. Please sign in again.'
+        message: 'Google Drive authentication expired. The library owner must reconnect Drive, then retry playback.',
+        ...(reason ? { reason, upstreamStatus: status || 401 } : {})
       }
     };
   }
 
   if (status === 403) {
+    if (reason === 'downloadQuotaExceeded') {
+      return {
+        status: 429,
+        body: {
+          code: 'RATE_LIMIT_EXCEEDED',
+          error: 'Google Drive download quota reached',
+          message: 'Google Drive has exhausted its download quota for this file or the owner account. Wait for Google to reset the quota, then retry.',
+          reason,
+          upstreamStatus: 403
+        }
+      };
+    }
     if (reason === 'rateLimitExceeded' || reason === 'userRateLimitExceeded' || reason === 'dailyLimitExceeded' || googleMessage.toLowerCase().includes('rate limit')) {
       return {
         status: 429,
         body: {
           code: 'RATE_LIMIT_EXCEEDED',
           error: 'Google Drive API quota reached',
-          message: 'Google Drive rate limit reached. Please wait a moment before trying again.'
+          message: 'Google Drive rate limit reached. Please wait a moment before trying again.',
+          reason: reason || null,
+          upstreamStatus: 403
+        }
+      };
+    }
+    if (reason === 'insufficientFilePermissions' || reason === 'appNotAuthorizedToFile' ||
+        reason === 'cannotDownloadFile' || reason === 'cannotDownloadAbusiveFile') {
+      return {
+        status: 403,
+        body: {
+          code: 'DRIVE_PERMISSION_DENIED',
+          error: 'Google Drive denied media access',
+          message: reason === 'cannotDownloadAbusiveFile'
+            ? 'Google Drive flagged this file as abusive and blocked the download. The library owner must review the file in Drive.'
+            : 'The shared Drive credential cannot download this file. The library owner must restore download permission or reconnect Drive.',
+          reason,
+          upstreamStatus: 403
         }
       };
     }
@@ -328,7 +528,8 @@ function mapDriveError(err, context = 'drive_operation') {
       body: {
         code: 'FORBIDDEN',
         error: 'Access denied to Google Drive resource',
-        message: 'You do not have permission to view or stream this video file.'
+        message: 'You do not have permission to view or stream this video file.',
+        ...(reason ? { reason, upstreamStatus: 403 } : {})
       }
     };
   }
@@ -461,11 +662,37 @@ function isDirectLocalRequest(req) {
   return !hasProxyHeaders && isLocalhostIp(getClientIp(req)) && ['localhost', '127.0.0.1', '::1'].includes(hostname);
 }
 
-function isTrustedInternalLoopbackRequest(req) {
+function inspectInternalLoopbackRequest(req, expectedToken = internalStreamToken) {
   const hostname = String(req.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-  return isLocalhostIp(getClientIp(req)) && ['localhost', '127.0.0.1', '::1'].includes(hostname) &&
-    req.headers['x-errorrtube-internal'] === internalStreamToken &&
-    !req.headers['cf-ray'] && !req.headers['cf-connecting-ip'];
+  const hostHeader = String(req.headers?.host || '').replace(/[^A-Za-z0-9.:\[\]-]/g, '').slice(0, 120);
+  const internalHeader = req.headers?.['x-errorrtube-internal'];
+  const clientLoopback = isLocalhostIp(getClientIp(req));
+  const hostnameTrusted = ['localhost', '127.0.0.1', '::1'].includes(hostname);
+  const internalHeaderPresent = typeof internalHeader === 'string' && internalHeader.length > 0;
+  const internalHeaderMatches = internalHeader === expectedToken;
+  const cloudflareProxied = Boolean(req.headers?.['cf-ray'] || req.headers?.['cf-connecting-ip']);
+  // Any forwarding header means this request traversed a proxy. The internal
+  // token alone must not turn a public request into a trusted loopback one.
+  const proxyHeadersPresent = Boolean(
+    req.headers?.['cf-ray'] || req.headers?.['cf-connecting-ip'] ||
+    req.headers?.['x-forwarded-host'] || req.headers?.['x-forwarded-for'] ||
+    req.headers?.['x-forwarded-proto']
+  );
+  return {
+    trusted: clientLoopback && hostnameTrusted && internalHeaderMatches && !proxyHeadersPresent,
+    clientLoopback,
+    hostname: hostname || '-',
+    hostHeader: hostHeader || '-',
+    hostnameTrusted,
+    internalHeaderPresent,
+    internalHeaderMatches,
+    cloudflareProxied,
+    proxyHeadersPresent
+  };
+}
+
+function isTrustedInternalLoopbackRequest(req) {
+  return inspectInternalLoopbackRequest(req).trusted;
 }
 
 function isHttpsRequest(req) {
@@ -580,6 +807,20 @@ function getDeviceTokenFromRequest(req) {
   return parseCookies(req.headers?.cookie)['errorrtube_device'] || null;
 }
 
+// The host admin token is the documented break-glass credential. Keep one
+// comparison helper so device authorization, shared-library access and catalog
+// administration cannot drift apart.
+function getSuppliedAdminToken(req) {
+  const authHeader = req?.headers?.authorization;
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!req?.headers) return null;
+  return req.headers['x-admin-token'] || bearerToken || null;
+}
+
+function hasValidAdminToken(req) {
+  return Boolean(ADMIN_TOKEN && getSuppliedAdminToken(req) === ADMIN_TOKEN);
+}
+
 function isAuthorizedDeviceOrLocal(req) {
   if (isMultiUserMode()) {
     if (req.account && req.session) {
@@ -592,10 +833,7 @@ function isAuthorizedDeviceOrLocal(req) {
         isAdmin: req.account.role === 'owner'
       };
     }
-    const authHeader = req.headers.authorization;
-    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-    const supplied = req.headers['x-admin-token'] || bearerToken;
-    if (ADMIN_TOKEN && supplied === ADMIN_TOKEN) {
+    if (hasValidAdminToken(req)) {
       return {
         authorized: true,
         isAdmin: true,
@@ -662,6 +900,25 @@ function requireHostAdmin(req, res, next) {
   return res.status(401).json({ code: 'HOST_ADMIN_REQUIRED', error: 'Host administrator authorization required' });
 }
 
+// Session administration (revoking other devices, disabling accounts) belongs to
+// the administrator: the owner account or a holder of the host admin token.
+// Single-user installs have no multi-account session model, so these routes keep
+// their previous behaviour there.
+function requireSessionAdmin(req, res, next) {
+  if (!isMultiUserMode()) return next();
+  return authMiddleware.requireAdmin(req, res, next);
+}
+
+// The owner's shared-library credentials (Google OAuth grant, legacy drive
+// session) must stay owner/admin-only. requireHostAdmin intentionally trusts
+// direct loopback calls, which in multi-user mode would let a member browsing
+// from the host machine disconnect the shared library, so multi-user mode uses
+// the account-aware admin check instead.
+function requireSharedLibraryAdmin(req, res, next) {
+  if (isMultiUserMode()) return authMiddleware.requireAdmin(req, res, next);
+  return requireHostAdmin(req, res, next);
+}
+
 // Configurable Origin Policy for Production and Local LAN/VPN
 const rawOrigins = process.env.ALLOWED_ORIGINS || '';
 const allowedOriginsList = rawOrigins
@@ -720,7 +977,7 @@ app.use((req, res, next) => {
 
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Upstream-Status, X-ErrorrTube-Drive-Reason');
   res.setHeader('Vary', 'Origin');
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -886,8 +1143,22 @@ function isViewRateLimited(ip) {
   return false;
 }
 
-// Merges watch records ensuring "watched" tag is permanently sticky once reached
-function mergeWatchRecord(existing = {}, incoming = {}) {
+// Watch records are keyed by file id and carry only playback state, so the
+// History screen also stores a safe display title. It is normalized here and
+// never used for authorization.
+function sanitizeHistoryTitle(value) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+// Merges watch records ensuring "watched" tag is permanently sticky once reached.
+// `touch: false` keeps the stored activity timestamp intact for bulk merges
+// (history sync) instead of pretending every merge was a new playback.
+function mergeWatchRecord(existing = {}, incoming = {}, { touch = true } = {}) {
   const wasWatched = Boolean(
     existing.watched ||
     (existing.progress >= 90) ||
@@ -908,12 +1179,18 @@ function mergeWatchRecord(existing = {}, incoming = {}) {
     (duration > 0 && currentTime >= duration - 15)
   );
 
+  // Display metadata is optional and additive: older records stay playable
+  // (and resumable) exactly as before, and a later merge never erases a title
+  // recorded by an earlier playback.
+  const title = sanitizeHistoryTitle(incoming.title) || sanitizeHistoryTitle(existing.title);
+
   return {
     currentTime,
     duration,
     progress: isNowWatched ? 100 : Math.max(existing.progress || 0, calculatedProgress),
     watched: isNowWatched,
-    updatedAt: Math.max(existing.updatedAt || 0, incoming.updatedAt || 0, Date.now())
+    updatedAt: Math.max(existing.updatedAt || 0, incoming.updatedAt || 0, touch ? Date.now() : 0),
+    ...(title ? { title } : {})
   };
 }
 
@@ -922,7 +1199,7 @@ function getWatchHistoryForEmail(email) {
   const userHist = normEmail && persistentHistory.users[normEmail] ? persistentHistory.users[normEmail] : {};
   const combined = { ...persistentHistory.global };
   for (const [id, item] of Object.entries(userHist)) {
-    combined[id] = mergeWatchRecord(combined[id] || {}, item);
+    combined[id] = mergeWatchRecord(combined[id] || {}, item, { touch: false });
   }
   return combined;
 }
@@ -961,7 +1238,7 @@ function loadSession() {
         clientId: data.clientId || process.env.GOOGLE_CLIENT_ID || '',
         apiKey: data.apiKey || process.env.GOOGLE_API_KEY || '',
         targetFolderId: data.targetFolderId || DEFAULT_FOLDER_ID,
-        userEmail: data.userEmail || 'sayanmistri420@gmail.com',
+        userEmail: data.userEmail || 'sayan2003mistri@gmail.com',
         userName: data.userName || 'Sayan Mistri',
         userPicture: data.userPicture || '',
         tokenTimestamp: accessToken ? data.tokenTimestamp : null,
@@ -979,7 +1256,7 @@ function loadSession() {
     clientId: process.env.GOOGLE_CLIENT_ID || '',
     apiKey: process.env.GOOGLE_API_KEY || '',
     targetFolderId: DEFAULT_FOLDER_ID,
-    userEmail: 'sayanmistri420@gmail.com',
+    userEmail: 'sayan2003mistri@gmail.com',
     userName: 'Sayan Mistri',
     userPicture: '',
     tokenTimestamp: null,
@@ -1091,6 +1368,17 @@ discoveredLibraryFolderIds.add(DEFAULT_FOLDER_ID);
 for (const fileId of mediaInfoCache.keys()) {
   discoveredLibraryFileIds.add(fileId);
 }
+// Catalog entries are only seeded after this server verified them through an
+// authenticated Drive listing (or the owner-run backfill). Legacy thumbnail
+// catalog records and the restricted multiverse tree are never seeded: they
+// must not become streamable merely because they appear in catalog storage.
+for (const entry of catalogService.listEntries()) {
+  if (!entry.accessVerified || entry.restricted) continue;
+  discoveredLibraryFileIds.add(entry.fileId);
+  for (const subtitle of entry.subtitles || []) {
+    if (subtitle && subtitle.id) discoveredLibraryFileIds.add(subtitle.id);
+  }
+}
 
 function rememberLibraryFolder(folderId) {
   if (typeof folderId === 'string' && folderId) discoveredLibraryFolderIds.add(folderId);
@@ -1102,23 +1390,20 @@ function rememberLibraryFile(fileId) {
 
 function canAccessLibraryFile(req, fileId) {
   if (!isMultiUserMode()) return true;
-  const authHeader = req?.headers?.authorization;
-  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  const supplied = req?.headers ? (req.headers['x-admin-token'] || bearerToken) : null;
-  if (ADMIN_TOKEN && supplied === ADMIN_TOKEN) return true;
-  if (req?.adminAuthorized) return true;
-  if (!req?.account) return false;
-  if (req.account.role === 'owner') return true;
-  return discoveredLibraryFileIds.has(fileId) || mediaInfoCache.has(fileId);
+  if (hasValidAdminToken(req)) return true;
+  if (req?.account?.role === 'owner') return true;
+ if (discoveredLibraryFileIds.has(fileId) || mediaInfoCache.has(fileId)) return true;
+ // A catalog backfill verifies files through an authenticated Drive listing,
+ // but it runs after startup. Consult the persisted verification flag so a
+ // member can play a result immediately without restarting the server. The
+ // restricted multiverse tree is still excluded and checked separately.
+ const catalogEntry = catalogService.getEntry(fileId);
+ return Boolean(catalogEntry && catalogEntry.accessVerified && !catalogEntry.restricted);
 }
 
 function canAccessLibraryFolder(req, folderId) {
   if (!isMultiUserMode()) return true;
-  const authHeader = req?.headers?.authorization;
-  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  const supplied = req?.headers ? (req.headers['x-admin-token'] || bearerToken) : null;
-  if (ADMIN_TOKEN && supplied === ADMIN_TOKEN) return true;
-  if (req?.adminAuthorized) return true;
+  if (hasValidAdminToken(req)) return true;
   if (!req?.account) return false;
   if (req.account.role === 'owner') return true;
   return discoveredLibraryFolderIds.has(folderId);
@@ -1137,13 +1422,66 @@ const MULTIVERSE_FOLDER_NAME = 'multiverse';
 const MULTIVERSE_FOLDER_ID = '1WnNXuHQnYoEQkzrhjFMNKUTwwnwdR31R';
 const MULTIVERSE_ALLOWED_EMAILS = new Set([
   'sayanmistri@gmail.com',
-  'sayanmistri420@gmail.com'
+  'sayan2003mistri@gmail.com'
 ]);
 const MULTIVERSE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 const MULTIVERSE_ACCESS_CACHE_TTL_MS = 5 * 60 * 1000;
 const MULTIVERSE_ACCESS_CACHE_MAX = 5000;
 const protectedMultiverseIds = new Set([MULTIVERSE_FOLDER_ID]);
 const multiverseAccessCache = new Map();
+
+// Discovery is global to the server (one shared library, one owner-managed
+// catalog), so an owner browsing an arbitrary folder must not silently make
+// that folder or its videos member-visible. Only listings inside the configured
+// shared-library root contribute to the discovered-ID set and the catalog.
+const SHARED_LIBRARY_SCOPE_CACHE_TTL_MS = 5 * 60 * 1000;
+const SHARED_LIBRARY_SCOPE_CACHE_MAX = 5000;
+const sharedLibraryScopeCache = new Map();
+
+async function isWithinSharedLibraryRoot(folderId, credentials = null) {
+  if (!isMultiUserMode()) return true;
+  if (typeof folderId !== 'string' || !folderId || folderId === 'root') return true;
+  const rootFolderId = getSharedLibraryFolderId();
+  if (!rootFolderId) return false;
+  if (folderId === rootFolderId) return true;
+
+  const cached = sharedLibraryScopeCache.get(folderId);
+  if (cached && cached.expiresAt > Date.now() && cached.rootId === rootFolderId) return cached.inside;
+
+  const creds = credentials || await getDriveAccessCredentials();
+  if (!creds.token && !creds.apiKey) return false;
+
+  const visited = [];
+  const seen = new Set();
+  let currentId = folderId;
+  let inside = false;
+  let complete = false;
+
+  while (currentId && !seen.has(currentId)) {
+    if (currentId === rootFolderId) {
+      inside = true;
+      complete = true;
+      break;
+    }
+    seen.add(currentId);
+    visited.push(currentId);
+    const meta = await fetchDriveAccessMetadata(currentId, creds);
+    if (!meta) break;
+    currentId = Array.isArray(meta.parents) && meta.parents.length ? meta.parents[0] : null;
+  }
+  if (!currentId) complete = true;
+
+  if (complete) {
+    const expiresAt = Date.now() + SHARED_LIBRARY_SCOPE_CACHE_TTL_MS;
+    for (const id of visited) {
+      sharedLibraryScopeCache.set(id, { inside, expiresAt, rootId: rootFolderId });
+      while (sharedLibraryScopeCache.size > SHARED_LIBRARY_SCOPE_CACHE_MAX) {
+        sharedLibraryScopeCache.delete(sharedLibraryScopeCache.keys().next().value);
+      }
+    }
+  }
+  return inside;
+}
 
 function normalizeAccountEmail(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -1155,6 +1493,11 @@ function getAuthenticatedEmail(req) {
 }
 
 function isMultiverseAllowed(req) {
+  // The account role is authoritative: whenever the deployment designates an
+  // owner (for example through a different OWNER_EMAIL), that owner keeps the
+  // full library including the restricted collection.
+  if (req?.account && req.account.role === 'owner') return true;
+  if (hasValidAdminToken(req)) return true;
   return MULTIVERSE_ALLOWED_EMAILS.has(getAuthenticatedEmail(req));
 }
 
@@ -1449,6 +1792,30 @@ function getPlaceholderSvg(title, extension = 'VIDEO') {
   return folderArtwork.generateEntertainmentSvg(title, extension);
 }
 
+function isTrustedDriveThumbnailUrl(value) {
+  if (typeof value !== 'string' || !value) return false;
+  try {
+    const url = new URL(value);
+    const hostname = url.hostname.toLowerCase();
+    const isGoogleImageHost = hostname === 'drive.google.com' ||
+      hostname === 'googleusercontent.com' || hostname.endsWith('.googleusercontent.com') ||
+      hostname === 'googleapis.com' || hostname.endsWith('.googleapis.com');
+    return url.protocol === 'https:' && (!url.port || url.port === '443') && isGoogleImageHost;
+  } catch {
+    return false;
+  }
+}
+
+// Attach safe thumbnail metadata to a video record. The client uses the URL
+// only when a verified 1920x1080 WebP exists; otherwise it keeps using the
+// existing Drive proxy/placeholder path.
+function attachThumbnailInfo(video) {
+  if (!video || !video.id) return video;
+  const info = thumbnailService.describe(video.id);
+  if (info) video.aiThumbnail = info;
+  return video;
+}
+
 // Sample WebVTT subtitles
 const SAMPLE_SUBTITLES = {
   en: `WEBVTT\n\n1\n00:00:02.000 --> 00:00:06.000\n[Gentle morning forest breeze whispers]\n\n2\n00:00:08.500 --> 00:00:12.500\nA beautiful morning in the forest glade.\n\n3\n00:00:15.000 --> 00:00:19.000\nBig Buck wakes up to greet his woodland companions.\n`,
@@ -1589,7 +1956,7 @@ app.get('/api/health', (req, res) => {
       active: activeTranscodes,
       max: MAX_CONCURRENT_TRANSCODES,
       available: Math.max(0, MAX_CONCURRENT_TRANSCODES - activeTranscodes),
-      canWarmup: MAX_CONCURRENT_TRANSCODES > 1 && activeTranscodes < (MAX_CONCURRENT_TRANSCODES - 1)
+      canWarmup: canWarmupNow()
     }
   });
 });
@@ -1600,7 +1967,7 @@ app.get('/api/transcode-capacity', (req, res) => {
     activeTranscodes,
     maxConcurrentTranscodes: MAX_CONCURRENT_TRANSCODES,
     availableTranscodes: Math.max(0, MAX_CONCURRENT_TRANSCODES - activeTranscodes),
-    canWarmup: MAX_CONCURRENT_TRANSCODES > 1 && activeTranscodes < (MAX_CONCURRENT_TRANSCODES - 1)
+    canWarmup: canWarmupNow()
   });
 });
 
@@ -1820,126 +2187,6 @@ app.get('/api/apk/status', (req, res) => {
   res.json({ available: false });
 });
 
-// Public Fire TV Edition APK Download & Status Endpoints
-function findFireTvApkFile() {
-  const candidatePaths = [
-    path.join(__dirname, '../fire-tv-app/dist/errorrtube-firetv.apk'),
-    path.join(__dirname, '../client/public/errorrtube-firetv.apk'),
-    path.join(__dirname, '../client/dist/errorrtube-firetv.apk'),
-    path.join(__dirname, '../fire-tv-app/app/build/outputs/apk/release/app-release.apk')
-  ];
-  for (const p of candidatePaths) {
-    if (isReleaseApk(p)) {
-      return p;
-    }
-  }
-  return null;
-}
-
-app.get([
-  '/api/download-fire-tv-apk',
-  '/download/fire-tv-apk',
-  '/download/errorrtube-firetv.apk',
-  '/download/firetv.apk',
-  '/download/tv.apk',
-  '/errorrtube-firetv.apk',
-  '/errorrtubetv.apk',
-  '/firetv.apk',
-  '/firetv',
-  '/tv.apk',
-  '/tv'
-], (req, res, next) => {
-  const apkPath = findFireTvApkFile();
-  if (apkPath) {
-    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-    return res.download(apkPath, 'errorrTube-fire-tv.apk', (err) => {
-      if (err && !res.headersSent) {
-        console.error('[Fire TV APK Download] Failed to transmit APK:', err.message);
-        res.status(500).json({ error: 'Failed to download Fire TV APK file' });
-      }
-    });
-  }
-  res.status(404).json({
-    available: false,
-    error: 'Fire TV APK is not available yet',
-    message: 'The dedicated errorrTube for Amazon Fire TV APK has not been compiled or placed in fire-tv-app/dist/'
-  });
-});
-
-const fireTvApkHashCache = { path: null, mtimeMs: 0, sha256: null };
-
-function getFireTvApkSha256(apkPath, stat) {
-  if (fireTvApkHashCache.path === apkPath && fireTvApkHashCache.mtimeMs === stat.mtimeMs && fireTvApkHashCache.sha256) {
-    return fireTvApkHashCache.sha256;
-  }
-  try {
-    const fileBuf = fs.readFileSync(apkPath);
-    const hash = crypto.createHash('sha256').update(fileBuf).digest('hex');
-    fireTvApkHashCache.path = apkPath;
-    fireTvApkHashCache.mtimeMs = stat.mtimeMs;
-    fireTvApkHashCache.sha256 = hash;
-    return hash;
-  } catch (e) {
-    console.warn('[Fire TV Update] Failed to compute APK sha256:', e.message);
-    return null;
-  }
-}
-
-function getFireTvVersionMetadata(apkPath) {
-  const dir = path.dirname(apkPath);
-  const candidates = [
-    path.join(dir, 'version.json'),
-    path.join(dir, 'firetv-version.json'),
-    path.join(__dirname, '../fire-tv-app/dist/version.json'),
-    path.join(__dirname, '../fire-tv-app/dist/firetv-version.json')
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) {
-      try {
-        const data = JSON.parse(fs.readFileSync(c, 'utf8'));
-        if (data && typeof data.versionCode === 'number') {
-          return data;
-        }
-      } catch {}
-    }
-  }
-  return {
-    versionCode: 5,
-    versionName: '1.3.1-firetv',
-    minVersionCode: 1,
-    required: false,
-    releaseNotes: '• Fixed Cloudflare Access redirects being misread as a foreign server\n• Prevented stale server checks from replacing a newer connection\n• Refused updates without a SHA-256 checksum or verifiable signing certificate\n• Fixed update progress and install-permission states in the TV settings UI'
-  };
-}
-
-app.get(['/api/firetv-apk/status', '/api/firetv-apk/update'], (req, res) => {
-  const apkPath = findFireTvApkFile();
-  if (apkPath) {
-    try {
-      const stat = fs.statSync(apkPath);
-      const sha256 = getFireTvApkSha256(apkPath, stat);
-      const meta = getFireTvVersionMetadata(apkPath);
-
-      return res.json({
-        available: true,
-        versionCode: meta.versionCode || 5,
-        versionName: meta.versionName || '1.3.1-firetv',
-        minVersionCode: meta.minVersionCode || 1,
-        required: Boolean(meta.required),
-        filename: 'errorrTube-fire-tv.apk',
-        downloadUrl: '/api/download-fire-tv-apk',
-        sha256: sha256 || '',
-        size: stat.size,
-        releaseNotes: meta.releaseNotes || '',
-        updatedAt: stat.mtime
-      });
-    } catch {
-      return res.json({ available: false });
-    }
-  }
-  res.json({ available: false });
-});
-
 // Query detailed Telegram bot readiness and subscribers status
 app.get('/api/telegram/status', requireHostAdmin, (req, res) => {
   res.json(typeof telegramBot.getStatus === 'function' ? telegramBot.getStatus() : { isPolling: false, configured: false });
@@ -2144,60 +2391,6 @@ function getGoogleRedirectUri(req) {
 }
 
 // 2.5. OAuth 2.0 Backend Authorization Code Flow
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-/**
- * Some TV browsers suppress an automatic redirect to a private app URL scheme.
- * Render a small return page so the user can open the registered app link with
- * a direct remote-control action if the automatic handoff is blocked.
- */
-function sendFireTvAppReturn(res, callbackUrl, message) {
-  const escapedCallbackUrl = escapeHtml(callbackUrl);
-  const escapedMessage = escapeHtml(message);
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader(
-    'Content-Security-Policy',
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-  );
-  return res.status(200).type('html').send(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Return to errorrTube Fire TV</title>
-  <style>
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #09090b; color: #fff; font: 24px/1.5 Arial, sans-serif; }
-    main { width: min(720px, 84vw); padding: 40px; text-align: center; }
-    a { display: inline-block; margin-top: 24px; padding: 18px 30px; border-radius: 10px; background: #dc2626; color: #fff; font-weight: 700; text-decoration: none; }
-    a:focus { outline: 4px solid #fff; outline-offset: 4px; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>Return to errorrTube</h1>
-    <p>${escapedMessage}</p>
-    <a id="return-to-app" href="${escapedCallbackUrl}" tabindex="0">Open errorrTube Fire TV</a>
-    <p>If the app does not open automatically, select the button above.</p>
-  </main>
-  <script>
-    document.getElementById('return-to-app').focus();
-    window.setTimeout(function () {
-      window.location.href = document.getElementById('return-to-app').href;
-    }, 250);
-  </script>
-</body>
-</html>`);
-}
-
 app.get('/api/auth/config', (req, res) => {
   const owner = getOwnerAccountForLibrary();
   const library = getLibrarySourceStatus();
@@ -2231,7 +2424,7 @@ app.get('/api/auth/google', authStartLimiter, (req, res, next) => {
   const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '';
   const clientSecret = sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET || '';
   const isJson = req.query.format === 'json';
-  const clientType = req.query.client === 'firetv' ? 'firetv' : (req.query.client === 'android' ? 'android' : 'web');
+  const clientType = req.query.client === 'android' ? 'android' : 'web';
   const appNonce = typeof req.query.app_nonce === 'string' ? req.query.app_nonce.trim().slice(0, 128) : '';
   // Echo a well-formed nonce on early native-client failures so the app can
   // bind the error callback to the sign-in attempt that it started.
@@ -2241,13 +2434,6 @@ app.get('/api/auth/google', authStartLimiter, (req, res, next) => {
 
   const fail = (status, code, message) => {
     if (isJson) return res.status(status).json({ code, error: message });
-    if (clientType === 'firetv') {
-      return sendFireTvAppReturn(
-        res,
-        `errorrtubetv://auth/callback?error=${encodeURIComponent(message)}${nonceQuery}`,
-        'Sign-in could not be completed. Return to the TV app to try again.'
-      );
-    }
     if (clientType === 'android') {
       return res.redirect(`errorrtube://auth/callback?error=${encodeURIComponent(message)}${nonceQuery}`);
     }
@@ -2271,7 +2457,7 @@ app.get('/api/auth/google', authStartLimiter, (req, res, next) => {
   const inviteCode = typeof req.query.invite === 'string' ? req.query.invite.trim().slice(0, 256) : '';
   const purpose = req.query.purpose === 'library' ? 'library' : 'login';
 
-  if ((clientType === 'android' || clientType === 'firetv') && !/^[A-Za-z0-9_-]{16,128}$/.test(appNonce)) {
+  if (clientType === 'android' && !/^[A-Za-z0-9_-]{16,128}$/.test(appNonce)) {
     return fail(400, 'APP_NONCE_REQUIRED',
       'The client app must include a login nonce so the sign-in result can be bound to this login attempt. Update the app and try again.');
   }
@@ -2329,6 +2515,9 @@ app.get('/api/auth/google', authStartLimiter, (req, res, next) => {
   if (needsDriveScope) {
     authUrl.searchParams.append('access_type', 'offline');
     authUrl.searchParams.append('prompt', 'consent');
+    if (purpose === 'library' && req.account?.email) {
+      authUrl.searchParams.append('login_hint', req.account.email);
+    }
   } else {
     authUrl.searchParams.append('prompt', 'select_account');
   }
@@ -2349,19 +2538,11 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
   const hasState = Boolean(state && oauthStates.has(state));
   const oauthState = hasState ? oauthStates.get(state) : null;
   const isAndroidFlow = oauthState?.clientType === 'android';
-  const isFireTvFlow = oauthState?.clientType === 'firetv';
 
   const redirectAuthError = (message, code = 'OAUTH_ERROR') => {
     const errParam = encodeURIComponent(message || 'Google sign-in failed');
     const codeParam = encodeURIComponent(code);
     const nonceQuery = oauthState?.appNonce ? `&app_nonce=${encodeURIComponent(oauthState.appNonce)}` : '';
-    if (isFireTvFlow) {
-      return sendFireTvAppReturn(
-        res,
-        `errorrtubetv://auth/callback?error=${errParam}&code=${codeParam}${nonceQuery}`,
-        'Sign-in could not be completed. Return to the TV app to try again.'
-      );
-    }
     if (isAndroidFlow) {
       return res.redirect(`errorrtube://auth/callback?error=${errParam}&code=${codeParam}${nonceQuery}`);
     }
@@ -2523,12 +2704,8 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
 
       const userAgent = req.headers['user-agent'] || 'Browser';
       const clientIp = getClientIp(req);
-      const deviceType = oauthState.clientType === 'android'
-        ? 'android'
-        : (oauthState.clientType === 'firetv' ? 'firetv' : 'web');
-      const deviceName = deviceType === 'firetv'
-        ? 'Fire TV App'
-        : (deviceType === 'android' ? 'Android App' : userAgent);
+      const deviceType = oauthState.clientType === 'android' ? 'android' : 'web';
+      const deviceName = deviceType === 'android' ? 'Android App' : userAgent;
       const sessionRecord = accountManager.createDeviceSession({
         accountId: account.id,
         deviceName,
@@ -2537,32 +2714,21 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
         deviceType
       });
 
-      if (oauthState.clientType === 'android' || oauthState.clientType === 'firetv') {
+      if (oauthState.clientType === 'android') {
         const handoff = accountManager.createHandoff({
           accountId: account.id,
           sessionToken: sessionRecord.rawToken,
           appNonce: oauthState.appNonce || null,
-          clientType: oauthState.clientType,
-          // Fire TV users may need time to leave a browser page and foreground
-          // the app when Fire OS blocks a custom-scheme redirect.
-          ttlMs: oauthState.clientType === 'firetv' ? 5 * 60 * 1000 : 60 * 1000
+          clientType: oauthState.clientType
         });
-        const scheme = oauthState.clientType === 'firetv' ? 'errorrtubetv' : 'errorrtube';
-        logInfo(`[OAuth 2.0] ${oauthState.clientType} handoff created for ${account.email}`);
+        logInfo(`[OAuth 2.0] android handoff created for ${account.email}`);
         const nonceQuery = oauthState.appNonce ? `&app_nonce=${encodeURIComponent(oauthState.appNonce)}` : '';
-        const callbackUrl = `${scheme}://auth/callback?handoff=${encodeURIComponent(handoff.handoffCode)}${nonceQuery}`;
-        if (oauthState.clientType === 'firetv') {
-          return sendFireTvAppReturn(
-            res,
-            callbackUrl,
-            'Google sign-in is complete. Finish signing in on your TV.'
-          );
-        }
+        const callbackUrl = `errorrtube://auth/callback?handoff=${encodeURIComponent(handoff.handoffCode)}${nonceQuery}`;
         return res.redirect(callbackUrl);
       }
 
       setSessionCookie(req, res, sessionRecord.rawToken);
-      logInfo(`[OAuth 2.0] Multi-account sign-in success: ${account.email} (${sessionRecord.sessionId})`);
+      logInfo(`[OAuth 2.0] Multi-account sign-in success: ${account.email}`);
       return res.redirect('/?auth=success');
     }
 
@@ -2593,20 +2759,6 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
     logError('[OAuth 2.0] Token exchange error:', exchangeErr.stack || exchangeErr.message);
     return redirectAuthError(exchangeErr.message || 'Google sign-in failed during token exchange.', 'TOKEN_EXCHANGE_FAILED');
   }
-});
-
-// Recover a completed Fire TV login if the browser suppressed its app callback.
-// The nonce was generated and persisted by the app before OAuth began.
-app.post('/api/auth/handoff/pending', handoffPendingLimiter, (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  const { appNonce } = req.body || {};
-  if (typeof appNonce !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(appNonce)) {
-    return res.status(400).json({ code: 'APP_NONCE_REQUIRED', error: 'Missing or invalid appNonce' });
-  }
-
-  const handoff = accountManager.findPendingFireTvHandoff(appNonce);
-  if (!handoff) return res.status(204).end();
-  return res.json({ handoffCode: handoff.handoffCode });
 });
 
 // Single-use handoff exchange endpoint for Android Custom Tabs / system browser return
@@ -2664,30 +2816,63 @@ app.post('/api/auth/logout', sessionActionLimiter, (req, res) => {
   res.json({ success: true, message: 'Logged out successfully' });
 });
 
-// Device sessions management for authenticated user
+// Device-session rows are administrator evidence: names, browser/OS types,
+// addresses, identifiers, and timestamps reveal who signs in from where. Only
+// the owner/admin receives them (see also
+// GET /api/admin/accounts/:accountId/sessions).
+function serializeDeviceSession(session, currentSessionId) {
+  return {
+    id: session.sessionId,
+    sessionId: session.sessionId,
+    deviceId: session.deviceId,
+    deviceName: session.deviceName,
+    deviceType: session.clientType,
+    userAgent: session.deviceName,
+    ip: session.ip,
+    createdAt: session.createdAt,
+    lastUsedAt: session.lastUsedAt,
+    lastSeenAt: session.lastUsedAt,
+    expiresAt: session.expiresAt,
+    isCurrent: Boolean(currentSessionId && currentSessionId === session.sessionId)
+  };
+}
+
+// Device sessions for the signed-in account. A member only learns that this
+// device is signed in and how many other sessions exist: no device name, type,
+// user agent, IP address, session identifier, or timestamp is ever serialized
+// into a member response. The owner/admin keeps the detailed rows.
 app.get('/api/auth/devices', authMiddleware.requireAuth, (req, res) => {
-  if (isMultiUserMode() && req.accountId) {
-    const currentSessionId = req.session?.sessionId;
-    const sessions = accountManager.listSessionsForAccount(req.accountId).map(s => ({
-      id: s.sessionId,
-      sessionId: s.sessionId,
-      deviceId: s.deviceId,
-      deviceName: s.deviceName,
-      deviceType: s.clientType,
-      userAgent: s.deviceName,
-      ip: s.ip,
-      createdAt: s.createdAt,
-      lastUsedAt: s.lastUsedAt,
-      lastSeenAt: s.lastUsedAt,
-      expiresAt: s.expiresAt,
-      isCurrent: Boolean(currentSessionId && currentSessionId === s.sessionId)
-    }));
-    return res.json({ success: true, devices: sessions });
+  res.setHeader('Cache-Control', 'no-store');
+  if (!isMultiUserMode() || !req.accountId) {
+    return res.json({ success: true, devices: [] });
   }
-  res.json({ success: true, devices: [] });
+
+  const currentSessionId = req.session?.sessionId;
+  const sessions = accountManager.listSessionsForAccount(req.accountId);
+
+  if (req.account?.role !== 'owner') {
+    const otherSessionCount = sessions.filter(
+      (session) => !(currentSessionId && session.sessionId === currentSessionId)
+    ).length;
+    return res.json({
+      success: true,
+      selfService: {
+        currentDeviceSignedIn: Boolean(currentSessionId),
+        otherSessionCount
+      }
+    });
+  }
+
+  return res.json({
+    success: true,
+    devices: sessions.map((session) => serializeDeviceSession(session, currentSessionId))
+  });
 });
 
-app.post('/api/auth/devices/revoke', sessionActionLimiter, authMiddleware.requireAuth, (req, res) => {
+// Administrator-only: revoking a connected device ends another login, so it is
+// never available to a member. Members sign out the device they are using via
+// POST /api/auth/logout instead.
+app.post('/api/auth/devices/revoke', sessionActionLimiter, authMiddleware.requireAuth, requireSessionAdmin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const { sessionId, deviceId } = req.body || {};
   if (!sessionId && !deviceId) {
@@ -2722,7 +2907,7 @@ app.post('/api/auth/devices/revoke', sessionActionLimiter, authMiddleware.requir
 });
 
 // Revoke every other session while keeping the current browser/app signed in.
-app.post('/api/auth/devices/revoke-others', sessionActionLimiter, authMiddleware.requireAuth, (req, res) => {
+app.post('/api/auth/devices/revoke-others', sessionActionLimiter, authMiddleware.requireAuth, requireSessionAdmin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   if (!isMultiUserMode() || !req.accountId) {
     return res.status(404).json({ code: 'NOT_MULTI_USER', error: 'Session management is available in multi-user mode.' });
@@ -2756,27 +2941,66 @@ app.get('/api/admin/accounts', authMiddleware.requireAdmin, (req, res) => {
 });
 
 app.post('/api/admin/accounts/status', authMiddleware.requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const { accountId, status } = req.body || {};
-  if (!accountId || !['active', 'disabled'].includes(status)) {
-    return res.status(400).json({ error: 'Invalid accountId or status' });
+  if (typeof accountId !== 'string' || !accountId.trim() || !['active', 'disabled'].includes(status)) {
+    return res.status(400).json({ code: 'INVALID_ACCOUNT_REQUEST', error: 'Invalid accountId or status' });
   }
-  const acc = accountManager.getAccountById(accountId);
-  if (!acc) return res.status(404).json({ error: 'Account not found' });
+  const acc = accountManager.getAccountById(accountId.trim());
+  if (!acc) return res.status(404).json({ code: 'ACCOUNT_NOT_FOUND', error: 'Account not found' });
   if (acc.role === 'owner' && status === 'disabled') {
-    return res.status(400).json({ error: 'Cannot disable the owner account' });
+    return res.status(400).json({ code: 'OWNER_ACCOUNT_PROTECTED', error: 'Cannot disable the owner account' });
   }
-  accountManager.setAccountStatus(accountId, status);
+  accountManager.setAccountStatus(acc.id, status);
   if (status === 'disabled') {
-    accountManager.revokeAllSessionsForAccount(accountId);
+    // Disabling an account must also drop every live session it holds.
+    accountManager.revokeAllSessionsForAccount(acc.id);
   }
-  res.json({ success: true, accountId, status });
+  res.json({ success: true, accountId: acc.id, status });
 });
 
 app.post('/api/admin/accounts/revoke-sessions', authMiddleware.requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const { accountId } = req.body || {};
-  if (!accountId) return res.status(400).json({ error: 'accountId required' });
-  const count = accountManager.revokeAllSessionsForAccount(accountId);
-  res.json({ success: true, revokedCount: count });
+  if (typeof accountId !== 'string' || !accountId.trim()) {
+    return res.status(400).json({ code: 'INVALID_ACCOUNT_ID', error: 'accountId required' });
+  }
+  const acc = accountManager.getAccountById(accountId.trim());
+  if (!acc) return res.status(404).json({ code: 'ACCOUNT_NOT_FOUND', error: 'Account not found' });
+  const count = accountManager.revokeAllSessionsForAccount(acc.id);
+  res.json({ success: true, accountId: acc.id, revokedCount: count });
+});
+
+// Administrator-only: the detailed device/session view for a managed account.
+// Members never reach this route (requireAdmin), even with their own account id,
+// so one member can never read another member's device details.
+app.get('/api/admin/accounts/:accountId/sessions', authMiddleware.requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!isMultiUserMode()) {
+    return res.status(404).json({ code: 'NOT_MULTI_USER', error: 'Session management is available in multi-user mode.' });
+  }
+  const requestedId = typeof req.params.accountId === 'string' ? req.params.accountId.trim() : '';
+  if (!requestedId || requestedId.length > 200) {
+    return res.status(400).json({ code: 'INVALID_ACCOUNT_ID', error: 'accountId required' });
+  }
+  const account = accountManager.getAccountById(requestedId);
+  if (!account) return res.status(404).json({ code: 'ACCOUNT_NOT_FOUND', error: 'Account not found' });
+
+  const currentSessionId = req.session?.sessionId;
+  const sessions = accountManager.listSessionsForAccount(account.id)
+    .map((session) => serializeDeviceSession(session, currentSessionId));
+  return res.json({
+    success: true,
+    account: {
+      id: account.id,
+      email: account.email,
+      name: account.name,
+      role: account.role,
+      status: account.status,
+      sessionCount: sessions.length
+    },
+    sessions
+  });
 });
 
 function getInviteBaseUrl(req) {
@@ -2811,6 +3035,42 @@ app.get('/api/admin/invites', authMiddleware.requireAdmin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const invites = accountManager.listInvites().map((invite) => withInviteShareUrl(req, invite));
   res.json({ success: true, invites, inviteOnly: REQUIRE_INVITE });
+});
+
+// AI thumbnail administration. These routes are host/owner-only and expose no
+// provider credentials, prompts, or filesystem paths.
+app.get('/api/admin/thumbnails/status', requireHostAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ success: true, ...thumbnailService.getStatus() });
+});
+
+app.post('/api/admin/thumbnails/backfill', requireHostAdmin, (req, res) => {
+  const force = req.body?.force === true;
+  const requestedLimit = parseInt(req.body?.limit, 10);
+  const limit = Number.isFinite(requestedLimit) ? Math.min(10000, Math.max(0, requestedLimit)) : 0;
+  const ids = Array.isArray(req.body?.ids)
+    ? req.body.ids.filter((id) => typeof id === 'string').slice(0, 500)
+    : null;
+  const result = thumbnailService.backfill({ force, limit, ids });
+  res.status(202).json({ success: true, ...result });
+});
+
+// Safe upload/ingest hook: after an uploader has created a video in Drive, it
+// can report the stable Drive ID and metadata here so thumbnail generation
+// starts immediately instead of waiting for the next library listing.
+app.post('/api/admin/thumbnails/enqueue', requireHostAdmin, (req, res) => {
+  const video = req.body?.video || req.body;
+  const videoId = typeof video?.id === 'string' ? video.id : '';
+  if (!videoId || !/^[A-Za-z0-9_-]{1,256}$/.test(videoId)) {
+    return res.status(400).json({ code: 'INVALID_VIDEO_ID', error: 'A valid stable video id is required' });
+  }
+  const result = thumbnailService.enqueue({
+    id: videoId,
+    name: typeof video?.name === 'string' ? video.name : '',
+    description: typeof video?.description === 'string' ? video.description : '',
+    category: typeof video?.category === 'string' ? video.category : ''
+  }, { force: req.body?.force === true, reason: 'upload-hook' });
+  res.status(result.queued ? 202 : 200).json({ success: result.queued, ...result });
 });
 
 app.post('/api/admin/invites', adminWriteLimiter, authMiddleware.requireAdmin, (req, res) => {
@@ -2907,7 +3167,9 @@ app.post('/api/auth/refresh', (req, res, next) => {
   });
 });
 
-app.post('/api/auth/revoke', requireHostAdmin, async (req, res) => {
+// Revoking the shared Google Drive grant clears the owner's credentials, so it
+// stays owner/admin-only in multi-user mode.
+app.post('/api/auth/revoke', requireSharedLibraryAdmin, async (req, res) => {
   const tokenToRevoke = sharedSession.refreshToken || sharedSession.accessToken;
   if (tokenToRevoke) {
     try {
@@ -2972,10 +3234,14 @@ app.get('/api/session', async (req, res) => {
         isAdmin: isOwner,
         isOwner,
         accountId: req.account.id,
-        deviceId: req.session.deviceId,
-        sessionId: req.session.sessionId,
-        sessionExpiresAt: req.session.expiresAt,
-        tokenTimestamp: req.session.createdAt,
+        // Session identifiers and login timestamps are operator evidence, not
+        // member-facing data. The owner/admin still receives them.
+        ...(isOwner ? {
+          deviceId: req.session.deviceId,
+          sessionId: req.session.sessionId,
+          sessionExpiresAt: req.session.expiresAt,
+          tokenTimestamp: req.session.createdAt
+        } : {}),
         updatedAt: req.account.updatedAt,
         googleClientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
         watchHistory: userHistory
@@ -3098,7 +3364,7 @@ app.post('/api/session', (req, res, next) => {
       if (!persistentHistory.accounts) persistentHistory.accounts = {};
       if (!persistentHistory.accounts[req.account.id]) persistentHistory.accounts[req.account.id] = {};
       for (const [fileId, item] of Object.entries(watchHistory)) {
-        const mergedItem = mergeWatchRecord(persistentHistory.accounts[req.account.id][fileId] || {}, item);
+        const mergedItem = mergeWatchRecord(persistentHistory.accounts[req.account.id][fileId] || {}, item, { touch: false });
         persistentHistory.accounts[req.account.id][fileId] = mergedItem;
       }
       saveWatchHistoryDebounced();
@@ -3137,7 +3403,8 @@ app.post('/api/session', (req, res, next) => {
     for (const [fileId, item] of Object.entries(watchHistory)) {
       const mergedItem = mergeWatchRecord(
         (effectiveEmail && persistentHistory.users[effectiveEmail]?.[fileId]) || persistentHistory.global[fileId] || {},
-        item
+        item,
+        { touch: false }
       );
       if (effectiveEmail) {
         if (!persistentHistory.users[effectiveEmail]) persistentHistory.users[effectiveEmail] = {};
@@ -3278,12 +3545,164 @@ app.get('/api/history', (req, res) => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Recent watch history (last seven rolling days)
+// ---------------------------------------------------------------------------
+// A dedicated read model for the account menu's History screen. It filters the
+// existing per-account records by their stored `updatedAt`, never by aggregate
+// view counts, and resolves a display title for records created before titles
+// were persisted using the same authorized shared-library credentials as
+// /api/drive/metadata/:fileId. Old records stay stored; this endpoint is a view.
+const RECENT_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const RECENT_HISTORY_MAX_ENTRIES = 100;
+const RECENT_HISTORY_TITLE_LOOKUPS = 24;
+const RECENT_HISTORY_TITLE_CONCURRENCY = 4;
+const RECENT_HISTORY_TITLE_DEADLINE_MS = 6000;
+
+function isValidHistoryFileId(fileId) {
+  return typeof fileId === 'string' &&
+    fileId.length > 0 &&
+    fileId.length <= 256 &&
+    !fileId.includes('/') &&
+    !fileId.includes('\\');
+}
+
+function buildRecentHistoryEntries(history, now, windowMs = RECENT_HISTORY_WINDOW_MS) {
+  const since = now - windowMs;
+  const entries = [];
+  for (const [fileId, record] of Object.entries(history || {})) {
+    if (!isValidHistoryFileId(fileId) || !record || typeof record !== 'object') continue;
+    const updatedAt = Number(record.updatedAt);
+    // A small forward tolerance absorbs device clock skew, but a record from
+    // the future is not part of "the seven days before now".
+    if (!Number.isFinite(updatedAt) || updatedAt < since || updatedAt > now + 60 * 1000) continue;
+    const duration = Number.isFinite(Number(record.duration)) ? Math.max(0, Number(record.duration)) : 0;
+    const currentTime = Number.isFinite(Number(record.currentTime)) ? Math.max(0, Number(record.currentTime)) : 0;
+    const progress = Number.isFinite(Number(record.progress))
+      ? Math.max(0, Math.min(100, Math.round(Number(record.progress))))
+      : 0;
+    entries.push({
+      id: fileId,
+      title: sanitizeHistoryTitle(record.title),
+      currentTime,
+      duration,
+      progress,
+      watched: Boolean(record.watched || progress >= 90),
+      updatedAt
+    });
+  }
+  entries.sort((a, b) => (b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id));
+  return entries;
+}
+
+async function getHistoryMetadataCredentials(req) {
+  if (isMultiUserMode()) {
+    return getSharedLibraryCredentials();
+  }
+  const rawToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') || sharedSession.accessToken;
+  const token = (rawToken && !expiredTokens.has(rawToken)) ? rawToken : null;
+  return { token, apiKey: sharedSession.apiKey || null };
+}
+
+async function fetchHistoryFileMetadata(fileId, credentials, timeoutMs) {
+  const cached = metadataCache.get(fileId);
+  if (cached && (Date.now() - cached.timestamp < METADATA_TTL_MS)) {
+    return cached.data;
+  }
+  const params = { fields: 'id, name', supportsAllDrives: true };
+  if (credentials.apiKey) params.key = credentials.apiKey;
+  const headers = {};
+  if (credentials.token) headers.Authorization = `Bearer ${credentials.token}`;
+  const response = await axios.get(`${GOOGLE_DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`, {
+    headers,
+    params,
+    timeout: Math.max(1000, timeoutMs)
+  });
+  metadataCache.set(fileId, { data: response.data, timestamp: Date.now() });
+  return response.data;
+}
+
+// Drive file names include a video extension; the library strips it for display,
+// so history titles resolved from Drive metadata match the rest of the product.
+function stripMediaFileExtension(value) {
+  return String(value || '').replace(/\.(mp4|m4v|mkv|webm|mov|avi|wmv|flv|mpg|mpeg|ts|m2ts)$/i, '');
+}
+
+// Resolve titles only for legacy records that predate title persistence. The
+// work is bounded (count, concurrency, and a total deadline) so history reads
+// stay fast even when Drive is slow or unavailable.
+async function fillMissingHistoryTitles(req, entries) {
+  const missing = entries.filter((entry) => !entry.title).slice(0, RECENT_HISTORY_TITLE_LOOKUPS);
+  if (!missing.length) return;
+
+  let credentials;
+  try {
+    credentials = await getHistoryMetadataCredentials(req);
+  } catch {
+    return;
+  }
+  if (!credentials || (!credentials.token && !credentials.apiKey)) return;
+
+  const deadline = Date.now() + RECENT_HISTORY_TITLE_DEADLINE_MS;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < missing.length && Date.now() < deadline) {
+      const entry = missing[cursor];
+      cursor += 1;
+      try {
+        if (!(await canAccessLibraryFileOrAllowedMultiverse(req, entry.id))) continue;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return;
+        const metadata = await fetchHistoryFileMetadata(entry.id, credentials, remaining);
+        const title = sanitizeHistoryTitle(stripMediaFileExtension(metadata?.name));
+        if (title) entry.title = title;
+      } catch {
+        // Leave the title empty; the client renders a safe fallback.
+      }
+    }
+  };
+
+  const workers = Math.min(RECENT_HISTORY_TITLE_CONCURRENCY, missing.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+}
+
+// Seven rolling days of the authenticated account's own watch history,
+// newest activity first. Account scope always comes from the session.
+app.get('/api/history/recent', async (req, res) => {
+  if (!requireDeviceOrLocal(req, res)) return;
+  res.setHeader('Cache-Control', 'no-store');
+
+  const now = Date.now();
+  let history = {};
+  if (isMultiUserMode()) {
+    history = (persistentHistory.accounts && persistentHistory.accounts[req.accountId]) || {};
+  } else {
+    const sessionEmail = (sharedSession.userEmail || '').trim().toLowerCase();
+    const requestedEmail = String(req.query.userEmail || req.query.email || '').trim().toLowerCase();
+    history = getWatchHistoryForEmail(sessionEmail || requestedEmail);
+  }
+
+  const all = buildRecentHistoryEntries(history, now);
+  const entries = all.slice(0, RECENT_HISTORY_MAX_ENTRIES);
+  await fillMissingHistoryTitles(req, entries);
+
+  return res.json({
+    success: true,
+    windowDays: 7,
+    since: now - RECENT_HISTORY_WINDOW_MS,
+    now,
+    entries,
+    truncated: all.length > entries.length
+  });
+});
+
 app.post('/api/history', (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
-  const { fileId, currentTime, duration, progress, watched, userEmail } = req.body || {};
+  const { fileId, currentTime, duration, progress, watched, userEmail, title } = req.body || {};
   if (!fileId || typeof fileId !== 'string' || fileId.length > 256 || fileId.includes('/') || fileId.includes('\\')) {
     return res.status(400).json({ error: 'Missing or invalid fileId' });
   }
+  const safeTitle = sanitizeHistoryTitle(title);
 
   const safeCurrentTime = Number.isFinite(Number(currentTime)) ? Math.max(0, Number(currentTime)) : 0;
   const safeDuration = Number.isFinite(Number(duration)) ? Math.max(0, Number(duration)) : 0;
@@ -3300,7 +3719,8 @@ app.post('/api/history', (req, res) => {
       currentTime: safeCurrentTime,
       duration: safeDuration,
       progress: safeWatched ? 100 : safeProgress,
-      watched: safeWatched
+      watched: safeWatched,
+      title: safeTitle
     });
 
     persistentHistory.accounts[accountId][fileId] = updatedRecord;
@@ -3329,7 +3749,8 @@ app.post('/api/history', (req, res) => {
     currentTime: safeCurrentTime,
     duration: safeDuration,
     progress: safeWatched ? 100 : safeProgress,
-    watched: safeWatched
+    watched: safeWatched,
+    title: safeTitle
   });
 
   // Permanently save under the Gmail user account
@@ -3450,7 +3871,7 @@ app.post('/api/views', (req, res) => {
   });
 });
 
-app.delete('/api/session', requireHostAdmin, (req, res) => {
+app.delete('/api/session', requireSharedLibraryAdmin, (req, res) => {
   const currentGlobalHistory = getWatchHistoryForEmail('');
   sharedSession = {
     accessToken: '',
@@ -3475,7 +3896,7 @@ app.get('/api/demo/files', (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
   res.json({
     folders: DEMO_FOLDERS,
-    files: DEMO_VIDEOS.map(v => ({
+    files: DEMO_VIDEOS.map(v => attachThumbnailInfo({
       ...v,
       viewCount: (typeof persistentViewCounts[v.id] === 'number') ? persistentViewCounts[v.id] : 0
     }))
@@ -3596,6 +4017,9 @@ app.get('/api/drive/files', async (req, res) => {
   if (requestedFolderIsMultiverse && !isMultiverseAllowed(req)) {
     return sendMultiverseDenied(res);
   }
+  const requestedFolderInsideLibrary = isMultiUserMode()
+    ? await isWithinSharedLibraryRoot(effectiveFolderId, listingCredentials)
+    : true;
 
   const queryParts = ['trashed = false'];
 
@@ -3751,11 +4175,51 @@ app.get('/api/drive/files', async (req, res) => {
           };
         });
 
+        const cachedInfo = mediaInfoCache.get(video.id) || null;
+        const metaDuration = Number(video.videoMediaMetadata?.durationMillis) / 1000;
+        const durationSeconds = Number.isFinite(metaDuration) && metaDuration > 0
+          ? metaDuration
+          : (Number(cachedInfo?.duration) > 0 ? Number(cachedInfo.duration) : null);
+        const bitrateKbps = Number(cachedInfo?.bitrateKbps) > 0
+          ? Math.round(Number(cachedInfo.bitrateKbps))
+          : estimateBitrateKbps({ sizeBytes: video.size, durationSeconds });
+        const width = Number(cachedInfo?.width) || Number(video.videoMediaMetadata?.width) || 0;
+        const height = Number(cachedInfo?.height) || Number(video.videoMediaMetadata?.height) || 0;
+        const deliveryCeilingKbps = bitrateCeilingForDimensions(width, height, STREAM_MAX_OUTPUT_BITRATE_KBPS);
+        const fitsDeliveryCeiling = bitrateKbps === null || bitrateKbps <= deliveryCeilingKbps * 1.05;
+        let mediaInfo = cachedInfo
+          ? {
+            ...cachedInfo,
+            bitrateKbps: cachedInfo.bitrateKbps || bitrateKbps,
+            deliveryCeilingKbps,
+            maxOutputBitrateKbps: STREAM_MAX_OUTPUT_BITRATE_KBPS,
+            qualityLevels: availableQualityTiers(width, height, STREAM_MAX_OUTPUT_BITRATE_KBPS),
+            canDirectStream: Boolean(cachedInfo.canDirectStream) && fitsDeliveryCeiling
+          }
+          : null;
+        if (!mediaInfo && !fitsDeliveryCeiling) {
+          // Start the player in converted mode before its first direct range
+          // request can fill the client buffer at an undeliverable bitrate.
+          mediaInfo = {
+            audioTracks: [],
+            videoCodec: 'unknown',
+            needsVideoTranscode: false,
+            canDirectStream: false,
+            duration: durationSeconds,
+            width,
+            height,
+            bitrateKbps,
+            deliveryCeilingKbps,
+            maxOutputBitrateKbps: STREAM_MAX_OUTPUT_BITRATE_KBPS,
+            qualityLevels: availableQualityTiers(width, height, STREAM_MAX_OUTPUT_BITRATE_KBPS)
+          };
+        }
+
         return {
           ...video,
           isFolder: false,
           subtitles: matchedSubs,
-          mediaInfo: mediaInfoCache.get(video.id) || null,
+          mediaInfo,
           viewCount: (typeof persistentViewCounts[video.id] === 'number') ? persistentViewCounts[video.id] : 0
         };
       });
@@ -3791,15 +4255,53 @@ app.get('/api/drive/files', async (req, res) => {
     });
 
     // Remember the catalog graph so members can only open folders and media
-    // that this authenticated listing actually returned.
-    if (effectiveFolderId && effectiveFolderId !== 'root') rememberLibraryFolder(effectiveFolderId);
-    dedupedFolders.forEach(folder => rememberLibraryFolder(folder.id));
-    dedupedVideos.forEach(video => {
-      rememberLibraryFile(video.id);
-      if (Array.isArray(video.subtitles)) {
-        video.subtitles.forEach(subtitle => rememberLibraryFile(subtitle.id));
+    // that an authenticated listing under the shared root actually returned.
+    if (requestedFolderInsideLibrary) {
+      if (effectiveFolderId && effectiveFolderId !== 'root') rememberLibraryFolder(effectiveFolderId);
+      dedupedFolders.forEach(folder => rememberLibraryFolder(folder.id));
+      dedupedVideos.forEach(video => {
+        rememberLibraryFile(video.id);
+        if (Array.isArray(video.subtitles)) {
+          video.subtitles.forEach(subtitle => rememberLibraryFile(subtitle.id));
+        }
+      });
+      // Subtitle files can land on a later Drive page than their video, so
+      // remember every returned subtitle independently of page-local matching.
+      subFiles.forEach(subtitle => rememberLibraryFile(subtitle.id));
+    }
+
+    // Catalog every video this authenticated listing returned. `accessVerified`
+    // records that this server saw the file through Drive; `restricted` keeps the
+    // multiverse collection out of member-facing catalog surfaces.
+    if (!search && dedupedVideos.length && requestedFolderInsideLibrary) {
+      try {
+        catalogService.observeVideos(dedupedVideos, {
+          folderId: requestedFolderIsMultiverse ? effectiveFolderId : (isRoot ? '' : effectiveFolderId),
+          folderName: requestedFolderIsMultiverse ? MULTIVERSE_FOLDER_NAME : '',
+          reason: 'drive-listing',
+          accessVerified: true,
+          restricted: Boolean(requestedFolderIsMultiverse)
+        });
+      } catch (catalogErr) {
+        console.warn('[Catalog] Could not observe listing:', catalogErr.message);
       }
-    });
+    }
+
+    // Newly uploaded Drive videos appear in this listing. Observe them after the
+    // listing has succeeded so thumbnail generation never delays the response.
+    // The same hook catalogs existing library videos for resumable backfills.
+    // In multi-user mode, only the owner may start paid image-generation jobs.
+    try {
+      if (requestedFolderInsideLibrary) {
+        thumbnailService.observeVideos(dedupedVideos, {
+          reason: 'drive-listing',
+          enqueue: !isMultiUserMode() || req.account?.role === 'owner'
+        });
+      }
+    } catch (thumbErr) {
+      console.warn('[Thumbnails] Could not observe listing:', thumbErr.message);
+    }
+    dedupedVideos.forEach(attachThumbnailInfo);
 
     res.json({
       folders: dedupedFolders,
@@ -3897,7 +4399,7 @@ app.get('/api/drive/metadata/:fileId', async (req, res) => {
   if (fileId.startsWith('demo-')) {
     const demo = DEMO_VIDEOS.find(d => d.id === fileId);
     if (!demo) return res.status(404).json({ code: 'NOT_FOUND', error: 'Demo video not found' });
-    return res.json({
+    return res.json(attachThumbnailInfo({
       id: demo.id,
       name: demo.name,
       mimeType: demo.mimeType,
@@ -3906,7 +4408,7 @@ app.get('/api/drive/metadata/:fileId', async (req, res) => {
       permissions: [{ role: 'reader', type: 'anyone' }],
       videoMediaMetadata: demo.videoMediaMetadata,
       thumbnailLink: demo.thumbnailLink
-    });
+    }));
   }
 
   if (!(await canAccessLibraryFileOrAllowedMultiverse(req, fileId))) {
@@ -3945,7 +4447,7 @@ app.get('/api/drive/metadata/:fileId', async (req, res) => {
   const scopedKey = getScopedCacheKey(req, fileId);
   const cached = metadataCache.get(scopedKey);
   if (cached && (Date.now() - cached.timestamp < METADATA_TTL_MS)) {
-    return res.json(cached.data);
+    return res.json(attachThumbnailInfo({ ...cached.data }));
   }
 
   try {
@@ -3984,7 +4486,7 @@ app.get('/api/drive/metadata/:fileId', async (req, res) => {
       fileSizeCache.set(scopedKey, parseInt(data.size, 10));
     }
     metadataCache.set(scopedKey, { data, timestamp: Date.now() });
-    res.json(data);
+    res.json(attachThumbnailInfo({ ...data }));
   } catch (err) {
     const mapped = mapDriveError(err, `get_metadata:${fileId}`);
     res.status(mapped.status).json(mapped.body);
@@ -3998,10 +4500,34 @@ const resolvedThumbCache = new Map();
 app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
   if (!requireDeviceOrLocal(req, res)) return;
   const { fileId } = req.params;
+  if (typeof fileId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(fileId)) {
+    return res.status(400).json({ code: 'INVALID_FILE_ID', error: 'Invalid fileId format' });
+  }
   if (!fileId.startsWith('demo-') && !(await canAccessLibraryFileOrAllowedMultiverse(req, fileId))) {
     return res.status(403).json({ code: 'LIBRARY_FILE_NOT_AUTHORIZED', error: 'File is not part of the shared library' });
   }
   if (!fileId.startsWith('demo-') && !(await canAccessMultiverseAsset(req, res, fileId))) return;
+
+  // Prefer the validated AI-generated 1920x1080 WebP. The version query is
+  // stable per generation, so the immutable response is cached until a forced
+  // regeneration replaces the file. If no thumbnail exists, continue with the
+  // existing Drive image / entertainment artwork / SVG placeholder fallbacks.
+  const generatedThumbnail = thumbnailService.getServedFilePath(fileId);
+  if (generatedThumbnail) {
+    res.setHeader('Content-Type', 'image/webp');
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.sendFile(generatedThumbnail.filePath);
+  }
+
+  // While a job is queued, keep fallback images short-lived so a later page
+  // load picks up the generated WebP instead of a day-old cached fallback.
+  const pendingThumbnail = thumbnailService.describe(fileId);
+  const fallbackCacheControl = pendingThumbnail &&
+    (pendingThumbnail.status === 'pending' || pendingThumbnail.status === 'processing')
+    ? 'private, max-age=30'
+    : null;
+
   let token = null;
   let apiKey = null;
 
@@ -4021,10 +4547,11 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
       try {
         const thumbRes = await axios.get(demo.thumbnailLink, { responseType: 'stream' });
         res.setHeader('Content-Type', thumbRes.headers['content-type'] || 'image/jpeg');
-        res.setHeader('Cache-Control', 'private, max-age=86400');
+        res.setHeader('Cache-Control', fallbackCacheControl || 'private, max-age=86400');
         return thumbRes.data.pipe(res);
       } catch {
         res.setHeader('Content-Type', 'image/svg+xml');
+        res.setHeader('Cache-Control', fallbackCacheControl || 'no-store');
         return res.send(getPlaceholderSvg(demo.name, 'MP4'));
       }
     }
@@ -4032,6 +4559,7 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
 
   if (!token && !apiKey) {
     res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', fallbackCacheControl || 'no-store');
     return res.send(getPlaceholderSvg('Drive Video', 'VIDEO'));
   }
 
@@ -4040,10 +4568,15 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
     if (token) headers.Authorization = `Bearer ${token}`;
 
     const scopedKey = getScopedCacheKey(req, fileId);
-    let thumbUrl = req.query.thumbUrl || resolvedThumbCache.get(scopedKey);
-    let fileName = req.query.name || 'Video';
+    // Never accept a thumbnail URL from the caller: the Drive bearer token
+    // below is owner-scoped in multi-user mode and must not reach an arbitrary
+    // host supplied in a query string.
+    let thumbUrl = resolvedThumbCache.get(scopedKey);
+    if (!isTrustedDriveThumbnailUrl(thumbUrl)) thumbUrl = null;
+    let fileName = 'Video';
 
-    // If thumbnail URL not provided by client, query Google Drive metadata
+    // If the server has not cached a trusted Google thumbnail URL yet, query
+    // Google Drive metadata and validate its URL before using the owner token.
     if (!thumbUrl) {
       const metaParams = {
         fields: 'id, name, thumbnailLink, mimeType',
@@ -4060,7 +4593,7 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
       } catch (metaErr) {
         if (metaErr.response?.status === 401 && apiKey && token) {
           metaRes = await axios.get(`${GOOGLE_DRIVE_API_BASE}/files/${fileId}`, {
-            params,
+            params: metaParams,
             headers: {}
           });
         } else {
@@ -4069,7 +4602,7 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
       }
 
       const file = metaRes.data;
-      thumbUrl = file.thumbnailLink;
+      thumbUrl = isTrustedDriveThumbnailUrl(file.thumbnailLink) ? file.thumbnailLink : null;
       fileName = file.name || fileName;
       if (thumbUrl) {
         resolvedThumbCache.set(scopedKey, thumbUrl);
@@ -4099,13 +4632,14 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
               timeout: 6000
             });
             res.setHeader('Content-Type', streamRes.headers['content-type'] || 'image/jpeg');
-            res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+            res.setHeader('Cache-Control', fallbackCacheControl || 'public, max-age=604800, immutable');
             return streamRes.data.pipe(res);
           }
         } catch {}
       }
 
       res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Cache-Control', fallbackCacheControl || 'no-store');
       return res.send(getPlaceholderSvg(fileName, fileName.split('.').pop() || 'MP4'));
     }
 
@@ -4118,14 +4652,16 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
       imageRes = await axios.get(highResThumb, {
         headers,
         responseType: 'stream',
-        timeout: 8000
+        timeout: 8000,
+        maxRedirects: 0
       });
     } catch (thumbErr) {
       if (headers.Authorization) {
         try {
           imageRes = await axios.get(highResThumb, {
             responseType: 'stream',
-            timeout: 8000
+            timeout: 8000,
+            maxRedirects: 0
           });
         } catch {
           throw thumbErr;
@@ -4136,12 +4672,13 @@ app.get('/api/drive/thumbnail/:fileId', async (req, res) => {
     }
 
     res.setHeader('Content-Type', imageRes.headers['content-type'] || 'image/jpeg');
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Cache-Control', fallbackCacheControl || 'private, max-age=86400');
     imageRes.data.pipe(res);
   } catch (err) {
     // Graceful fallback to SVG poster
-    const fallbackTitle = req.query.name || 'Video Stream';
+    const fallbackTitle = 'Video Stream';
     res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', fallbackCacheControl || 'no-store');
     res.send(getPlaceholderSvg(fallbackTitle, fallbackTitle.split('.').pop() || 'MP4'));
   }
 });
@@ -4246,6 +4783,9 @@ app.get('/api/drive/folders', async (req, res) => {
   if (parentIsMultiverse && !isMultiverseAllowed(req)) {
     return sendMultiverseDenied(res);
   }
+  const parentInsideLibrary = isMultiUserMode()
+    ? await isWithinSharedLibraryRoot(parentId, folderCredentials)
+    : true;
 
   if (!token && !apiKey) {
     const guidance = isMultiUserMode() ? getLibraryGuidance(req) : null;
@@ -4325,8 +4865,10 @@ app.get('/api/drive/folders', async (req, res) => {
       allFolders.forEach(folder => { if (folder?.id) markMultiverseProtected(folder.id); });
     }
     const formattedFolders = filterMultiverseFolders(req, allFolders.map(f => folderArtwork.attachFolderArtwork(f)));
-    if (parentId && parentId !== 'root') rememberLibraryFolder(parentId);
-    formattedFolders.forEach(folder => rememberLibraryFolder(folder.id));
+    if (parentInsideLibrary) {
+      if (parentId && parentId !== 'root') rememberLibraryFolder(parentId);
+      formattedFolders.forEach(folder => rememberLibraryFolder(folder.id));
+    }
     res.json({ folders: formattedFolders });
   } catch (err) {
     const status = err.response?.status || 500;
@@ -4419,17 +4961,16 @@ function parseByteRange(rangeHeader, totalSize) {
   return { start, end };
 }
 
-async function fetchFromDriveWithAuthFallback({ driveUrl, headers, abortSignal, apiKey, token }) {
-  const reqHeaders = { ...headers };
-  if (token && !expiredTokens.has(token)) {
-    reqHeaders.Authorization = `Bearer ${token}`;
-  }
+async function fetchFromDriveWithAuthFallback({ driveUrl, headers, abortSignal, apiKey, token, onTokenRefreshed = null }) {
+  let attemptedToken = token && !expiredTokens.has(token) ? token : null;
 
-  try {
-    return await axios({
+  const requestDrive = (accessToken) => {
+    const requestHeaders = { ...headers };
+    if (accessToken) requestHeaders.Authorization = `Bearer ${accessToken}`;
+    return axios({
       method: 'get',
       url: driveUrl,
-      headers: reqHeaders,
+      headers: requestHeaders,
       responseType: 'stream',
       httpsAgent: streamingHttpsAgent,
       httpAgent: streamingHttpAgent,
@@ -4439,19 +4980,71 @@ async function fetchFromDriveWithAuthFallback({ driveUrl, headers, abortSignal, 
       timeout: 0,
       signal: abortSignal
     });
+  };
+
+  let failure;
+  try {
+    return await requestDrive(attemptedToken);
   } catch (err) {
-    const isAuthErr = err.response?.status === 401 || err.response?.status === 403;
-    if (isAuthErr && token) {
-      expiredTokens.add(token);
-      if (sharedSession.accessToken === token) {
-        sharedSession.accessToken = null;
-        saveSession();
-      }
+    failure = err;
+  }
+
+  // Streaming axios errors expose the Google JSON as a Readable response body.
+  // Capture only a bounded, sanitized prefix so the real Drive reason is known.
+  let details = await captureDriveErrorDetails(failure);
+  let status = failure?.response?.status;
+  let authLike = status === 401 || (status === 403 && shouldInvalidateDriveToken(status, details.reason));
+
+  if (authLike && attemptedToken) {
+    logWarn(`[Drive Auth] Drive rejected the stream credential (status=${status || 'NETWORK_ERR'} reason="${details.reason || 'none'}" msg="${details.message || ''}"); invalidating the cached library token and retrying once.`);
+    expiredTokens.add(attemptedToken);
+    // In multi-user mode the owner library maintains a separate access-token
+    // cache. Without this invalidation a rejected token stayed "valid" in that
+    // cache and every later playback request reused it until the process was
+    // restarted, which made the whole library unstreamable.
+    invalidateLibraryToken();
+    if (sharedSession.accessToken === attemptedToken) {
+      sharedSession.accessToken = null;
+      saveSession();
     }
-    if (isAuthErr && apiKey) {
-      const cleanHeaders = { ...headers };
-      delete cleanHeaders.Authorization;
-      const keyUrl = driveUrl.includes('key=') ? driveUrl : `${driveUrl}&key=${apiKey}`;
+
+    try {
+      const refreshedToken = isMultiUserMode()
+        ? await libraryConnection.getAccessToken()
+        : (sharedSession.refreshToken ? await refreshAccessTokenWithGoogle() : null);
+      if (refreshedToken && refreshedToken !== attemptedToken) {
+        attemptedToken = refreshedToken;
+        try {
+          const refreshedResponse = await requestDrive(refreshedToken);
+          if (typeof onTokenRefreshed === 'function') {
+            try { onTokenRefreshed(refreshedToken); } catch {}
+          }
+          logInfo('[Drive Auth] Refreshed library credential accepted for the stream retry.');
+          return refreshedResponse;
+        } catch (retryErr) {
+          failure = retryErr;
+          details = await captureDriveErrorDetails(retryErr);
+          status = retryErr?.response?.status;
+          authLike = status === 401 || (status === 403 && shouldInvalidateDriveToken(status, details.reason));
+          if (authLike) {
+            expiredTokens.add(refreshedToken);
+            // Do not leave the just-rejected replacement token in the owner
+            // library cache; otherwise every subsequent request would ignore
+            // it and call Drive without Authorization.
+            invalidateLibraryToken();
+          }
+        }
+      }
+    } catch (refreshErr) {
+      logWarn(`[Drive Auth] Access-token refresh failed while recovering a rejected stream credential: ${refreshErr.message}`);
+    }
+  }
+
+  if ((status === 401 || status === 403) && apiKey) {
+    const cleanHeaders = { ...headers };
+    delete cleanHeaders.Authorization;
+    const keyUrl = driveUrl.includes('key=') ? driveUrl : `${driveUrl}&key=${apiKey}`;
+    try {
       return await axios({
         method: 'get',
         url: keyUrl,
@@ -4465,9 +5058,13 @@ async function fetchFromDriveWithAuthFallback({ driveUrl, headers, abortSignal, 
         timeout: 0,
         signal: abortSignal
       });
+    } catch (keyErr) {
+      await captureDriveErrorDetails(keyErr);
+      throw keyErr;
     }
-    throw err;
   }
+
+  throw failure;
 }
 
 async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, apiKey, token, isInternalProxy = false }) {
@@ -4494,8 +5091,8 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
 
   let isTerminated = false;
   let activeUpstreamStream = null;
+  let activeUpstreamPump = null;
   let activeAbortController = new AbortController();
-  let stallTimeoutTimer = null;
   let headerTimeoutTimer = null;
   let headerTimedOut = false;
   let bytesDelivered = 0;
@@ -4504,6 +5101,12 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
   let streamRangeEnd = null;
   let cachedTotalSize = knownSize || null;
   let recoveryAttempts = 0;
+  // If the first request refreshes an expired owner token, range recovery must
+  // reuse the replacement rather than retrying the rejected credential.
+  let activeDriveToken = token;
+  const rememberRefreshedToken = (nextToken) => {
+    if (nextToken) activeDriveToken = nextToken;
+  };
   const MAX_RECOVERY_ATTEMPTS = STREAM_TIMEOUTS.maxUpstreamRecoveryAttempts;
   const STALL_TIMEOUT_MS = STREAM_TIMEOUTS.upstreamStallMs;
   const HEADER_TIMEOUT_MS = STREAM_TIMEOUTS.upstreamHeaderMs;
@@ -4533,13 +5136,12 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
     if (isTerminated) return;
     isTerminated = true;
     clearHeaderTimeout();
-    if (stallTimeoutTimer) {
-      clearTimeout(stallTimeoutTimer);
-      stallTimeoutTimer = null;
+    if (activeUpstreamPump) {
+      activeUpstreamPump.stop();
+      activeUpstreamPump = null;
     }
     try { activeAbortController.abort(); } catch {}
     if (activeUpstreamStream) {
-      try { activeUpstreamStream.unpipe(res); } catch {}
       try { activeUpstreamStream.destroy(); } catch {}
       activeUpstreamStream = null;
     }
@@ -4552,56 +5154,50 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
 
   function pumpUpstream(upstreamStream) {
     activeUpstreamStream = upstreamStream;
+    if (activeUpstreamPump) {
+      activeUpstreamPump.stop();
+      activeUpstreamPump = null;
+    }
 
-    const resetStallWatchdog = () => {
-      if (stallTimeoutTimer) clearTimeout(stallTimeoutTimer);
-      if (isTerminated || res.writableEnded || res.destroyed) return;
-      stallTimeoutTimer = setTimeout(() => {
+    activeUpstreamPump = attachBackpressureAwareUpstream({
+      upstreamStream,
+      res,
+      stallTimeoutMs: STALL_TIMEOUT_MS,
+      isAborted: () => isTerminated || res.writableEnded || res.destroyed,
+      onBytes: (count) => {
+        bytesDelivered += count;
+      },
+      onStall: () => {
         console.warn(`[Stream Gateway] Upstream stall detected after ${bytesDelivered} bytes for ${fileId}; attempting seamless range recovery.`);
         handleStreamBreakage(new Error('Upstream stalled'));
-      }, STALL_TIMEOUT_MS);
-    };
-
-    resetStallWatchdog();
-
-    upstreamStream.on('data', (chunk) => {
-      bytesDelivered += chunk.length;
-      resetStallWatchdog();
-    });
-
-    upstreamStream.on('end', () => {
-      if (stallTimeoutTimer) clearTimeout(stallTimeoutTimer);
-      if (isTerminated || res.writableEnded || res.destroyed) return;
-
-      if (totalExpectedBytes !== null && bytesDelivered < totalExpectedBytes) {
-        console.warn(`[Stream Gateway] Upstream ended prematurely (${bytesDelivered}/${totalExpectedBytes} bytes) for ${fileId}; attempting recovery.`);
-        handleStreamBreakage(new Error('Premature EOF'));
-      } else {
-        cleanup();
-        try { res.end(); } catch {}
+      },
+      onEnd: () => {
+        if (isTerminated || res.writableEnded || res.destroyed) return;
+        if (totalExpectedBytes !== null && bytesDelivered < totalExpectedBytes) {
+          console.warn(`[Stream Gateway] Upstream ended prematurely (${bytesDelivered}/${totalExpectedBytes} bytes) for ${fileId}; attempting recovery.`);
+          handleStreamBreakage(new Error('Premature EOF'));
+        } else {
+          cleanup();
+          try { res.end(); } catch {}
+        }
+      },
+      onError: (err) => {
+        if (isTerminated || res.writableEnded || res.destroyed) return;
+        console.warn(`[Stream Gateway] Upstream error for ${fileId}: ${err.message}; attempting recovery.`);
+        handleStreamBreakage(err);
       }
     });
-
-    upstreamStream.on('error', (err) => {
-      if (stallTimeoutTimer) clearTimeout(stallTimeoutTimer);
-      if (isTerminated || res.writableEnded || res.destroyed) return;
-      console.warn(`[Stream Gateway] Upstream error for ${fileId}: ${err.message}; attempting recovery.`);
-      handleStreamBreakage(err);
-    });
-
-    upstreamStream.pipe(res, { end: false });
   }
 
   async function handleStreamBreakage(err) {
     if (isTerminated || res.writableEnded || res.destroyed) return;
     clearHeaderTimeout();
-    if (stallTimeoutTimer) {
-      clearTimeout(stallTimeoutTimer);
-      stallTimeoutTimer = null;
+    if (activeUpstreamPump) {
+      activeUpstreamPump.stop();
+      activeUpstreamPump = null;
     }
 
     if (activeUpstreamStream) {
-      try { activeUpstreamStream.unpipe(res); } catch {}
       try { activeUpstreamStream.destroy(); } catch {}
       activeUpstreamStream = null;
     }
@@ -4636,9 +5232,11 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
           headers: resumeHeaders,
           abortSignal: activeAbortController.signal,
           apiKey,
-          token
+          token: activeDriveToken,
+          onTokenRefreshed: rememberRefreshedToken
         });
         clearHeaderTimeout();
+        upstreamFailureByFile.delete(fileId);
 
         const validResume = validateResumeResponse({
           status: resumeRes?.status,
@@ -4694,9 +5292,11 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
       headers: initialHeaders,
       abortSignal: activeAbortController.signal,
       apiKey,
-      token
+      token: activeDriveToken,
+      onTokenRefreshed: rememberRefreshedToken
     });
     clearHeaderTimeout();
+    upstreamFailureByFile.delete(fileId);
 
     const contentRange = driveRes.headers['content-range'];
     if (contentRange) {
@@ -4742,17 +5342,24 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
     if (headerTimedOut) {
       // Our own header watchdog aborted the request; answer the browser instead
       // of leaving the media request hanging without headers.
+      const timeoutFailure = {
+        status: 504,
+        code: 'UPSTREAM_TIMEOUT',
+        error: 'Upstream timeout',
+        message: 'The upstream video source did not respond in time. Retry playback.'
+      };
+      recordUpstreamFailureForFile(fileId, timeoutFailure);
+      applyStreamFailureHeaders(res, timeoutFailure);
       if (isInternalProxy) {
-        try { if (!res.headersSent) res.status(504).end(); } catch {}
+        try { if (!res.headersSent) res.status(504).json({ code: timeoutFailure.code, error: timeoutFailure.error, message: timeoutFailure.message }); } catch {}
         return;
       }
       try {
         if (!res.headersSent) {
-          res.setHeader('Cache-Control', 'no-store');
           res.status(504).json({
-            code: 'UPSTREAM_TIMEOUT',
-            error: 'Upstream timeout',
-            message: 'The upstream video source did not respond in time. Retry playback.'
+            code: timeoutFailure.code,
+            error: timeoutFailure.error,
+            message: timeoutFailure.message
           });
         }
       } catch {}
@@ -4769,12 +5376,18 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
       res.setHeader('Accept-Ranges', 'bytes');
       return res.status(416).end();
     }
-    if (isInternalProxy) {
-      const status = err.response?.status || 500;
-      try { res.status(status).end(); } catch {}
-      return;
-    }
-    const mapped = mapDriveError(err, `stream_proxy:${fileId}`);
+    const mapped = mapDriveError(err, `${isInternalProxy ? 'internal_stream_proxy' : 'stream_proxy'}:${fileId}`);
+    const failure = {
+      status: mapped.status,
+      code: mapped.body.code,
+      error: mapped.body.error,
+      message: mapped.body.message,
+      ...(mapped.body.reason ? { reason: mapped.body.reason } : {}),
+      ...(mapped.body.upstreamStatus ? { upstreamStatus: mapped.body.upstreamStatus } : {})
+    };
+    recordUpstreamFailureForFile(fileId, failure);
+    applyStreamFailureHeaders(res, failure);
+    if (mapped.status === 401) res.setHeader('X-ErrorrTube-Auth-Error', 'GOOGLE_DRIVE_AUTH_REQUIRED');
     try {
       res.status(mapped.status).json(mapped.body);
     } catch {}
@@ -4783,8 +5396,27 @@ async function streamMediaWithUpstreamRecovery({ fileId, req, res, driveUrl, api
 
 // 8.4. Google Drive Stream Proxy Endpoint (Passes Range cleanly to Google Drive with Persistent Keep-Alive)
 app.get('/api/drive-stream-proxy/:fileId', async (req, res) => {
-  if (!isTrustedInternalLoopbackRequest(req)) {
-    return res.status(403).json({ error: 'Forbidden', message: 'Internal stream proxy is restricted to direct host loopback requests.' });
+  const trust = inspectInternalLoopbackRequest(req);
+  if (!trust.trusted) {
+    // This route is the hop between FFmpeg and Google Drive. Distinguish a
+    // local authorization rejection from an upstream Drive failure: without
+    // this line both appeared to the player as an unexplained 403.
+    logWarn(`[Internal Stream Proxy Denied] file=${req.params?.fileId || '-'} clientLoopback=${trust.clientLoopback} host=${trust.hostname} hostTrusted=${trust.hostnameTrusted} internalHeaderPresent=${trust.internalHeaderPresent} internalHeaderMatches=${trust.internalHeaderMatches} cloudflareProxied=${trust.cloudflareProxied} proxyHeadersPresent=${trust.proxyHeadersPresent} hostHeader="${trust.hostHeader}"`);
+    const failure = {
+      status: 403,
+      code: 'INTERNAL_PROXY_DENIED',
+      error: 'Forbidden',
+      message: 'The server\'s internal media proxy rejected the stream request. Check that the local loopback host and internal stream header reach the same server process.'
+    };
+    // The outer converted stream only sees FFmpeg's "403 Forbidden". Keep the
+    // local denial so the player receives the real, distinguishable cause.
+    recordUpstreamFailureForFile(req.params?.fileId, failure);
+    applyStreamFailureHeaders(res, failure);
+    return res.status(403).json({
+      code: failure.code,
+      error: failure.error,
+      message: failure.message
+    });
   }
 
   if (req.socket && typeof req.socket.setNoDelay === 'function') {
@@ -4914,10 +5546,16 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
   }
 
   const cachedMediaInfo = mediaInfoCache.get(fileId) || (scopedKey && mediaInfoCache.get(scopedKey));
+  const hasDeliveryMetadata = cachedMediaInfo &&
+    Object.prototype.hasOwnProperty.call(cachedMediaInfo, 'bitrateKbps') &&
+    Object.prototype.hasOwnProperty.call(cachedMediaInfo, 'deliveryCeilingKbps');
   // `container` is only present on probes performed with the corrected
   // -show_entries list. Cached records written before that fix always claimed
   // canDirectStream=false, so they must be re-probed instead of reused.
-  if (cachedMediaInfo && cachedMediaInfo.videoCodec && cachedMediaInfo.videoCodec !== 'unknown' && cachedMediaInfo.container) {
+  // A record that claims direct-play but predates the bitrate ceiling must also
+  // be re-probed; otherwise a high-bitrate source stays advertised as direct.
+  const needsDeliveryRecheck = Boolean(cachedMediaInfo?.canDirectStream) && !hasDeliveryMetadata;
+  if (cachedMediaInfo && cachedMediaInfo.videoCodec && cachedMediaInfo.videoCodec !== 'unknown' && cachedMediaInfo.container && !needsDeliveryRecheck) {
     if (!cachedMediaInfo.duration) {
       const dur = streamDurationCache.get(fileId) ||
         (metadataCache.get(fileId)?.data?.videoMediaMetadata?.durationMillis ? parseInt(metadataCache.get(fileId).data.videoMediaMetadata.durationMillis, 10) / 1000 : null);
@@ -5007,7 +5645,7 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
         // canDirectStream=false, so even a plain H.264/AAC MP4 was forced
         // through FFmpeg (slow start, no browser byte-range seeking, every
         // seek re-buffered from scratch).
-        '-show_entries', 'stream=index,codec_type,codec_name,channels,channel_layout,duration:format=format_name,duration:stream_tags=language,title',
+        '-show_entries', 'stream=index,codec_type,codec_name,channels,channel_layout,duration,width,height:format=format_name,duration,bit_rate:stream_tags=language,title',
         '-of', 'json',
         '-headers', probeHeaders.join('\r\n') + '\r\n',
         proxyProbeUrl
@@ -5088,7 +5726,6 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
           const browserDirectAudioCodecs = ['aac', 'mp3', 'opus', 'vorbis', 'flac'];
           const firstAudio = audioStreams[0];
           const hasDirectAudio = audioStreams.length === 0 || (firstAudio && browserDirectAudioCodecs.includes((firstAudio.codec_name || '').toLowerCase()) && (firstAudio.channels || 2) <= 2);
-          const canDirectStream = isDirectContainer && !needsVideoTranscode && hasDirectAudio;
 
           let duration = authDuration;
           if (!duration) {
@@ -5103,7 +5740,38 @@ app.get('/api/drive/audio-tracks/:fileId', async (req, res) => {
             }
           }
 
-          const mediaData = { audioTracks: tracks, videoCodec, needsVideoTranscode, canDirectStream, duration: duration || null, container: formatName || 'unknown' };
+          const width = Number(videoStream?.width) || 0;
+          const height = Number(videoStream?.height) || 0;
+          const formatBitrateKbps = parseFloat(data.format?.bit_rate) > 0
+            ? Math.round(parseFloat(data.format.bit_rate) / 1000)
+            : null;
+          const bitrateKbps = formatBitrateKbps || estimateBitrateKbps({
+            sizeBytes: fileSizeCache.get(fileId),
+            durationSeconds: duration
+          });
+          const deliveryCeilingKbps = bitrateCeilingForDimensions(width, height, STREAM_MAX_OUTPUT_BITRATE_KBPS);
+          // A source that cannot fit the host's delivery ceiling must go
+          // through the bitrate-aware converter instead of a direct range
+          // stream that will drain the client buffer.
+          const fitsDeliveryCeiling = bitrateKbps === null || bitrateKbps <= deliveryCeilingKbps * 1.05;
+          const canDirectStream = isDirectContainer && !needsVideoTranscode && hasDirectAudio && fitsDeliveryCeiling;
+
+          const mediaData = {
+            audioTracks: tracks,
+            videoCodec,
+            needsVideoTranscode,
+            canDirectStream,
+            duration: duration || null,
+            container: formatName || 'unknown',
+            width,
+            height,
+            bitrateKbps,
+            deliveryCeilingKbps,
+            maxOutputBitrateKbps: STREAM_MAX_OUTPUT_BITRATE_KBPS,
+            // The exact manual tiers this host can deliver for this source, so
+            // the player never offers a label the server cannot honor.
+            qualityLevels: availableQualityTiers(width, height, STREAM_MAX_OUTPUT_BITRATE_KBPS)
+          };
           audioTrackCache.set(scopedKey, tracks);
           mediaInfoCache.set(scopedKey, mediaData);
           saveMediaCacheDebounced();
@@ -5145,30 +5813,73 @@ const TRANSCODE_QUEUE_WAIT_MS = Math.max(0, parseInt(process.env.TRANSCODE_QUEUE
 const TRANSCODE_RETRY_AFTER_SEC = Math.max(1, parseInt(process.env.TRANSCODE_RETRY_AFTER_SEC || '5', 10) || 5);
 const HLS_SEGMENT_SECONDS = Math.max(2, parseInt(process.env.HLS_SEGMENT_SECONDS || '6', 10) || 6);
 const HLS_MAX_SEGMENT_BYTES = Math.max(1024 * 1024, parseInt(process.env.HLS_MAX_SEGMENT_BYTES || String(64 * 1024 * 1024), 10) || (64 * 1024 * 1024));
+// Home-host delivery ceiling. Default is deliberately below a typical home
+// upload rate observed during debugging; operators on faster links should
+// raise it to ~70-80% of their measured upload bandwidth.
+const STREAM_MAX_OUTPUT_BITRATE_KBPS = resolveMaxOutputBitrateKbps(process.env);
 const FFMPEG_STARTUP_TIMEOUT_MS = Math.max(1000, parseInt(process.env.FFMPEG_STARTUP_TIMEOUT_MS || '15000', 10) || 15000);
 // A converted response that stops producing bytes must not stay open forever.
 const FFMPEG_INACTIVITY_TIMEOUT_MS = Math.max(1000, parseInt(process.env.FFMPEG_INACTIVITY_TIMEOUT_MS || '15000', 10) || 15000);
+const FFMPEG_BACKPRESSURE_TIMEOUT_MS = Math.max(5000, parseInt(process.env.STREAM_BACKPRESSURE_TIMEOUT_MS || '120000', 10) || 120000);
 const STREAM_FAILURE_TTL_MS = 90 * 1000;
 
 let activeTranscodes = 0;
 const activeTranscodeSessions = new Set();
 const transcodeWaiters = [];
 const streamFailureRegistry = new Map();
+// FFmpeg can only report "Server returned 403 Forbidden" for the loopback
+// proxy. Keep the proxy's mapped Drive failure briefly so the outer converted
+// stream can return the real cause instead of a generic TRANSCODE_FAILED 502.
+const upstreamFailureByFile = new Map();
+const UPSTREAM_FAILURE_TTL_MS = 30 * 1000;
+const inFlightBitrateMetadata = new Map();
+
+function recordUpstreamFailureForFile(fileId, failure) {
+  if (!fileId || !failure) return;
+  upstreamFailureByFile.set(fileId, { ...failure, at: Date.now() });
+  if (upstreamFailureByFile.size > 100) {
+    const now = Date.now();
+    for (const [entryKey, entry] of upstreamFailureByFile.entries()) {
+      if (now - entry.at > UPSTREAM_FAILURE_TTL_MS) upstreamFailureByFile.delete(entryKey);
+    }
+  }
+}
+
+function getRecentUpstreamFailureForFile(fileId) {
+  const entry = upstreamFailureByFile.get(fileId);
+  if (!entry) return null;
+  if (Date.now() - entry.at > UPSTREAM_FAILURE_TTL_MS) {
+    upstreamFailureByFile.delete(fileId);
+    return null;
+  }
+  return entry;
+}
 
 function getTranscodeCapacity() {
   return {
     activeTranscodes,
     maxConcurrentTranscodes: MAX_CONCURRENT_TRANSCODES,
     availableTranscodes: Math.max(0, MAX_CONCURRENT_TRANSCODES - activeTranscodes),
-    canWarmup: MAX_CONCURRENT_TRANSCODES > 1 && activeTranscodes < (MAX_CONCURRENT_TRANSCODES - 1)
+    canWarmup: canWarmupNow()
   };
 }
 
-function grantTranscodeSlot(isWarmup) {
+function canWarmupNow() {
+  // A background warmup shares the host's upload and Drive throughput with
+  // active playback. On a constrained link, starting it while any stream is
+  // running is enough to drain the active client buffer, so only warm when the
+  // host is idle. This keeps the feature without letting it starve playback.
+  return MAX_CONCURRENT_TRANSCODES > 1 && activeTranscodes === 0;
+}
+
+function grantTranscodeSlot(isWarmup, metadata = null) {
   activeTranscodes++;
   const session = {
     id: crypto.randomBytes(6).toString('hex'),
     isWarmup: Boolean(isWarmup),
+    mode: metadata?.mode || null,
+    fileId: metadata?.fileId || null,
+    replacementKey: metadata?.replacementKey || null,
     startedAt: Date.now(),
     cancel: null
   };
@@ -5190,21 +5901,51 @@ function drainTranscodeWaiters() {
   while (transcodeWaiters.length > 0 && activeTranscodes < MAX_CONCURRENT_TRANSCODES) {
     const waiter = transcodeWaiters.shift();
     if (waiter.timer) clearTimeout(waiter.timer);
-    waiter.resolve(grantTranscodeSlot(false));
+    waiter.resolve(grantTranscodeSlot(false, waiter.meta || null));
   }
 }
 
-async function acquireTranscodeSlot({ isWarmup = false, waitMs = 0 } = {}) {
+function resolveProgressiveReplacementKey(req, fileId) {
+  if (req?.query?.isWarmup === 'true') return null;
+  const rawPid = typeof req?.query?.pid === 'string' && /^[a-zA-Z0-9_\-]{4,64}$/.test(req.query.pid)
+    ? req.query.pid
+    : '';
+  let sessionKey = '';
+  if (isMultiUserMode() && req?.session?.id) {
+    sessionKey = `s:${req.session.id}`;
+  } else {
+    const deviceToken = getDeviceTokenFromRequest(req);
+    if (deviceToken) sessionKey = `d:${hashDeviceToken(deviceToken)}`;
+  }
+  if (!sessionKey && !rawPid) return null;
+  return `${sessionKey || 'local'}|${fileId}|${rawPid || '*'}`;
+}
+
+async function acquireTranscodeSlot({ isWarmup = false, waitMs = 0, mode = null, fileId = null, replacementKey = null } = {}) {
+  const slotMeta = { mode, fileId, replacementKey };
   if (isWarmup) {
-    // Keep at least one slot free for a user who has pressed Play.
-    if (activeTranscodes >= Math.max(0, MAX_CONCURRENT_TRANSCODES - 1)) {
-      return { ok: false, reason: 'warmup-reserved', ...getTranscodeCapacity() };
+    // A warmup is background work. It must never share the host with an
+    // active playback transcode, otherwise both compete for the same upload
+    // and Drive throughput and the stream the user is watching buffers.
+    if (activeTranscodes > 0) {
+      return { ok: false, reason: 'foreground-active', ...getTranscodeCapacity() };
     }
-    return grantTranscodeSlot(true);
+    return grantTranscodeSlot(true, slotMeta);
+  }
+
+  // A seek, retry, or track switch from the same player/session supersedes its
+  // earlier progressive stream immediately even if a reverse proxy delays close.
+  if (replacementKey) {
+    const superseded = [...activeTranscodeSessions]
+      .filter(session => !session.isWarmup && session.mode === 'progressive' && session.replacementKey === replacementKey);
+    for (const oldSession of superseded) {
+      console.log(`[Transcode] Replacing superseded progressive session ${oldSession.id} for ${fileId || 'stream'}.`);
+      try { oldSession.cancel?.('superseded-by-newer-request'); } catch {}
+    }
   }
 
   if (activeTranscodes < MAX_CONCURRENT_TRANSCODES) {
-    return grantTranscodeSlot(false);
+    return grantTranscodeSlot(false, slotMeta);
   }
 
   // Foreground playback outranks background warmups. Cancel the newest warmup
@@ -5222,7 +5963,7 @@ async function acquireTranscodeSlot({ isWarmup = false, waitMs = 0 } = {}) {
   }
 
   const granted = await new Promise((resolve) => {
-    const waiter = { resolve, timer: null };
+    const waiter = { resolve, timer: null, meta: slotMeta };
     waiter.timer = setTimeout(() => {
       const index = transcodeWaiters.indexOf(waiter);
       if (index >= 0) transcodeWaiters.splice(index, 1);
@@ -5264,9 +6005,10 @@ function getStreamFailureKey(req, fileId, mode = 'auto') {
   const scope = getScopedCacheKey(req, fileId);
   const isConvert = req.query.convert === 'true' ||
     req.query.audioTrack !== undefined ||
-    req.query.transcodeVideo === 'true';
+    req.query.transcodeVideo === 'true' ||
+    getRequestedQualityHeight(req) > 0;
   const kind = mode === 'hls' ? 'hls' : (isConvert ? 'convert' : 'direct');
-  const parts = [scope, kind, req.query.audioTrack || '', req.query.transcodeVideo || ''];
+  const parts = [scope, kind, req.query.audioTrack || '', req.query.transcodeVideo || '', req.query.maxBitrate ? String(getRequestedOutputBitrateKbps(req)) : '', getRequestedQualityHeight(req) ? String(getRequestedQualityHeight(req)) : ''];
   // HLS manifest and segment requests must share one failure record so the
   // player's diagnostic HEAD can see a segment failure.
   if (kind !== 'hls') parts.push(req.query.ss || '');
@@ -5300,8 +6042,36 @@ function clearStreamFailure(key) {
 function applyStreamFailureHeaders(res, failure) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-ErrorrTube-Error-Code', failure.code || 'STREAM_FAILED');
-  res.setHeader('X-ErrorrTube-Error-Message', failure.message || 'The stream could not be started.');
+  // HTTP header values cannot carry arbitrary Unicode. Keep the JSON body's
+  // original message, but send a safe Latin-1/ASCII diagnostic header.
+  const headerMessage = normalizeDriveMessage(failure.message)
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 320);
+  res.setHeader('X-ErrorrTube-Error-Message', headerMessage || 'The stream could not be started.');
+  if (failure.upstreamStatus) {
+    res.setHeader('X-ErrorrTube-Upstream-Status', String(failure.upstreamStatus));
+  }
+  if (failure.reason) res.setHeader('X-ErrorrTube-Drive-Reason', normalizeDriveReason(failure.reason));
   if (failure.retryAfter) res.setHeader('Retry-After', String(failure.retryAfter));
+}
+
+function resolvePlaybackFailureFromUpstream(fileId, fallbackFailure) {
+  const upstream = getRecentUpstreamFailureForFile(fileId);
+  if (!upstream || !upstream.status || upstream.status < 400) return fallbackFailure;
+  const detail = upstream.reason ? ` (HTTP ${upstream.status} ${upstream.reason})` : ` (HTTP ${upstream.status})`;
+  return {
+    status: upstream.status,
+    code: upstream.code || fallbackFailure.code,
+    error: upstream.error || fallbackFailure.error,
+    // The upstream message already describes the actionable condition. Do not
+    // replace it with FFmpeg's unhelpful "Server returned 403 Forbidden".
+    message: upstream.message || `The video source rejected playback${detail}.`,
+    ...(upstream.reason ? { reason: upstream.reason } : {}),
+    upstreamStatus: upstream.upstreamStatus || upstream.status,
+    ...(upstream.retryAfter ? { retryAfter: upstream.retryAfter } : {})
+  };
 }
 
 function sanitizeFfmpegDiagnostic(text) {
@@ -5352,18 +6122,43 @@ function buildFfmpegInputArgs({ fileId, token, accountId, audioTrack, ss, accura
   return args;
 }
 
-function buildVideoEncoderArgs(encoder, { forHls = false } = {}) {
+function levelForDimensions(width, height) {
+  const longest = Math.max(Number(width) || 0, Number(height) || 0);
+  if (!longest) return '4.1';
+  if (longest >= 3000) return '5.1';
+  if (longest >= 1800) return '4.1';
+  return '4.0';
+}
+
+function buildVideoEncoderArgs(encoder, { forHls = false, targetKbps = null, width = 0, height = 0, scaleWidth = 0, scaleHeight = 0 } = {}) {
   // H.264 encoders require even dimensions. Some source files (for example
   // 853x480) are odd-sized and otherwise fail before producing any packets.
-  const evenDimensions = ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2'];
+  const outputWidth = Number(scaleWidth) > 0 ? Math.round(Number(scaleWidth)) : 0;
+  const outputHeight = Number(scaleHeight) > 0 ? Math.round(Number(scaleHeight)) : 0;
+  const evenDimensions = outputWidth && outputHeight
+    ? ['-vf', `scale=${outputWidth}:${outputHeight}`]
+    : ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2'];
+  const requested = Number(targetKbps);
+  const capKbps = Number.isFinite(requested) && requested > 0 ? Math.round(requested) : null;
+  const rateArgs = capKbps ? ['-maxrate', `${capKbps}k`, '-bufsize', `${capKbps * 2}k`] : [];
+  const level = levelForDimensions(outputWidth || width, outputHeight || height);
+  const profileArgs = forHls
+    ? ['-profile:v', 'main', '-level', level]
+    : ['-profile:v', 'high', '-level', level];
+
   if (encoder === 'h264_mf') {
+    // Media Foundation rejects the -profile option, so limit it through the
+    // rate control target and its own VBV bounds instead.
     return [
       ...evenDimensions,
       '-c:v', 'h264_mf',
-      '-scenario', 'live_streaming',
-      '-rate_control', 'ld_vbr',
-      '-g', '48',
-      '-b:v', '4000k',
+      // Do not set -scenario/-rate_control on the Media Foundation encoder.
+      // On the Windows host used here those options either emit no packets at
+      // all (live_streaming) or stall after ~20s (ld_vbr/cbr). The default
+      // rate-control path plus an explicit -b:v/-maxrate ceiling starts in a
+      // few seconds and keeps producing packets.
+      '-b:v', `${capKbps || 4000}k`,
+      ...rateArgs,
       '-pix_fmt', 'yuv420p'
     ];
   }
@@ -5374,7 +6169,9 @@ function buildVideoEncoderArgs(encoder, { forHls = false } = {}) {
       '-preset', 'veryfast',
       '-g', '48',
       '-global_quality', '25',
-      '-pix_fmt', 'nv12'
+      ...rateArgs,
+      '-pix_fmt', 'nv12',
+      ...profileArgs
     ];
   }
   if (encoder === 'h264_nvenc') {
@@ -5385,7 +6182,9 @@ function buildVideoEncoderArgs(encoder, { forHls = false } = {}) {
       '-tune', 'ull',
       '-g', '48',
       '-cq', '26',
-      '-pix_fmt', 'yuv420p'
+      ...rateArgs,
+      '-pix_fmt', 'yuv420p',
+      ...profileArgs
     ];
   }
   return [
@@ -5397,8 +6196,9 @@ function buildVideoEncoderArgs(encoder, { forHls = false } = {}) {
     '-keyint_min', '24',
     '-threads', '0',
     '-crf', '26',
+    ...rateArgs,
     '-pix_fmt', 'yuv420p',
-    ...(forHls ? ['-profile:v', 'main', '-level', '4.0'] : [])
+    ...profileArgs
   ];
 }
 
@@ -5406,7 +6206,7 @@ function buildAudioEncoderArgs() {
   return ['-c:a', 'aac', '-ac', '2', '-b:a', '192k'];
 }
 
-function buildAudioFilters({ boost, audioDelay }) {
+function buildAudioFilters({ boost, audioDelay, keepInputStart = false }) {
   const filters = [];
   if (audioDelay !== 0) {
     const delayMs = Math.round(audioDelay * 1000);
@@ -5417,23 +6217,53 @@ function buildAudioFilters({ boost, audioDelay }) {
       filters.push('asetpts=PTS-STARTPTS');
     }
   }
-  filters.push('aresample=async=1');
+  // Keep converted audio on the input timestamp clock. The old async=1 limit
+  // allowed only one sample/second of correction, which is too small to fix
+  // drift in sources with imperfect timestamps. first_pts=0 also makes a late
+  // audio start explicit so the video and audio retain their relative offset.
+  //
+  // Exception: a stream-copy seek keeps the pre-seek keyframe segment in the
+  // copied video, and the input-shifted audio for that segment carries a
+  // negative PTS. first_pts=0 would DROP those samples, so the accurately
+  // trimmed audio and the copied video would disagree by the whole keyframe
+  // gap (fixed lip-sync desync after every converted seek/resume). There the
+  // audio must keep its input start so both streams shift together at the
+  // muxer.
+  filters.push(keepInputStart ? 'aresample=async=1000' : 'aresample=async=1000:first_pts=0');
   if (boost > 1) filters.push(`volume=${boost}`);
   return filters;
 }
 
-function buildProgressiveArgs({ fileId, token, accountId, audioTrack, ss, boost, audioDelay, shouldTranscodeVideo, isHevc, encoder }) {
-  const args = buildFfmpegInputArgs({ fileId, token, accountId, audioTrack, ss, accurateSeek: false });
+function buildProgressiveArgs({ fileId, token, accountId, audioTrack, ss, boost, audioDelay, shouldTranscodeVideo, isHevc, encoder, targetKbps = null, width = 0, height = 0, scaleWidth = 0, scaleHeight = 0 }) {
+  // Seek accuracy depends on whether the video is decoded:
+  // - Transcoded video is decoded frame by frame, so accurate seek can discard
+  //   the pre-seek keyframe segment and output time 0 is the requested ss.
+  // - Stream-copied video cannot discard anything: it starts at the previous
+  //   keyframe (ss - keyframeGap) no matter what. The audio must then keep the
+  //   same pre-seek segment (-noaccurate_seek, and no first_pts=0 trim in
+  //   buildAudioFilters). Trimming audio to ss while the video still carries
+  //   the pre-keyframe frames shifted the lips by the whole keyframe gap —
+  //   the fixed A/V desync reported on converted APK playback after a seek
+  //   or resume. Both streams then shift together at the muxer instead.
+  const args = buildFfmpegInputArgs({ fileId, token, accountId, audioTrack, ss, accurateSeek: shouldTranscodeVideo });
 
   if (shouldTranscodeVideo) {
-    args.push(...buildVideoEncoderArgs(encoder, { forHls: false }));
+    args.push(
+      ...buildVideoEncoderArgs(encoder, { forHls: false, targetKbps, width, height, scaleWidth, scaleHeight }),
+      '-fps_mode:v', 'passthrough'
+    );
   } else {
+    // Do not add dump_extra here. It injects Annex-B parameter sets into each
+    // copied H.264 packet, and the fragmented MP4 muxer then emits invalid NAL
+    // sizes; browsers download bytes but cannot decode a frame (readyState
+    // stays at HAVE_METADATA and playback stalls). The MP4 muxer writes the
+    // extradata itself, so a plain stream copy is correct.
     args.push('-c:v', 'copy');
     if (isHevc) args.push('-tag:v', 'hvc1');
   }
 
   args.push(...buildAudioEncoderArgs());
-  const filters = buildAudioFilters({ boost, audioDelay });
+  const filters = buildAudioFilters({ boost, audioDelay, keepInputStart: !shouldTranscodeVideo && ss > 0 });
   if (filters.length) args.push('-af', filters.join(','));
 
   args.push(
@@ -5450,12 +6280,15 @@ function buildProgressiveArgs({ fileId, token, accountId, audioTrack, ss, boost,
   return args;
 }
 
-function buildHlsSegmentArgs({ fileId, token, accountId, audioTrack, start, duration, tsOffset, boost, audioDelay, encoder }) {
+function buildHlsSegmentArgs({ fileId, token, accountId, audioTrack, start, duration, tsOffset, boost, audioDelay, encoder, targetKbps = null, width = 0, height = 0, scaleWidth = 0, scaleHeight = 0 }) {
   const args = buildFfmpegInputArgs({ fileId, token, accountId, audioTrack, ss: start, accurateSeek: true });
   args.push('-t', String(duration));
   // HLS segments are always H.264/AAC so iPad Safari has one predictable
   // delivery format, even when the source video could be copied.
-  args.push(...buildVideoEncoderArgs(encoder, { forHls: true }));
+  args.push(
+    ...buildVideoEncoderArgs(encoder, { forHls: true, targetKbps, width, height, scaleWidth, scaleHeight }),
+    '-fps_mode:v', 'passthrough'
+  );
   args.push(...buildAudioEncoderArgs());
   const filters = buildAudioFilters({ boost, audioDelay });
   if (filters.length) args.push('-af', filters.join(','));
@@ -5642,7 +6475,79 @@ async function probeMediaDuration({ req, fileId, token }) {
   });
 }
 
-function buildHlsManifest({ duration, ss, audioTrack, transcodeVideo, boost, audioDelay, isWarmup }) {
+async function resolveSourcePlaybackInfo({ fileId, token = null, apiKey = null, cachedMedia = null } = {}) {
+  const cachedMeta = metadataCache.get(fileId)?.data;
+  let sizeBytes = Number(fileSizeCache.get(fileId)) || Number(cachedMeta?.size) || null;
+  let durationSeconds = Number(cachedMedia?.duration) > 0
+    ? Number(cachedMedia.duration)
+    : (Number(streamDurationCache.get(fileId)) > 0
+      ? Number(streamDurationCache.get(fileId))
+      : (Number(cachedMeta?.videoMediaMetadata?.durationMillis) > 0
+        ? Number(cachedMeta.videoMediaMetadata.durationMillis) / 1000
+        : null));
+  let width = Number(cachedMedia?.width) || Number(cachedMeta?.videoMediaMetadata?.width) || 0;
+  let height = Number(cachedMedia?.height) || Number(cachedMeta?.videoMediaMetadata?.height) || 0;
+  let bitrateKbps = Number(cachedMedia?.bitrateKbps) > 0 ? Math.round(Number(cachedMedia.bitrateKbps)) : null;
+
+  if ((!bitrateKbps || !width || !height) && (token || apiKey)) {
+    let pending = inFlightBitrateMetadata.get(fileId);
+    if (!pending) {
+      const params = {
+        fields: 'id,name,size,videoMediaMetadata(durationMillis,width,height)',
+        supportsAllDrives: true
+      };
+      if (apiKey) params.key = apiKey;
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      pending = axios.get(`${GOOGLE_DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`, {
+        headers,
+        params,
+        httpsAgent: sharedHttpsAgent,
+        httpAgent: sharedHttpAgent,
+        timeout: 5000
+      }).then((response) => response.data || null).catch(() => null).finally(() => {
+        inFlightBitrateMetadata.delete(fileId);
+      });
+      inFlightBitrateMetadata.set(fileId, pending);
+    }
+    const metadata = await pending;
+    if (metadata) {
+      metadataCache.set(fileId, { data: metadata, timestamp: Date.now() });
+      if (Number(metadata.size) > 0) {
+        sizeBytes = Number(metadata.size);
+        fileSizeCache.set(fileId, sizeBytes);
+      }
+      const metaDuration = Number(metadata.videoMediaMetadata?.durationMillis) / 1000;
+      if (Number.isFinite(metaDuration) && metaDuration > 0) {
+        durationSeconds = metaDuration;
+        streamDurationCache.set(fileId, metaDuration);
+      }
+      width = width || Number(metadata.videoMediaMetadata?.width) || 0;
+      height = height || Number(metadata.videoMediaMetadata?.height) || 0;
+    }
+  }
+
+  bitrateKbps = bitrateKbps || estimateBitrateKbps({ sizeBytes, durationSeconds });
+  return { bitrateKbps, width, height, durationSeconds, sizeBytes };
+}
+
+function getRequestedOutputBitrateKbps(req) {
+  const parsed = Number.parseFloat(req?.query?.maxBitrate);
+  if (!Number.isFinite(parsed) || parsed <= 0) return STREAM_MAX_OUTPUT_BITRATE_KBPS;
+  return Math.min(STREAM_MAX_OUTPUT_BITRATE_KBPS, Math.max(400, Math.round(parsed)));
+}
+
+/**
+ * A manual Quality choice arrives as quality=720. Only exact offered tiers
+ * are honored; anything else falls back to Auto instead of inventing a size.
+ */
+function getRequestedQualityHeight(req) {
+  const parsed = Number.parseInt(req?.query?.quality, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  const tier = QUALITY_TIERS.find((entry) => entry.maxHeight === parsed);
+  return tier ? tier.maxHeight : 0;
+}
+
+function buildHlsManifest({ duration, ss, audioTrack, transcodeVideo, boost, audioDelay, isWarmup, maxBitrate = null, qualityHeight = 0 }) {
   const start = Math.max(0, Math.min(ss, Math.max(0, duration - 0.05)));
   const remaining = Math.max(0.5, duration - start);
   const segmentCount = Math.max(1, Math.ceil(remaining / HLS_SEGMENT_SECONDS));
@@ -5662,6 +6567,8 @@ function buildHlsManifest({ duration, ss, audioTrack, transcodeVideo, boost, aud
   if (boost > 1) baseParams.set('boost', String(boost));
   if (audioDelay !== 0) baseParams.set('audioDelay', String(audioDelay));
   if (isWarmup) baseParams.set('isWarmup', 'true');
+  if (Number.isFinite(Number(maxBitrate)) && Number(maxBitrate) > 0) baseParams.set('maxBitrate', String(Math.round(Number(maxBitrate))));
+  if (Number.isFinite(Number(qualityHeight)) && Number(qualityHeight) > 0) baseParams.set('quality', String(Math.round(Number(qualityHeight))));
 
   for (let index = 0; index < segmentCount; index++) {
     const segmentStart = start + index * HLS_SEGMENT_SECONDS;
@@ -5680,7 +6587,7 @@ function buildHlsManifest({ duration, ss, audioTrack, transcodeVideo, boost, aud
 
 async function handleConvertedHead(req, res, fileId, mode) {
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Transcode-Mode');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Upstream-Status, X-ErrorrTube-Drive-Reason, X-ErrorrTube-Transcode-Mode');
 
   if (!fileId.startsWith('demo-')) {
     let credentials;
@@ -5725,11 +6632,15 @@ async function handleConvertedHead(req, res, fileId, mode) {
   return res.status(200).end();
 }
 
-async function streamConvertedProgressive({ req, res, fileId, token, audioTrack, ss, boost, audioDelay, shouldTranscodeVideo, isHevc, cachedMedia, isWarmup }) {
+async function streamConvertedProgressive({ req, res, fileId, token, apiKey = null, audioTrack, ss, boost, audioDelay, shouldTranscodeVideo, isHevc, cachedMedia, isWarmup, qualityHeight = null }) {
   const key = getStreamFailureKey(req, fileId, 'convert');
+  const replacementKey = resolveProgressiveReplacementKey(req, fileId);
   const slot = await acquireTranscodeSlot({
     isWarmup,
-    waitMs: isWarmup ? 0 : TRANSCODE_QUEUE_WAIT_MS
+    waitMs: isWarmup ? 0 : TRANSCODE_QUEUE_WAIT_MS,
+    mode: 'progressive',
+    fileId,
+    replacementKey
   });
 
   if (!slot.ok) {
@@ -5774,6 +6685,9 @@ async function streamConvertedProgressive({ req, res, fileId, token, audioTrack,
   slot.session.cancel = (reason) => {
     console.log(`[Transcode] Cancelling progressive session ${slot.session.id}: ${reason || 'preempted'}.`);
     cleanup();
+    if (!res.writableEnded && !res.destroyed) {
+      try { res.destroy(); } catch {}
+    }
   };
 
   if (res.destroyed) {
@@ -5789,11 +6703,38 @@ async function streamConvertedProgressive({ req, res, fileId, token, audioTrack,
       effectiveSs = 0;
     }
 
+    const sourceInfo = await resolveSourcePlaybackInfo({ fileId, token, apiKey, cachedMedia });
+    if (cleaned || res.destroyed) return;
+    const sourceBitrateKbps = sourceInfo.bitrateKbps;
+    const sourceWidth = sourceInfo.width;
+    const sourceHeight = sourceInfo.height;
+    const delivery = planVideoDelivery({
+      sourceBitrateKbps,
+      width: sourceWidth,
+      height: sourceHeight,
+      maxOutputKbps: getRequestedOutputBitrateKbps(req),
+      forceTranscode: shouldTranscodeVideo,
+      qualityHeight: qualityHeight || 0
+    });
+    const encodeVideo = shouldTranscodeVideo || (
+      Boolean(sourceWidth && sourceHeight) && delivery.mode === 'transcode'
+    );
+    const targetKbps = delivery.targetKbps;
+    const outputSize = !encodeVideo
+      ? { width: 0, height: 0 }
+      : (qualityHeight
+        ? outputDimensionsForQuality(sourceWidth, sourceHeight, qualityHeight)
+        : outputDimensionsForBitrate(sourceWidth, sourceHeight, targetKbps));
+
     if (shouldTranscodeVideo) {
-      console.log(`[Stream] Transcoding visual frames to H.264 for file: ${fileId} using encoder: ${hardwareVideoEncoder}`);
+      console.log(`[Stream] Transcoding visual frames to H.264 for file: ${fileId} using encoder: ${hardwareVideoEncoder} at ${targetKbps || 'automatic'} kbps (${delivery.reason}).`);
+    } else if (qualityHeight) {
+      console.log(`[Stream] Re-encoding ${fileId} at the requested quality (${outputSize.height || qualityHeight}p, ${targetKbps} kbps).`);
+    } else if (encodeVideo) {
+      console.log(`[Stream] Re-encoding ${fileId} from ~${sourceBitrateKbps} kbps to ${targetKbps} kbps so playback fits the delivery ceiling (${delivery.ceilingKbps} kbps).`);
     }
 
-    const encoders = shouldTranscodeVideo
+    const encoders = encodeVideo
       ? (hardwareVideoEncoder !== 'libx264' ? [hardwareVideoEncoder, 'libx264'] : ['libx264'])
       : [null];
     let lastFailure = null;
@@ -5808,9 +6749,14 @@ async function streamConvertedProgressive({ req, res, fileId, token, audioTrack,
         ss: effectiveSs,
         boost,
         audioDelay,
-        shouldTranscodeVideo,
+        shouldTranscodeVideo: encodeVideo,
         isHevc,
-        encoder
+        encoder,
+        targetKbps,
+        width: outputSize.width || sourceWidth,
+        height: outputSize.height || sourceHeight,
+        scaleWidth: outputSize.width,
+        scaleHeight: outputSize.height
       });
 
       const result = await runProgressiveAttempt({
@@ -5824,6 +6770,7 @@ async function streamConvertedProgressive({ req, res, fileId, token, audioTrack,
         },
         startupTimeoutMs: FFMPEG_STARTUP_TIMEOUT_MS,
         inactivityTimeoutMs: FFMPEG_INACTIVITY_TIMEOUT_MS,
+        backpressureTimeoutMs: FFMPEG_BACKPRESSURE_TIMEOUT_MS,
         // A terminal attempt must release its transcode slot immediately, even
         // while the response teardown is still in flight.
         onTerminal: () => cleanup()
@@ -5835,30 +6782,42 @@ async function streamConvertedProgressive({ req, res, fileId, token, audioTrack,
       }
 
       lastFailure = result;
-      if (result.clientGone) return;
+      if (result.clientGone || cleaned || res.destroyed) return;
 
       if (res.headersSent) {
         const message = sanitizeFfmpegDiagnostic(result.stderr) || `FFmpeg stopped after the media response started (${result.reason || 'unknown'}).`;
+        console.warn(`[Stream] Converted stream ended for ${fileId} (${result.reason || 'unknown'}): ${message}`);
         recordStreamFailure(key, { status: 502, code: 'TRANSCODE_FAILED', message });
         cleanup();
         return;
       }
-
-      if (res.destroyed) return;
 
       if (encoder && encoder !== 'libx264') {
         console.warn(`[Stream] Encoder ${encoder} failed for ${fileId}; retrying with software libx264. ${sanitizeFfmpegDiagnostic(result.stderr)}`);
       }
     }
 
+    if (cleaned || res.destroyed) return;
+
     const message = sanitizeFfmpegDiagnostic(lastFailure?.stderr) ||
       `FFmpeg could not start the converted stream (${lastFailure?.reason || 'unknown'}).`;
-    const failure = { status: 502, code: 'TRANSCODE_FAILED', message };
+    const failure = resolvePlaybackFailureFromUpstream(fileId, {
+      status: 502,
+      code: 'TRANSCODE_FAILED',
+      error: 'Transcode failed',
+      message
+    });
     recordStreamFailure(key, failure);
     applyStreamFailureHeaders(res, failure);
     if (!res.headersSent) {
       try {
-        res.status(502).json({ code: 'TRANSCODE_FAILED', error: 'Transcode failed', message });
+        res.status(failure.status).json({
+          code: failure.code,
+          error: failure.error,
+          message: failure.message,
+          ...(failure.reason ? { reason: failure.reason } : {}),
+          ...(failure.upstreamStatus ? { upstreamStatus: failure.upstreamStatus } : {})
+        });
       } catch {}
     }
   } finally {
@@ -5870,7 +6829,7 @@ async function streamConvertedProgressive({ req, res, fileId, token, audioTrack,
 // 9. Video Streaming Gateway with HTTP 206 Partial Content & Multi-Audio Converter
 app.use('/api/stream', async (req, res, next) => {
   const range = req.headers.range || '-';
-  const authKind = req.headers.cookie?.includes('errorrtube_device=') ? 'device-cookie' : (req.headers.authorization ? 'authorization-header' : 'none');
+  const authKind = (req.headers.cookie?.includes('errorrtube_session=') || req.headers.cookie?.includes('errorrtube_device=')) ? 'session-cookie' : (req.headers.authorization ? 'authorization-header' : 'none');
   const fileId = req.path.split('/').pop();
   console.log(`[Stream Request] method=${req.method} file=${fileId} range="${range}" auth=${authKind} host="${req.headers['x-forwarded-host'] || req.headers.host || ''}" origin="${req.headers.origin || ''}"`);
   res.on('finish', () => console.log(`[Stream Response] status=${res.statusCode} file=${fileId} range="${range}" content-range="${res.getHeader('Content-Range') || '-'}" content-length="${res.getHeader('Content-Length') || '-'}" accept-ranges="${res.getHeader('Accept-Ranges') || '-'}`));
@@ -5959,6 +6918,7 @@ app.head('/api/stream/:fileId', async (req, res) => {
       token
     });
     probeStream = upstream.data;
+    upstreamFailureByFile.delete(fileId);
     ['content-range', 'accept-ranges', 'content-type'].forEach(header => {
       if (upstream.headers[header]) res.setHeader(header, upstream.headers[header]);
     });
@@ -5972,6 +6932,16 @@ app.head('/api/stream/:fileId', async (req, res) => {
       return res.status(416).end();
     }
     const mapped = mapDriveError(err, `stream_probe:${fileId}`);
+    const failure = {
+      status: mapped.status,
+      code: mapped.body.code,
+      error: mapped.body.error,
+      message: mapped.body.message,
+      ...(mapped.body.reason ? { reason: mapped.body.reason } : {}),
+      ...(mapped.body.upstreamStatus ? { upstreamStatus: mapped.body.upstreamStatus } : {})
+    };
+    recordUpstreamFailureForFile(fileId, failure);
+    applyStreamFailureHeaders(res, failure);
     if (mapped.status === 401) res.setHeader('X-ErrorrTube-Auth-Error', 'GOOGLE_DRIVE_AUTH_REQUIRED');
     return res.status(mapped.status).json(mapped.body);
   } finally {
@@ -5983,7 +6953,7 @@ app.head('/api/stream/:fileId', async (req, res) => {
 // on the same origin and use the existing paired-device cookie.
 app.get('/api/stream/:fileId/hls.m3u8', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Transcode-Mode');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Upstream-Status, X-ErrorrTube-Drive-Reason, X-ErrorrTube-Transcode-Mode');
   if (!requireDeviceOrLocal(req, res)) return;
 
   const { fileId } = req.params;
@@ -6008,14 +6978,21 @@ app.get('/api/stream/:fileId/hls.m3u8', async (req, res) => {
   const duration = await probeMediaDuration({ req, fileId, token });
   if (res.destroyed) return;
   if (!(duration > 0)) {
-    const failure = {
+    const failure = resolvePlaybackFailureFromUpstream(fileId, {
       status: 502,
       code: 'HLS_DURATION_UNAVAILABLE',
+      error: 'HLS unavailable',
       message: 'The host could not determine this video\'s duration for HLS playback.'
-    };
+    });
     recordStreamFailure(key, failure);
     applyStreamFailureHeaders(res, failure);
-    return res.status(502).json({ code: failure.code, error: 'HLS unavailable', message: failure.message });
+    return res.status(failure.status).json({
+      code: failure.code,
+      error: failure.error,
+      message: failure.message,
+      ...(failure.reason ? { reason: failure.reason } : {}),
+      ...(failure.upstreamStatus ? { upstreamStatus: failure.upstreamStatus } : {})
+    });
   }
 
   const audioTrack = Math.max(0, parseInt(req.query.audioTrack || '0', 10) || 0);
@@ -6035,7 +7012,9 @@ app.get('/api/stream/:fileId/hls.m3u8', async (req, res) => {
     transcodeVideo,
     boost,
     audioDelay,
-    isWarmup
+    isWarmup,
+    maxBitrate: req.query.maxBitrate ? getRequestedOutputBitrateKbps(req) : null,
+    qualityHeight: getRequestedQualityHeight(req)
   });
 
   res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
@@ -6059,7 +7038,7 @@ app.head('/api/stream/:fileId/hls/:segment', async (req, res) => {
 
 app.get('/api/stream/:fileId/hls/:segment', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Transcode-Mode');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Upstream-Status, X-ErrorrTube-Drive-Reason, X-ErrorrTube-Transcode-Mode');
   if (!requireDeviceOrLocal(req, res)) return;
 
   const { fileId } = req.params;
@@ -6088,6 +7067,26 @@ app.get('/api/stream/:fileId/hls/:segment', async (req, res) => {
   const rawDelay = parseFloat(req.query.audioDelay || '0');
   const audioDelay = (Number.isFinite(rawDelay) && Math.abs(rawDelay) <= 10) ? rawDelay : 0;
   const isWarmup = req.query.isWarmup === 'true';
+  const qualityHeight = getRequestedQualityHeight(req);
+
+  const cachedMedia = mediaInfoCache.get(fileId) || mediaInfoCache.get(getScopedCacheKey(req, fileId));
+  const sourceInfo = await resolveSourcePlaybackInfo({
+    fileId,
+    token,
+    apiKey,
+    cachedMedia: cachedMedia ? { ...cachedMedia, duration: cachedMedia.duration || duration } : { duration }
+  });
+  const delivery = planVideoDelivery({
+    sourceBitrateKbps: sourceInfo.bitrateKbps,
+    width: sourceInfo.width,
+    height: sourceInfo.height,
+    maxOutputKbps: getRequestedOutputBitrateKbps(req),
+    forceTranscode: true,
+    qualityHeight
+  });
+  const outputSize = qualityHeight
+    ? outputDimensionsForQuality(sourceInfo.width, sourceInfo.height, qualityHeight)
+    : outputDimensionsForBitrate(sourceInfo.width, sourceInfo.height, delivery.targetKbps);
 
   const slot = await acquireTranscodeSlot({
     isWarmup,
@@ -6150,7 +7149,12 @@ app.get('/api/stream/:fileId/hls/:segment', async (req, res) => {
         tsOffset,
         boost,
         audioDelay,
-        encoder
+        encoder,
+        targetKbps: delivery.targetKbps,
+        width: outputSize.width || sourceInfo.width,
+        height: outputSize.height || sourceInfo.height,
+        scaleWidth: outputSize.width,
+        scaleHeight: outputSize.height
       });
 
       const result = await runFfmpegToBuffer(args, {
@@ -6187,11 +7191,22 @@ app.get('/api/stream/:fileId/hls/:segment', async (req, res) => {
 
     const message = sanitizeFfmpegDiagnostic(lastFailure?.stderr) ||
       `FFmpeg could not produce an HLS segment (${lastFailure?.reason || 'unknown'}).`;
-    const failure = { status: 502, code: 'TRANSCODE_FAILED', message };
+    const failure = resolvePlaybackFailureFromUpstream(fileId, {
+      status: 502,
+      code: 'TRANSCODE_FAILED',
+      error: 'Transcode failed',
+      message
+    });
     recordStreamFailure(key, failure);
     applyStreamFailureHeaders(res, failure);
     try {
-      return res.status(502).json({ code: 'TRANSCODE_FAILED', error: 'Transcode failed', message });
+      return res.status(failure.status).json({
+        code: failure.code,
+        error: failure.error,
+        message: failure.message,
+        ...(failure.reason ? { reason: failure.reason } : {}),
+        ...(failure.upstreamStatus ? { upstreamStatus: failure.upstreamStatus } : {})
+      });
     } catch {
       return;
     }
@@ -6200,8 +7215,304 @@ app.get('/api/stream/:fileId/hls/:segment', async (req, res) => {
   }
 });
 
+
+// ---------------------------------------------------------------------------
+// Structured catalog API (metadata only; playback access stays in /api/stream)
+// ---------------------------------------------------------------------------
+function isCatalogOwnerRequest(req) {
+ if (!isMultiUserMode()) return true;
+ if (req?.account && req.account.role === 'owner') return true;
+ if (hasValidAdminToken(req)) return true;
+ return isDirectLocalRequest(req);
+}
+
+function getCatalogVisibility(req) {
+ const owner = isCatalogOwnerRequest(req);
+ return {
+ owner,
+ allowRestricted: owner || isMultiverseAllowed(req),
+ includeUnverified: owner,
+ includeDraft: owner
+ };
+}
+
+function decorateCatalogItem(entry) {
+ if (!entry) return null;
+ return {
+ ...entry,
+ thumbnailUrl: entry.thumbnailOverride || `/api/drive/thumbnail/${encodeURIComponent(entry.fileId)}`,
+ viewCount: (typeof persistentViewCounts[entry.fileId] === 'number') ? persistentViewCounts[entry.fileId] : 0,
+ streamUrl: `/api/stream/${encodeURIComponent(entry.fileId)}`
+ };
+}
+
+function catalogEntryToPlayerVideo(entry) {
+ const video = {
+ id: entry.fileId,
+ name: entry.driveName || entry.title,
+ displayTitle: entry.title,
+ catalogTitle: entry.title,
+ description: entry.description,
+ category: entry.category,
+ tags: entry.tags,
+ status: entry.status,
+ mimeType: entry.mimeType,
+ size: entry.size,
+ videoMediaMetadata: {
+ durationMillis: entry.durationMillis || 0,
+ width: entry.width || 0,
+ height: entry.height || 0
+ },
+ subtitles: (entry.subtitles || []).map((subtitle) => ({
+ id: subtitle.id,
+ name: subtitle.name || subtitle.label || 'Subtitles',
+ label: subtitle.label || subtitle.name || 'Subtitles',
+ lang: subtitle.lang || 'en',
+ url: subtitle.url || `/api/drive/subtitles/${encodeURIComponent(subtitle.id)}`
+ })),
+ thumbnailOverride: entry.thumbnailOverride || null,
+ isDemo: entry.fileId.startsWith('demo-')
+ };
+ if (entry.thumbnailOverride) video.thumbnailLink = entry.thumbnailOverride;
+ return attachThumbnailInfo(video);
+}
+
+function demoCatalogEntry(demo) {
+ const durationMillis = Number(demo.videoMediaMetadata?.durationMillis) || 0;
+ return {
+ fileId: demo.id,
+ driveName: demo.name,
+ title: demo.name,
+ displayTitle: demo.name,
+ titleSource: 'suggested',
+ titleConfidence: 1,
+ titleNeedsReview: false,
+ description: demo.description || '',
+ category: 'Open Movies',
+ categorySource: 'suggested',
+ suggestedCategory: 'Open Movies',
+ tags: ['demo', 'open-source'],
+ thumbnailOverride: demo.thumbnailLink || null,
+ status: 'published',
+ publishedAt: demo.createdTime || demo.modifiedTime || null,
+ addedAt: demo.createdTime || demo.modifiedTime || null,
+ createdAt: demo.createdTime || demo.modifiedTime || null,
+ updatedAt: demo.modifiedTime || demo.createdTime || null,
+ durationMillis,
+ width: Number(demo.videoMediaMetadata?.width) || 0,
+ height: Number(demo.videoMediaMetadata?.height) || 0,
+ folderId: 'demo-folder-blender',
+ folderName: 'Blender Open Animation Movies',
+ subtitles: (demo.subtitles || []).map((subtitle) => ({ ...subtitle })),
+ accessVerified: true,
+ restricted: false,
+ isDemo: true
+ };
+}
+
+function getRequestWatchHistory(req) {
+ if (isMultiUserMode()) {
+ return (persistentHistory.accounts && persistentHistory.accounts[req.account?.id]) || {};
+ }
+ return getWatchHistoryForEmail(normalizeAccountEmail(sharedSession?.userEmail));
+}
+
+async function listDriveFolderForBackfill(folderId) {
+ if (typeof folderId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(folderId)) {
+ throw new Error('Invalid Drive folder ID.');
+ }
+ const library = await getSharedLibraryCredentials();
+ if (!library.token && !library.apiKey) {
+ throw new Error('The shared library source is unavailable.');
+ }
+ const items = [];
+ let pageToken = null;
+ let pages = 0;
+ do {
+ const params = {
+ q: `'${folderId}' in parents and trashed = false`,
+ fields: 'nextPageToken, files(id, name, mimeType, size, createdTime, modifiedTime, videoMediaMetadata, thumbnailLink, capabilities(canDownload))',
+ pageSize: 1000,
+ supportsAllDrives: true,
+ includeItemsFromAllDrives: true
+ };
+ if (pageToken) params.pageToken = pageToken;
+ if (library.apiKey) params.key = library.apiKey;
+ const headers = library.token ? { Authorization: `Bearer ${library.token}` } : {};
+ const response = await axios.get(`${GOOGLE_DRIVE_API_BASE}/files`, { headers, params });
+ items.push(...(response.data?.files || []));
+ pageToken = response.data?.nextPageToken || null;
+ pages += 1;
+ } while (pageToken && pages < 20);
+ return {
+ folders: items.filter((item) => item.mimeType === MULTIVERSE_FOLDER_MIME).map((item) => ({
+ id: item.id,
+ name: item.name || '',
+ restricted: isMultiverseFolderName(item.name) || protectedMultiverseIds.has(item.id)
+ })),
+ files: items.filter((item) => item.mimeType !== MULTIVERSE_FOLDER_MIME)
+ };
+}
+
+app.get('/api/catalog/watch/:fileId', async (req, res) => {
+ if (!requireDeviceOrLocal(req, res)) return;
+ const { fileId } = req.params;
+ if (!fileId || !/^[A-Za-z0-9_-]{1,256}$/.test(fileId)) {
+ return res.status(400).json({ code: 'INVALID_FILE_ID', error: 'Invalid fileId format' });
+ }
+ const visibility = getCatalogVisibility(req);
+ if (fileId.startsWith('demo-')) {
+ const demo = DEMO_VIDEOS.find((item) => item.id === fileId);
+ if (!demo) return res.status(404).json({ code: 'NOT_FOUND', error: 'Demo video not found' });
+ const entry = demoCatalogEntry(demo);
+ const related = DEMO_VIDEOS
+ .filter((item) => item.id !== fileId)
+ .slice(0, 6)
+ .map((item) => decorateCatalogItem(demoCatalogEntry(item)));
+ return res.json({
+ catalog: decorateCatalogItem(entry),
+ video: catalogEntryToPlayerVideo(entry),
+ related,
+ viewCount: persistentViewCounts[fileId] || 0
+ });
+ }
+ if (!(await canAccessLibraryFileOrAllowedMultiverse(req, fileId))) {
+ return res.status(403).json({ code: 'LIBRARY_FILE_NOT_AUTHORIZED', error: 'File is not part of the shared library' });
+ }
+ const entry = catalogService.getEntry(fileId);
+ if (!entry) {
+ return res.status(404).json({ code: 'CATALOG_ENTRY_NOT_FOUND', error: 'This video is not in the catalog yet.', message: 'The library owner can refresh the catalog or run a backfill.' });
+ }
+ if (!visibility.allowRestricted && entry.restricted) {
+ return res.status(404).json({ code: 'CATALOG_ENTRY_NOT_FOUND', error: 'Video not found.' });
+ }
+ if (!visibility.includeUnverified && !entry.accessVerified) {
+ return res.status(404).json({ code: 'CATALOG_ENTRY_NOT_FOUND', error: 'Video not found.' });
+ }
+ const related = catalogService.related(fileId, {
+ limit: 8,
+ includeDraft: visibility.includeDraft,
+ allowRestricted: visibility.allowRestricted,
+ includeUnverified: visibility.includeUnverified
+ }).map(decorateCatalogItem);
+ return res.json({
+ catalog: decorateCatalogItem(entry),
+ video: catalogEntryToPlayerVideo(entry),
+ related,
+ viewCount: (typeof persistentViewCounts[fileId] === 'number') ? persistentViewCounts[fileId] : 0
+ });
+});
+
+app.get('/api/catalog/search', (req, res) => {
+ if (!requireDeviceOrLocal(req, res)) return;
+ const visibility = getCatalogVisibility(req);
+ const minSeconds = Number(req.query.minDuration);
+ const maxSeconds = Number(req.query.maxDuration);
+ const result = catalogService.search({
+ q: req.query.q,
+ category: req.query.category,
+ minDurationMillis: Number.isFinite(minSeconds) && minSeconds > 0 ? minSeconds * 1000 : null,
+ maxDurationMillis: Number.isFinite(maxSeconds) && maxSeconds > 0 ? maxSeconds * 1000 : null,
+ addedAfter: req.query.addedAfter ? Date.parse(req.query.addedAfter) : null,
+ addedBefore: req.query.addedBefore ? Date.parse(req.query.addedBefore) : null,
+ sort: req.query.sort,
+ page: req.query.page,
+ pageSize: req.query.pageSize,
+ includeDraft: visibility.includeDraft && req.query.includeDraft === '1',
+ allowRestricted: visibility.allowRestricted,
+ includeUnverified: visibility.includeUnverified,
+ viewCounts: persistentViewCounts
+ });
+ result.items = result.items.map(decorateCatalogItem);
+ return res.json(result);
+});
+
+app.get('/api/catalog/home', (req, res) => {
+ if (!requireDeviceOrLocal(req, res)) return;
+ const visibility = getCatalogVisibility(req);
+ const data = catalogService.home({
+ history: getRequestWatchHistory(req),
+ viewCounts: persistentViewCounts,
+ allowRestricted: visibility.allowRestricted,
+ includeUnverified: visibility.includeUnverified,
+ limit: 12
+ });
+ const sections = data.sections || {};
+ const decorateList = (items) => (Array.isArray(items) ? items : []).map(decorateCatalogItem);
+ return res.json({
+ ...data,
+ sections: {
+ continueWatching: decorateList(sections.continueWatching),
+ recentlyAdded: decorateList(sections.recentlyAdded),
+ popular: decorateList(sections.popular),
+ categories: Array.isArray(sections.categories) ? sections.categories : [],
+ forYou: {
+ basis: sections.forYou?.basis || null,
+ items: decorateList(sections.forYou?.items)
+ }
+ }
+ });
+});
+
+app.get('/api/catalog/stats', (req, res) => {
+ if (!requireDeviceOrLocal(req, res)) return;
+ requireSharedLibraryAdmin(req, res, () => {
+ res.json({ ...catalogService.stats(), backfill: catalogBackfill.getStatus() });
+ });
+});
+
+app.post('/api/catalog/backfill', (req, res) => {
+ if (!requireDeviceOrLocal(req, res)) return;
+ requireSharedLibraryAdmin(req, res, () => {
+ const rootFolderId = getSharedLibraryFolderId();
+ const requested = typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
+ if (requested && requested !== rootFolderId) {
+ return res.status(400).json({ code: 'INVALID_ROOT_FOLDER', error: 'Backfill is limited to the shared library folder.' });
+ }
+ const started = catalogBackfill.start({ rootFolderId });
+ if (!started.started) {
+ return res.status(409).json({ code: 'BACKFILL_NOT_STARTED', reason: started.reason, backfill: started.status });
+ }
+ return res.status(202).json({ success: true, backfill: started.status });
+ });
+});
+
+app.get('/api/catalog/backfill', (req, res) => {
+ if (!requireDeviceOrLocal(req, res)) return;
+ requireSharedLibraryAdmin(req, res, () => {
+ res.json({ backfill: catalogBackfill.getStatus() });
+ });
+});
+
+app.put('/api/catalog/:fileId', (req, res) => {
+ if (!requireDeviceOrLocal(req, res)) return;
+ requireSharedLibraryAdmin(req, res, () => {
+ const { fileId } = req.params;
+ if (!fileId || !/^[A-Za-z0-9_-]{1,256}$/.test(fileId)) {
+ return res.status(400).json({ code: 'INVALID_FILE_ID', error: 'Invalid fileId format' });
+ }
+ const patch = {};
+ for (const key of ['title', 'description', 'category', 'tags', 'thumbnailOverride', 'status', 'publishedAt']) {
+ if (req.body && Object.prototype.hasOwnProperty.call(req.body, key)) patch[key] = req.body[key];
+ }
+ try {
+ const updated = catalogService.updateEntry(fileId, patch, { actor: 'owner' });
+ return res.json({ success: true, catalog: decorateCatalogItem(updated) });
+ } catch (error) {
+ if (error instanceof CatalogValidationError) {
+ return res.status(400).json({ code: 'CATALOG_VALIDATION_FAILED', error: error.message, field: error.field || null });
+ }
+ if (error instanceof CatalogNotFoundError) {
+ return res.status(404).json({ code: 'CATALOG_ENTRY_NOT_FOUND', error: 'Video not found in the catalog.' });
+ }
+ console.warn('[Catalog] Update failed:', error.message);
+ return res.status(500).json({ code: 'CATALOG_UPDATE_FAILED', error: 'Could not update the catalog entry.' });
+ }
+ });
+});
+
 app.get('/api/stream/:fileId', async (req, res) => {
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Transcode-Mode');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Retry-After, X-ErrorrTube-Error-Code, X-ErrorrTube-Error-Message, X-ErrorrTube-Upstream-Status, X-ErrorrTube-Drive-Reason, X-ErrorrTube-Transcode-Mode');
   // Keep reverse proxies from buffering movie responses to disk before
   // forwarding them to the browser.
   res.setHeader('X-Accel-Buffering', 'no');
@@ -6245,7 +7556,7 @@ app.get('/api/stream/:fileId', async (req, res) => {
   const range = req.headers.range;
 
   // Audio Transcoder / Converter Mode
-  const shouldConvert = req.query.convert === 'true' || req.query.audioTrack !== undefined;
+  const shouldConvert = req.query.convert === 'true' || req.query.audioTrack !== undefined || getRequestedQualityHeight(req) > 0;
   const audioTrack = Math.max(0, parseInt(req.query.audioTrack || '0', 10) || 0);
   const rawSs = parseFloat(req.query.ss || '0');
   const ss = (Number.isFinite(rawSs) && rawSs > 0) ? rawSs : 0;
@@ -6374,6 +7685,7 @@ app.get('/api/stream/:fileId', async (req, res) => {
         res,
         fileId,
         token,
+        apiKey,
         audioTrack,
         ss,
         boost,
@@ -6381,7 +7693,8 @@ app.get('/api/stream/:fileId', async (req, res) => {
         shouldTranscodeVideo,
         isHevc,
         cachedMedia,
-        isWarmup
+        isWarmup,
+        qualityHeight: getRequestedQualityHeight(req)
       });
     }
 
@@ -6406,6 +7719,17 @@ app.get('/api/stream/:fileId', async (req, res) => {
     }
 
     const mapped = mapDriveError(err, `stream_proxy:${fileId}`);
+    const failure = {
+      status: mapped.status,
+      code: mapped.body.code,
+      error: mapped.body.error,
+      message: mapped.body.message,
+      ...(mapped.body.reason ? { reason: mapped.body.reason } : {}),
+      ...(mapped.body.upstreamStatus ? { upstreamStatus: mapped.body.upstreamStatus } : {})
+    };
+    recordUpstreamFailureForFile(fileId, failure);
+    applyStreamFailureHeaders(res, failure);
+    if (mapped.status === 401) res.setHeader('X-ErrorrTube-Auth-Error', 'GOOGLE_DRIVE_AUTH_REQUIRED');
     try {
       res.status(mapped.status).json(mapped.body);
     } catch {}
@@ -6534,6 +7858,8 @@ async function startServer() {
     console.log(`Library Source:         ${libraryStartupStatus.kind} (${libraryStartupStatus.state})`);
     console.log(`Admin Auth:             ${ADMIN_TOKEN ? 'ADMIN_TOKEN configured' : 'Owner session only'}`);
     console.log(`Max Active Transcodes:  ${MAX_CONCURRENT_TRANSCODES}`);
+    const thumbnailStatus = thumbnailService.getProviderStatus();
+    console.log(`AI Thumbnails:          ${thumbnailStatus.enabled ? (thumbnailStatus.configured ? `${thumbnailStatus.name} (${thumbnailStatus.model})` : 'enabled, provider not configured') : 'disabled'}`);
     console.log(`Target Folder ID:       ${getSharedLibraryFolderId()}`);
     if (isMultiUserMode()) {
       console.log(`Device Pairing:         Disabled for library access (direct Google sign-in)`);
@@ -6549,11 +7875,17 @@ async function startServer() {
     if (!PUBLIC_ORIGIN) {
       console.log(`LAN / Wi-Fi Access:     http://${ip}:${PORT}`);
     }
-    if (process.env.ALLOWED_ORIGINS) {
-      console.log(`Allowed Origins:        ${process.env.ALLOWED_ORIGINS}`);
-    }
-    if (isMultiUserMode() && !libraryStartupStatus.available) {
-      console.warn(`[Config] The owner library source is unavailable (${libraryStartupStatus.state}). ${libraryStartupStatus.ownerMessage}`);
+ if (process.env.ALLOWED_ORIGINS) {
+ console.log(`Allowed Origins: ${process.env.ALLOWED_ORIGINS}`);
+ }
+ if (isMultiUserMode() && !libraryStartupStatus.available) {
+ console.warn(`[Config] The owner library source is unavailable (${libraryStartupStatus.state}). ${libraryStartupStatus.ownerMessage}`);
+ }
+ if (isMultiUserMode() && libraryStartupStatus.hasStoredToken && libraryStartupStatus.available) {
+ // Verify the stored owner refresh token right away so /api/health,
+ // /api/auth/config, and unauthenticated /api/session immediately report
+ // an expired or revoked grant instead of waiting for the first user request.
+      void getLibraryAccessToken().catch(() => {});
     }
     console.log(`=============================================================\n`);
     if (telegramBot.isPolling) {
@@ -6579,14 +7911,16 @@ async function startServer() {
     }
   });
 
-  const cleanShutdown = () => {
-    stopKeepAwake();
-    try { server.close(); } catch {}
-    processLock.releaseServerLock();
-  };
-  process.on('SIGINT', cleanShutdown);
-  process.on('SIGTERM', cleanShutdown);
-
+ const cleanShutdown = () => {
+ stopKeepAwake();
+ try { catalogBackfill.cancel(); } catch {}
+ try { catalogService.flush(); } catch {}
+ try { thumbnailService.shutdown(); } catch {}
+ try { server.close(); } catch {}
+ processLock.releaseServerLock();
+ };
+ process.on('SIGINT', cleanShutdown);
+ process.on('SIGTERM', cleanShutdown);
   return server;
 }
 
@@ -6594,4 +7928,27 @@ if (require.main === module) {
   startServer();
 }
 
-module.exports = { app, startServer, getLocalIp };
+module.exports = {
+  app,
+  startServer,
+  getLocalIp,
+  __test: {
+    buildVideoEncoderArgs,
+    buildProgressiveArgs,
+    buildHlsSegmentArgs,
+    levelForDimensions,
+    getRequestedOutputBitrateKbps,
+    getRequestedQualityHeight,
+    resolveProgressiveReplacementKey,
+    inspectInternalLoopbackRequest,
+    shouldInvalidateDriveToken,
+    extractDriveErrorPayload,
+    captureDriveErrorDetails,
+    mapDriveError,
+    applyStreamFailureHeaders,
+    streamMediaWithUpstreamRecovery,
+    recordUpstreamFailureForFile,
+    getRecentUpstreamFailureForFile,
+    resolvePlaybackFailureFromUpstream
+  }
+};

@@ -57,3 +57,61 @@ test('diagnostics tracks startup, first frame, rebuffer and seek latency accurat
   assert.equal(diag.getSnapshot().lastSeekLatencyMs, 65);
   assert.equal(diag.getSnapshot().seekCount, 1);
 });
+
+test('diagnostics tracks streamMode, dimensions, error sanitization, and video quality (fps & dropped frames)', () => {
+  let virtualTime = 1000;
+  const metrics = [];
+  const diag = createPlaybackDiagnostics({
+    now: () => virtualTime,
+    onMetric: (name, payload) => metrics.push({ name, payload })
+  });
+
+  diag.recordLoadStart('vid-2');
+
+  // Stream mode
+  diag.setStreamMode('converted-progressive');
+  assert.equal(diag.getSnapshot().streamMode, 'converted-progressive');
+  diag.setStreamMode('invalid-mode');
+  assert.equal(diag.getSnapshot().streamMode, 'direct');
+
+  // Dimensions
+  diag.recordDimensions(1920, 1080);
+  assert.equal(diag.getSnapshot().videoWidth, 1920);
+  assert.equal(diag.getSnapshot().videoHeight, 1080);
+
+  // Error recording with token sanitization
+  diag.recordError({
+    code: 'MEDIA_ERR_DECODE',
+    message: 'Failed to decode https://host/stream?token=SECRET_AUTH_KEY'
+  });
+  const snapError = diag.getSnapshot().lastError;
+  assert.equal(snapError.code, 'MEDIA_ERR_DECODE');
+  assert.ok(!snapError.message.includes('SECRET_AUTH_KEY'));
+  assert.ok(snapError.message.includes('REDACTED'));
+
+  // Video quality & FPS measurement
+  let totalFrames = 0;
+  let droppedFrames = 0;
+  const mockVideoEl = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    getVideoPlaybackQuality: () => ({
+      totalVideoFrames: totalFrames,
+      droppedVideoFrames: droppedFrames
+    })
+  };
+
+  diag.updateVideoQuality(mockVideoEl);
+  assert.equal(diag.getSnapshot().fps, 0);
+
+  // 1000ms later, 30 frames delivered, 1 dropped
+  virtualTime += 1000;
+  totalFrames = 30;
+  droppedFrames = 1;
+  diag.updateVideoQuality(mockVideoEl);
+
+  const qualitySnap = diag.getSnapshot();
+  assert.equal(qualitySnap.fps, 30);
+  assert.equal(qualitySnap.droppedFrames, 1);
+  assert.equal(qualitySnap.totalFrames, 30);
+});

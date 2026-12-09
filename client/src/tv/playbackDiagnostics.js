@@ -47,14 +47,49 @@ export function createPlaybackDiagnostics(options = {}) {
     lastSeekLatencyMs: null,
     droppedFrames: 0,
     totalFrames: 0,
+    fps: 0,
+    videoWidth: 0,
+    videoHeight: 0,
+    streamMode: 'direct',
+    lastError: null,
     recoveryCount: 0,
     lastRecoveryReason: null,
     isSeeking: false,
     isPaused: true
   };
 
+  let lastQualityTime = null;
+  let lastQualityTotalFrames = 0;
+
+  function setStreamMode(mode) {
+    const validModes = ['direct', 'converted-progressive', 'hls'];
+    session.streamMode = validModes.includes(mode) ? mode : 'direct';
+    onMetric('stream_mode', { mode: session.streamMode, videoId: session.videoId });
+  }
+
+  function recordDimensions(width, height) {
+    const w = Math.max(0, Number(width) || 0);
+    const h = Math.max(0, Number(height) || 0);
+    if (w > 0 && h > 0) {
+      session.videoWidth = w;
+      session.videoHeight = h;
+      onMetric('dimensions', { width: w, height: h, videoId: session.videoId });
+    }
+  }
+
+  function recordError(err) {
+    if (!err) return;
+    const code = String(err.code || err.name || 'UNKNOWN');
+    const rawMsg = err.message || err.error || String(err);
+    const message = sanitizeUrl(String(rawMsg));
+    session.lastError = { code, message };
+    onMetric('error', { ...session.lastError, videoId: session.videoId });
+  }
+
   function recordLoadStart(videoId) {
     const t = now();
+    lastQualityTime = null;
+    lastQualityTotalFrames = 0;
     session = {
       videoId: String(videoId || ''),
       loadStartTime: t,
@@ -68,6 +103,11 @@ export function createPlaybackDiagnostics(options = {}) {
       lastSeekLatencyMs: null,
       droppedFrames: 0,
       totalFrames: 0,
+      fps: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+      streamMode: session.streamMode || 'direct',
+      lastError: null,
       recoveryCount: 0,
       lastRecoveryReason: null,
       isSeeking: false,
@@ -141,15 +181,39 @@ export function createPlaybackDiagnostics(options = {}) {
   function updateVideoQuality(activeEl) {
     if (!activeEl) return;
     try {
+      if (session.videoWidth === 0 && activeEl.videoWidth) {
+        session.videoWidth = activeEl.videoWidth;
+        session.videoHeight = activeEl.videoHeight;
+      }
+      const t = now();
       if (typeof activeEl.getVideoPlaybackQuality === 'function') {
         const q = activeEl.getVideoPlaybackQuality();
         if (q) {
           session.droppedFrames = q.droppedVideoFrames || 0;
           session.totalFrames = q.totalVideoFrames || 0;
+          if (lastQualityTime !== null && t > lastQualityTime + 400) {
+            const deltaFrames = session.totalFrames - lastQualityTotalFrames;
+            const deltaSec = (t - lastQualityTime) / 1000;
+            if (deltaSec > 0 && deltaFrames >= 0) {
+              session.fps = Math.round(deltaFrames / deltaSec);
+            }
+            lastQualityTime = t;
+            lastQualityTotalFrames = session.totalFrames;
+          } else if (lastQualityTime === null) {
+            lastQualityTime = t;
+            lastQualityTotalFrames = session.totalFrames;
+          }
         }
       } else if (typeof activeEl.webkitDroppedFrameCount === 'number') {
         session.droppedFrames = activeEl.webkitDroppedFrameCount;
       }
+      onMetric('quality', {
+        droppedFrames: session.droppedFrames,
+        totalFrames: session.totalFrames,
+        fps: session.fps,
+        videoWidth: session.videoWidth,
+        videoHeight: session.videoHeight
+      });
     } catch {
       // Frame quality metrics are optional
     }
@@ -160,6 +224,9 @@ export function createPlaybackDiagnostics(options = {}) {
   }
 
   return {
+    setStreamMode,
+    recordDimensions,
+    recordError,
     recordLoadStart,
     recordFirstFrame,
     recordPlaying,

@@ -6,9 +6,10 @@
   "scripts": {
     "start": "node index.js",
     "dev": "node --watch index.js",
-    "test": "node test/crypto_test.js && node test/account_manager_test.js && node test/migration_test.js && node test/library_connection_test.js && node test/multi_user_security_test.js && node test/hls_and_multi_user_playback_test.js && node test/view_counts_test.js && node test/stream_watchdog_test.js && node telegram_bot_test.js && node pairing_token_test.js && node remote_authorization_test.js && node streaming_cleanup_test.js && node regression_suite_test.js && node storage_and_coordination_test.js && node apk_download_test.js && node firetv_apk_download_test.js",
+    "test": "node test/crypto_test.js && node test/account_manager_test.js && node test/migration_test.js && node test/library_connection_test.js && node test/multi_user_security_test.js && node test/multiverse_visibility_test.js && node test/member_visibility_matrix_test.js && node test/session_admin_authorization_test.js && node test/oauth_failure_test.js && node test/watch_history_recent_test.js && node test/hls_and_multi_user_playback_test.js && node test/view_counts_test.js && node test/catalog_title_test.js && node test/catalog_test.js && node test/catalog_backfill_test.js && node test/catalog_http_test.js && node test/stream_watchdog_test.js && node test/stream_bitrate_test.js && node test/progressive_stream_test.js && node test/playback_drive_error_test.js && node test/thumbnail_generation_test.js && node telegram_bot_test.js && node pairing_token_test.js && node remote_authorization_test.js && node streaming_cleanup_test.js && node regression_suite_test.js && node storage_and_coordination_test.js && node apk_download_test.js",
+    "thumbnails:backfill": "node thumbnail/backfill.js",
     "test:telegram": "node telegram_bot_test.js && node pairing_token_test.js",
-    "test:security": "node test/crypto_test.js && node test/account_manager_test.js && node test/migration_test.js && node test/library_connection_test.js && node test/multi_user_security_test.js",
+    "test:security": "node test/crypto_test.js && node test/account_manager_test.js && node test/migration_test.js && node test/library_connection_test.js && node test/multi_user_security_test.js && node test/session_admin_authorization_test.js && node test/oauth_failure_test.js",
     "test:multi": "node test/multi_account_e2e_test.js"
   },
   "dependencies": {

@@ -2,12 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 /**
- * Controller modeling screen wake lock management in VideoPlayer:
- * Dispatches to native host bridge and/or HTML5 wake lock API.
+ * Controller modeling the Web Screen Wake Lock flow in VideoPlayer.
  */
 class ScreenAwakeManager {
-  constructor({ nativeBridge = null, wakeLockApi = null } = {}) {
-    this.nativeBridge = nativeBridge;
+  constructor({ wakeLockApi = null } = {}) {
     this.wakeLockApi = wakeLockApi;
     this.isAwake = false;
     this.sentinel = null;
@@ -16,9 +14,6 @@ class ScreenAwakeManager {
   request() {
     if (this.isAwake) return;
     this.isAwake = true;
-    if (this.nativeBridge?.setScreenAwake) {
-      this.nativeBridge.setScreenAwake(true);
-    }
     if (this.wakeLockApi?.request) {
       this.wakeLockApi.request('screen').then((s) => {
         this.sentinel = s;
@@ -29,9 +24,6 @@ class ScreenAwakeManager {
   release() {
     if (!this.isAwake) return;
     this.isAwake = false;
-    if (this.nativeBridge?.setScreenAwake) {
-      this.nativeBridge.setScreenAwake(false);
-    }
     if (this.sentinel?.release) {
       this.sentinel.release().catch(() => {});
       this.sentinel = null;
@@ -40,59 +32,31 @@ class ScreenAwakeManager {
 }
 
 test('keeps screen awake only during active playback', () => {
-  const nativeBridgeCalls = [];
-  const fakeBridge = {
-    setScreenAwake: (val) => nativeBridgeCalls.push(val)
+  const requests = [];
+  const fakeWakeLockApi = {
+    request: (type) => {
+      requests.push(type);
+      return Promise.resolve({ release: () => Promise.resolve() });
+    }
   };
 
-  const manager = new ScreenAwakeManager({ nativeBridge: fakeBridge });
+  const manager = new ScreenAwakeManager({ wakeLockApi: fakeWakeLockApi });
 
-  // 1. Initial idle/setup state: should not be awake
   assert.equal(manager.isAwake, false);
-  assert.deepEqual(nativeBridgeCalls, []);
+  assert.deepEqual(requests, []);
 
-  // 2. Playback starts
   manager.request();
   assert.equal(manager.isAwake, true);
-  assert.deepEqual(nativeBridgeCalls, [true]);
+  assert.deepEqual(requests, ['screen']);
 
-  // 3. User pauses playback
   manager.release();
   assert.equal(manager.isAwake, false);
-  assert.deepEqual(nativeBridgeCalls, [true, false]);
 });
 
-test('releases screen awake when app moves to background or playback ends', () => {
-  const nativeBridgeCalls = [];
-  const fakeBridge = {
-    setScreenAwake: (val) => nativeBridgeCalls.push(val)
-  };
-
-  const manager = new ScreenAwakeManager({ nativeBridge: fakeBridge });
+test('releases screen awake when playback ends or the player closes', () => {
+  const manager = new ScreenAwakeManager({ wakeLockApi: { request: () => Promise.resolve({ release: () => Promise.resolve() }) } });
   manager.request();
   assert.equal(manager.isAwake, true);
-
-  // Simulate visibility change to hidden
-  const handleVisibilityChange = (hidden) => {
-    if (hidden) manager.release();
-  };
-
-  handleVisibilityChange(true);
-  assert.equal(manager.isAwake, false);
-  assert.deepEqual(nativeBridgeCalls, [true, false]);
-});
-
-test('releases screen awake when playback encounters fatal error or player closes', () => {
-  const nativeBridgeCalls = [];
-  const fakeBridge = {
-    setScreenAwake: (val) => nativeBridgeCalls.push(val)
-  };
-
-  const manager = new ScreenAwakeManager({ nativeBridge: fakeBridge });
-  manager.request();
-
-  // Fatal error occurs or player unmounts
   manager.release();
   assert.equal(manager.isAwake, false);
-  assert.equal(nativeBridgeCalls[nativeBridgeCalls.length - 1], false);
 });

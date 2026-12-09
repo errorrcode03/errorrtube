@@ -78,23 +78,23 @@ export default class ErrorBoundary extends React.Component {
         : null;
 
       return (
-        <div className="min-h-screen bg-[#0a0a0a] text-neutral-100 flex items-center justify-center p-4">
-          <div className="max-w-xl w-full bg-[#121212] border border-[#2a1616] rounded-2xl p-6 shadow-2xl text-center">
-            <div className="w-14 h-14 rounded-2xl bg-[#200f0f] border border-[#3b1515] text-[#dc2626] flex items-center justify-center mx-auto mb-4">
+        <div className="min-h-screen bg-rf-page text-rf-ink flex items-center justify-center p-4">
+          <div className="max-w-xl w-full bg-rf-surface border border-rf-accent/30 rounded-2xl p-6 shadow-2xl text-center">
+            <div className="w-14 h-14 rounded-2xl bg-rf-accent/10 border border-rf-accent/30 text-rf-accent flex items-center justify-center mx-auto mb-4">
               <AlertTriangle className="w-7 h-7 stroke-[1.8]" />
             </div>
 
-            <h1 className="text-xl font-black tracking-tight text-white mb-2">
+            <h1 className="text-xl font-black tracking-tight text-rf-ink mb-2">
               Application Error
             </h1>
 
-            <p className="text-xs text-neutral-400 mb-4 leading-relaxed">
+            <p className="text-xs text-rf-muted mb-4 leading-relaxed">
               An unexpected interface error occurred. You can reload the application or reset your local state.
             </p>
 
             {this.state.error && (
-              <div className="bg-[#080808] border border-[#222222] rounded-xl p-3 mb-4 text-left overflow-auto max-h-36">
-                <p className="text-xs font-mono text-[#dc2626] font-semibold break-words">
+              <div className="bg-rf-page border border-rf-line rounded-xl p-3 mb-4 text-left overflow-auto max-h-36">
+                <p className="text-xs font-mono text-rf-accent font-semibold break-words">
                   {sanitizeDiagnostics(this.state.error.toString())}
                 </p>
               </div>
@@ -106,14 +106,14 @@ export default class ErrorBoundary extends React.Component {
                 <button
                   type="button"
                   onClick={() => this.setState(prev => ({ showDiagnostics: !prev.showDiagnostics }))}
-                  className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-neutral-400 bg-[#161616] border border-[#262626] rounded-xl hover:text-neutral-200 transition-colors"
+                  className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-rf-muted bg-rf-surface border border-rf-line rounded-xl hover:text-rf-ink transition-colors"
                 >
                   <span>Component Diagnostic Stack</span>
                   {this.state.showDiagnostics ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                 </button>
 
                 {this.state.showDiagnostics && (
-                  <div className="mt-2 bg-[#09090b] border border-[#222222] rounded-xl p-3 overflow-auto max-h-48 text-[11px] font-mono text-neutral-400 whitespace-pre-wrap">
+                  <div className="mt-2 bg-rf-page border border-rf-line rounded-xl p-3 overflow-auto max-h-48 text-[11px] font-mono text-rf-muted whitespace-pre-wrap">
                     {componentStack}
                   </div>
                 )}
@@ -124,7 +124,7 @@ export default class ErrorBoundary extends React.Component {
               <button
                 type="button"
                 onClick={this.handleReload}
-                className="flex-1 min-w-[120px] px-4 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="flex-1 min-w-[120px] px-4 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>Reload Page</span>
@@ -133,7 +133,7 @@ export default class ErrorBoundary extends React.Component {
               <button
                 type="button"
                 onClick={this.handleResetAndReload}
-                className="flex-1 min-w-[120px] px-4 py-2.5 rounded-xl bg-[#161616] hover:bg-[#1a1a1a] border border-[#282828] text-neutral-300 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="flex-1 min-w-[120px] px-4 py-2.5 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-muted text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reset & Reload</span>
@@ -142,7 +142,7 @@ export default class ErrorBoundary extends React.Component {
               <button
                 type="button"
                 onClick={this.handleCopyDiagnostics}
-                className="px-3.5 py-2.5 rounded-xl bg-[#161616] hover:bg-[#1a1a1a] border border-[#282828] text-neutral-400 hover:text-neutral-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="px-3.5 py-2.5 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-muted hover:text-rf-ink text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 title="Copy sanitized error diagnostics"
               >
                 {this.state.copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}

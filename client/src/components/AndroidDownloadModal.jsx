@@ -4,7 +4,6 @@ import logoImg from '../assets/logo.png';
 import { safeStorage } from '../utils/storage';
 import { useDrive } from '../context/DriveContext';
 import { isAndroidUserAgent, isInsideNativeApp, shouldShowAndroidDownloadPopup } from '../utils/androidDetection';
-import { isFireTvUserAgent } from '../utils/fireTvDetection';
 import { useTvTrap } from '../tv/TvProvider';
 import { getServerUrl } from '../utils/helpers';
 
@@ -41,28 +40,6 @@ export default function AndroidDownloadModal() {
     };
     window.addEventListener('open-android-download-modal', handleManualOpen);
     window.openAndroidDownloadModal = () => setIsOpen(true);
-
-    // Automatic detection for Android devices visiting via web browser (excluding Fire TV)
-    const isAndroid = isAndroidUserAgent();
-    const isNative = isInsideNativeApp();
-    const isFireTv = isFireTvUserAgent();
-
-    if (isAndroid && !isNative && !isFireTv) {
-      const dismissedSession = sessionStorage.getItem(DISMISSED_SESSION_KEY);
-      const dismissedPermanent = safeStorage.getItem(DISMISSED_PERMANENT_KEY);
-
-      if (!dismissedSession && !dismissedPermanent) {
-        // Small delay so page renders smoothly first
-        const timer = setTimeout(() => {
-          setIsOpen(true);
-        }, 600);
-        return () => {
-          clearTimeout(timer);
-          window.removeEventListener('open-android-download-modal', handleManualOpen);
-          delete window.openAndroidDownloadModal;
-        };
-      }
-    }
 
     return () => {
       window.removeEventListener('open-android-download-modal', handleManualOpen);
@@ -105,8 +82,9 @@ export default function AndroidDownloadModal() {
       aria-modal="true"
       aria-labelledby="apk-modal-title"
       ref={dialogRef}
+      data-nosnippet
       data-tv-scope="android-download-dialog"
-      className="tv-safe-overlay fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 transition-all"
+      className="fixed inset-0 z-50 bg-rf-page/85 backdrop-blur-sm flex items-center justify-center p-4 transition-all"
     >
       {/* Click outside to dismiss */}
       <div
@@ -116,11 +94,11 @@ export default function AndroidDownloadModal() {
       />
 
       {/* Modal Dialog Card */}
-      <div className="relative z-10 w-full max-w-sm sm:max-w-md bg-[#0e0e12] border border-[#2a2a35] rounded-3xl p-6 sm:p-7 shadow-2xl text-center overflow-hidden">
+      <div className="relative z-10 w-full max-w-sm sm:max-w-md bg-rf-surface border border-rf-line rounded-3xl p-6 sm:p-7 shadow-2xl text-center overflow-hidden">
         {/* Subtle Ambient Red Glow */}
         <div
           aria-hidden="true"
-          className="absolute -top-12 left-1/2 -translate-x-1/2 w-48 h-28 bg-red-600/25 rounded-full blur-2xl pointer-events-none"
+          className="absolute -top-12 left-1/2 -translate-x-1/2 w-48 h-28 bg-rf-accent/25 rounded-full blur-2xl pointer-events-none"
         />
 
         {/* Close Button */}
@@ -128,55 +106,55 @@ export default function AndroidDownloadModal() {
           type="button"
           onClick={handleDismiss}
           aria-label="Close download popup"
-          className="absolute top-4 right-4 p-2 rounded-xl text-neutral-400 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+          className="absolute top-4 right-4 p-2 rounded-xl text-rf-muted hover:text-rf-ink hover:bg-rf-ink/5 transition-colors cursor-pointer"
         >
           <X className="w-5 h-5" />
         </button>
 
         {/* Top Graphic Icon */}
-        <div className="relative mx-auto mb-3.5 w-16 h-16 rounded-2xl overflow-hidden border border-red-900/40 flex items-center justify-center shadow-lg shadow-red-950/40">
+        <div className="relative mx-auto mb-3.5 w-16 h-16 rounded-2xl overflow-hidden border border-rf-accent/40 flex items-center justify-center shadow-lg shadow-rf-accent/20">
           <img src={logoImg} alt="errorrTube" className="w-full h-full object-cover" />
-          <span className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-red-600 text-white flex items-center justify-center shadow-md">
+          <span className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-rf-accent text-rf-ink flex items-center justify-center shadow-md">
             <Download className="w-3.5 h-3.5 stroke-[2.5]" />
           </span>
         </div>
 
         {/* Update Badge */}
-        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-950/70 border border-red-800/50 text-[11px] font-semibold text-red-300 mb-2 shadow-inner">
-          <Sparkles className="w-3.5 h-3.5 text-red-400" />
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rf-accent/10 border border-rf-accent/40 text-[11px] font-semibold text-rf-accent/80 mb-2 shadow-inner">
+          <Sparkles className="w-3.5 h-3.5 text-rf-accent" />
           <span>New Update Available • v1.1</span>
         </div>
 
         {/* Title & Description */}
-        <h3 id="apk-modal-title" className="text-xl font-bold text-white tracking-tight">
-          Download Updated errorrTube for Android
+        <h3 id="apk-modal-title" className="text-xl font-bold text-rf-ink tracking-tight">
+          errorrTube for Android
         </h3>
-        <p className="text-xs sm:text-sm text-neutral-400 mt-2 leading-relaxed">
-          Stream directly from <strong className="text-neutral-200">https://errorrtube.in</strong> from anywhere on mobile data or Wi-Fi without needing LAN or browser pairing.
+        <p className="text-xs sm:text-sm text-rf-muted mt-2 leading-relaxed">
+          Install the native Android app for mobile streaming.
         </p>
 
         {/* Feature Highlights */}
-        <div className="mt-4 mb-5 space-y-2 text-left bg-[#14141a] border border-[#22222d] rounded-2xl p-3.5">
-          <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-            <div className="w-6 h-6 rounded-lg bg-red-950/60 border border-red-900/40 flex items-center justify-center text-red-400 shrink-0">
+        <div className="mt-4 mb-5 space-y-2 text-left bg-rf-surface border border-rf-line rounded-2xl p-3.5">
+          <div className="flex items-center gap-2.5 text-xs text-rf-muted">
+            <div className="w-6 h-6 rounded-lg bg-rf-accent/10 border border-rf-accent/40 flex items-center justify-center text-rf-accent shrink-0">
               <Globe className="w-3.5 h-3.5" />
             </div>
-            <span>Connect anywhere without LAN via errorrtube.in</span>
+            <span>Watch directly on errorrtube.in</span>
           </div>
-          <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-            <div className="w-6 h-6 rounded-lg bg-red-950/60 border border-red-900/40 flex items-center justify-center text-red-400 shrink-0">
+          <div className="flex items-center gap-2.5 text-xs text-rf-muted">
+            <div className="w-6 h-6 rounded-lg bg-rf-accent/10 border border-rf-accent/40 flex items-center justify-center text-rf-accent shrink-0">
               <Zap className="w-3.5 h-3.5" />
             </div>
             <span>Hardware-accelerated 4K/1080p playback & multi-audio</span>
           </div>
-          <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-            <div className="w-6 h-6 rounded-lg bg-red-950/60 border border-red-900/40 flex items-center justify-center text-red-400 shrink-0">
+          <div className="flex items-center gap-2.5 text-xs text-rf-muted">
+            <div className="w-6 h-6 rounded-lg bg-rf-accent/10 border border-rf-accent/40 flex items-center justify-center text-rf-accent shrink-0">
               <Smartphone className="w-3.5 h-3.5" />
             </div>
             <span>Direct Google sign-in with your personal history & progress</span>
           </div>
-          <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-            <div className="w-6 h-6 rounded-lg bg-red-950/60 border border-red-900/40 flex items-center justify-center text-red-400 shrink-0">
+          <div className="flex items-center gap-2.5 text-xs text-rf-muted">
+            <div className="w-6 h-6 rounded-lg bg-rf-accent/10 border border-rf-accent/40 flex items-center justify-center text-rf-accent shrink-0">
               <Headphones className="w-3.5 h-3.5" />
             </div>
             <span>Background audio & lockscreen media controls</span>
@@ -189,7 +167,7 @@ export default function AndroidDownloadModal() {
             href={`${getServerUrl()}/api/download-apk`}
             download="errorrTube.apk"
             onClick={handleDownloadClick}
-            className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-red-600 to-red-700 hover:from-red-500 hover:to-red-600 text-white font-bold text-sm flex items-center justify-center gap-2.5 shadow-lg shadow-red-950/60 hover:scale-[1.01] active:scale-[0.99] transition-all cursor-pointer"
+            className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-rf-accent to-rf-accent/70 hover:from-rf-accent hover:to-rf-accent/80 text-rf-ink font-bold text-sm flex items-center justify-center gap-2.5 shadow-lg shadow-rf-accent/20 hover:scale-[1.01] active:scale-[0.99] transition-all cursor-pointer"
           >
             <Download className="w-4 h-4" />
             <span>{hasDownloaded ? 'Download Again (Updated APK • 4.5 MB)' : 'Download Updated APK (v1.1 • 4.5 MB)'}</span>
@@ -198,20 +176,20 @@ export default function AndroidDownloadModal() {
           <button
             type="button"
             onClick={handleDismiss}
-            className="w-full py-2.5 px-4 rounded-xl bg-transparent hover:bg-white/5 text-neutral-400 hover:text-neutral-200 text-xs font-medium transition-colors cursor-pointer"
+            className="w-full py-2.5 px-4 rounded-xl bg-transparent hover:bg-rf-ink/5 text-rf-muted hover:text-rf-ink text-xs font-medium transition-colors cursor-pointer"
           >
             Continue in Browser
           </button>
         </div>
 
         {/* Don't show again checkbox */}
-        <div className="mt-4 flex items-center justify-center gap-2 text-neutral-500 text-[11px]">
-          <label className="flex items-center gap-2 cursor-pointer select-none">
+        <div className="mt-4 flex items-center justify-center gap-2 text-rf-muted/80 text-[11px]">
+          <label className="flex items-center gap-2 cursor-pointer select-text">
             <input
               type="checkbox"
               checked={dontShowAgain}
               onChange={(e) => setDontShowAgain(e.target.checked)}
-              className="w-3.5 h-3.5 rounded border-[#333] bg-[#1a1a20] accent-red-600 cursor-pointer"
+              className="w-3.5 h-3.5 rounded border-rf-line bg-rf-surface accent-red-600 cursor-pointer"
             />
             <span>Don't show this popup again</span>
           </label>

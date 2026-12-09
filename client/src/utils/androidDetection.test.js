@@ -35,7 +35,7 @@ test('isInsideNativeApp detects ErrorrTube Android app', () => {
 
   // Injected JS interface from Kotlin WebView:
   assert.equal(isInsideNativeApp({ ErrorrTubeAndroid: {} }, 'Mozilla/5.0 (Linux; Android 14) Chrome/120.0'), true);
-  assert.equal(isInsideNativeApp({ ErrorrTubeFireTVHost: {} }, 'Mozilla/5.0 (Linux; Android 9; AFTMM) Chrome/120.0'), true);
+  assert.equal(isInsideNativeApp({ ErrorrTubeLegacyHost: {} }, 'Mozilla/5.0 (Linux; Android 11; SmartTV) Chrome/120.0'), false);
 
   // App user agent:
   assert.equal(isInsideNativeApp({}, 'Mozilla/5.0 (Linux; Android 14) ErrorrTubeApp/1.0'), true);
@@ -97,26 +97,26 @@ test('shouldShowAndroidDownloadPopup determines popup visibility', () => {
     false
   );
 
-  // Fire TV visitor -> DO NOT SHOW mobile Android popup (handled by Fire TV modal)
+  // TV browser -> DO NOT SHOW the phone APK popup
   assert.equal(
     shouldShowAndroidDownloadPopup({
       isAndroid: true,
       isNative: false,
-      isFireTv: true,
+      isTv: true,
       dismissedSession: null,
       dismissedPermanent: null
     }),
     false
   );
 
-  // Fire TV detected via user-agent fallback -> DO NOT SHOW
+  // TV browser detected via user-agent fallback -> DO NOT SHOW
   assert.equal(
     shouldShowAndroidDownloadPopup({
       isAndroid: true,
       isNative: false,
       dismissedSession: null,
       dismissedPermanent: null,
-      uaString: 'Mozilla/5.0 (Linux; Android 11; AFTR Build/RS8108.1884N; wv) Silk/118.2.14'
+      uaString: 'Mozilla/5.0 (Linux; Android 11; SmartTV) AppleWebKit/537.36'
     }),
     false
   );

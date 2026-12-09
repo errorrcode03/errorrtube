@@ -1,18 +1,44 @@
 const assert = require('node:assert/strict');
 const { TelegramBotEngine } = require('./telegramBot');
 
-function makeBot({ token = '123456789:abcdefghijklmnopqrstuvwxyzABCDE', storage = {}, callbacks = {} } = {}) {
+function createStatefulLockManager({ initiallyHeldByPid = null } = {}) {
+  let heldByPid = initiallyHeldByPid;
+  let acquireAttempts = 0;
+  let releaseCalls = 0;
+  return {
+    acquirePollerLock: () => {
+      acquireAttempts++;
+      if (heldByPid !== null) {
+        return { acquired: false, existingPid: heldByPid };
+      }
+      heldByPid = process.pid;
+      return { acquired: true, pid: process.pid };
+    },
+    releasePollerLock: () => {
+      releaseCalls++;
+      if (heldByPid === process.pid) {
+        heldByPid = null;
+      }
+    },
+    isHeld: () => heldByPid !== null,
+    heldByPid: () => heldByPid,
+    stats: () => ({ acquireAttempts, releaseCalls })
+  };
+}
+
+function makeBot({ token = '123456789:abcdefghijklmnopqrstuvwxyzABCDE', storage = {}, callbacks = {}, lockManager = null } = {}) {
   const sent = [];
+  const defaultLock = {
+    acquirePollerLock: () => ({ acquired: true, pid: process.pid }),
+    releasePollerLock: () => {}
+  };
   const bot = new TelegramBotEngine({
     storageAdapter: {
       loadTelegramSubscribers: () => storage.subscribers || {},
       saveTelegramSubscribers: value => { storage.subscribers = structuredClone(value); }
     },
     logger: { log() {}, warn() {}, error() {} },
-    lockManager: {
-      acquirePollerLock: () => ({ acquired: true, pid: process.pid }),
-      releasePollerLock: () => {}
-    }
+    lockManager: lockManager || defaultLock
   });
   bot.init({
     botToken: token,
@@ -191,10 +217,240 @@ async function main() {
   const startupMsg = sent.at(-1);
   assert.match(startupMsg.text, /https:\/\/errorrtube\.in/, 'Startup notice broadcasts permanent website link');
 
+  // ---------------------------------------------------------------------------
+  // Lifecycle & Process Lock Regression Tests
+  // ---------------------------------------------------------------------------
+
+  // Regression 1: Direct startOnce() lock leak on getWebhookInfo failure
+  console.log('[Test] Running Regression 1: startOnce lock release on getWebhookInfo failure');
+  {
+    const lockMgr = createStatefulLockManager();
+    const { bot: testBot, storage: testStorage } = makeBot({ lockManager: lockMgr });
+    testStorage.webhook = { ok: false, error: 'Connection refused' };
+    const started = await testBot.startOnce();
+    assert.equal(started, false, 'startOnce fails when getWebhookInfo fails');
+    assert.equal(lockMgr.isHeld(), false, 'polling lock MUST be released on getWebhookInfo failure (no leak)');
+
+    // Now simulated API failure clears; subsequent startOnce succeeds
+    testStorage.webhook = { ok: true, result: { url: '' } };
+    testBot.callApi = async (method) => {
+      if (method === 'getWebhookInfo') return { ok: true, result: { url: '' } };
+      if (method === 'getMe') return { ok: true, result: { username: 'errorrtube_bot' } };
+      if (method === 'getUpdates') {
+        await new Promise(r => setTimeout(r, 50));
+        return { ok: true, result: [] };
+      }
+      return { ok: true };
+    };
+    const startedAgain = await testBot.startOnce();
+    assert.equal(startedAgain, true, 'startOnce succeeds after transient error clears');
+    assert.equal(lockMgr.isHeld(), true, 'polling lock is held while polling');
+    await testBot.stop();
+    assert.equal(lockMgr.isHeld(), false, 'polling lock is released on stop()');
+  }
+
+  // Regression 2: Temporary getWebhookInfo failure followed by bounded retry
+  console.log('[Test] Running Regression 2: Temporary getWebhookInfo failure retry');
+  {
+    const lockMgr = createStatefulLockManager();
+    const { bot: testBot } = makeBot({ lockManager: lockMgr });
+    testBot.sleep = async () => {}; // Instant sleep in tests
+    let webhookCallCount = 0;
+    testBot.callApi = async (method) => {
+      if (method === 'getWebhookInfo') {
+        webhookCallCount++;
+        if (webhookCallCount === 1) return { ok: false, error: 'Temporary HTTP 502' };
+        return { ok: true, result: { url: '' } };
+      }
+      if (method === 'getMe') return { ok: true, result: { username: 'errorrtube_bot', first_name: 'errorrTube' } };
+      if (method === 'getUpdates') {
+        testBot.isPolling = false; // Stop after first poll
+        return { ok: true, result: [] };
+      }
+      return { ok: true };
+    };
+
+    const started = await testBot.start({ maxAttempts: 3, initialDelayMs: 1 });
+    assert.equal(started, true, 'start() succeeds via bounded retry after transient getWebhookInfo failure');
+    assert.equal(webhookCallCount, 2, 'getWebhookInfo was retried exactly once after initial failure');
+    await testBot.stop();
+    assert.equal(lockMgr.isHeld(), false, 'lock released after stopping');
+  }
+
+  // Regression 3: getMe failure and retry
+  console.log('[Test] Running Regression 3: getMe failure and retry');
+  {
+    const lockMgr = createStatefulLockManager();
+    const { bot: testBot } = makeBot({ lockManager: lockMgr });
+    testBot.sleep = async () => {};
+    let meCallCount = 0;
+    testBot.callApi = async (method) => {
+      if (method === 'getWebhookInfo') return { ok: true, result: { url: '' } };
+      if (method === 'getMe') {
+        meCallCount++;
+        if (meCallCount === 1) return { ok: false, error: 'Telegram timeout' };
+        return { ok: true, result: { username: 'errorrtube_bot', first_name: 'errorrTube' } };
+      }
+      if (method === 'getUpdates') {
+        testBot.isPolling = false;
+        return { ok: true, result: [] };
+      }
+      return { ok: true };
+    };
+
+    const started = await testBot.start({ maxAttempts: 3, initialDelayMs: 1 });
+    assert.equal(started, true, 'start() succeeds via bounded retry after transient getMe failure');
+    assert.equal(meCallCount, 2, 'getMe was retried once');
+    await testBot.stop();
+    assert.equal(lockMgr.isHeld(), false, 'lock released after stop');
+  }
+
+  // Regression 4: Webhook configured is a non-recoverable configuration problem
+  console.log('[Test] Running Regression 4: Webhook configured');
+  {
+    const lockMgr = createStatefulLockManager();
+    const { bot: testBot } = makeBot({ lockManager: lockMgr });
+    testBot.sleep = async () => {};
+    let webhookCallCount = 0;
+    testBot.callApi = async (method) => {
+      if (method === 'getWebhookInfo') {
+        webhookCallCount++;
+        return { ok: true, result: { url: 'https://webhook.site/abc' } };
+      }
+      return { ok: true };
+    };
+
+    const started = await testBot.start({ maxAttempts: 3, initialDelayMs: 1 });
+    assert.equal(started, false, 'configured webhook rejects long polling');
+    assert.equal(webhookCallCount, 1, 'webhook configuration error is NOT retried');
+    assert.equal(lockMgr.isHeld(), false, 'lock is immediately released on webhook detection');
+    const status = testBot.getStatus();
+    assert.equal(status.readinessReason, 'webhook configured');
+  }
+
+  // Regression 5: Another process holding the polling lock
+  console.log('[Test] Running Regression 5: Another process holding polling lock');
+  {
+    const lockMgr = createStatefulLockManager({ initiallyHeldByPid: 88888 });
+    const { bot: testBot } = makeBot({ lockManager: lockMgr });
+    testBot.sleep = async () => {};
+    let calledApi = false;
+    testBot.callApi = async () => {
+      calledApi = true;
+      return { ok: true };
+    };
+
+    const started = await testBot.start({ maxAttempts: 3, initialDelayMs: 1 });
+    assert.equal(started, false, 'cannot start when another process holds lock');
+    assert.equal(calledApi, false, 'must not call Telegram API if lock acquisition fails');
+    assert.equal(lockMgr.heldByPid(), 88888, 'must never release a lock owned by another process');
+    const status = testBot.getStatus();
+    assert.equal(status.readinessReason, 'waiting on another poller');
+  }
+
+  // Regression 6: Unexpected poll-loop exit clears isPolling and releases lock
+  console.log('[Test] Running Regression 6: Unexpected poll-loop exit');
+  {
+    const lockMgr = createStatefulLockManager();
+    const { bot: testBot } = makeBot({ lockManager: lockMgr });
+    let updateCalls = 0;
+    testBot.callApi = async (method) => {
+      if (method === 'getWebhookInfo') return { ok: true, result: { url: '' } };
+      if (method === 'getMe') return { ok: true, result: { username: 'errorrtube_bot' } };
+      if (method === 'getUpdates') {
+        updateCalls++;
+        if (updateCalls === 1) {
+          // Delay briefly to allow caller to verify active polling & lock held
+          await new Promise(r => setTimeout(r, 50));
+          return { ok: true, result: [] };
+        }
+        throw new Error('Fatal socket crash in getUpdates');
+      }
+      return { ok: true };
+    };
+
+    const started = await testBot.startOnce();
+    assert.equal(started, true, 'started polling loop');
+    assert.equal(testBot.isPolling, true, 'bot is polling');
+    assert.equal(lockMgr.isHeld(), true, 'lock initially held');
+
+    // Wait for the pollLoop promise to settle after the unexpected exception
+    await testBot.pollPromise;
+    assert.equal(testBot.isPolling, false, 'isPolling must be false after unexpected pollLoop crash');
+    assert.equal(lockMgr.isHeld(), false, 'lock must be released after unexpected pollLoop crash');
+    const status = testBot.getStatus();
+    assert.match(status.lastError, /Fatal socket crash/, 'lastError records the sanitized exception');
+
+    // Verify recovery: bot can be restarted cleanly after crash
+    testBot.callApi = async (method) => {
+      if (method === 'getWebhookInfo') return { ok: true, result: { url: '' } };
+      if (method === 'getMe') return { ok: true, result: { username: 'errorrtube_bot' } };
+      if (method === 'getUpdates') {
+        testBot.isPolling = false;
+        return { ok: true, result: [] };
+      }
+      return { ok: true };
+    };
+    const recovered = await testBot.startOnce();
+    assert.equal(recovered, true, 'bot can start again after crash because lock was released');
+    await testBot.stop();
+  }
+
+  // Regression 7: Repeated start calls while already polling are idempotent and preserve single lock
+  console.log('[Test] Running Regression 7: Repeated start calls while polling');
+  {
+    const lockMgr = createStatefulLockManager();
+    const { bot: testBot } = makeBot({ lockManager: lockMgr });
+    testBot.callApi = async (method) => {
+      if (method === 'getWebhookInfo') return { ok: true, result: { url: '' } };
+      if (method === 'getMe') return { ok: true, result: { username: 'errorrtube_bot' } };
+      if (method === 'getUpdates') {
+        // Keep polling until stopped
+        await new Promise(r => setTimeout(r, 100));
+        return { ok: true, result: [] };
+      }
+      return { ok: true };
+    };
+
+    const first = await testBot.start();
+    assert.equal(first, true);
+    assert.equal(testBot.isPolling, true);
+    const initialAcquires = lockMgr.stats().acquireAttempts;
+
+    // Call start() again while polling
+    const second = await testBot.start();
+    assert.equal(second, true);
+    assert.equal(lockMgr.stats().acquireAttempts, initialAcquires, 'start() while polling must not re-acquire lock');
+
+    // Call startOnce() again while polling
+    const third = await testBot.startOnce();
+    assert.equal(third, true);
+    assert.equal(lockMgr.stats().acquireAttempts, initialAcquires, 'startOnce() while polling must not re-acquire lock');
+
+    await testBot.stop();
+    assert.equal(testBot.isPolling, false);
+    assert.equal(lockMgr.isHeld(), false);
+  }
+
+  // Regression 8: Token redaction in diagnostics
+  console.log('[Test] Running Regression 8: Token redaction in diagnostics');
+  {
+    const sensitiveToken = '987654321:ABCDEFGHIJklmnopqrstuvwxyz012345';
+    const { bot: testBot } = makeBot({ token: sensitiveToken });
+    testBot.lastApiError = `Error calling https://api.telegram.org/bot${sensitiveToken}/getMe`;
+    const status = testBot.getStatus();
+    assert(!status.lastError.includes(sensitiveToken), 'Token must never appear in getStatus().lastError');
+    assert.match(status.lastError, /\[REDACTED\]/, 'Token is replaced with [REDACTED]');
+  }
+
   console.log('Telegram bot tests passed (mock Telegram API; no real messages sent).');
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+module.exports = main;
+
+if (require.main === module) {
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

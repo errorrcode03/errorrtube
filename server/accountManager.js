@@ -844,9 +844,7 @@ class AccountManager {
       ? Math.min(opts.ttlMs, 5 * 60 * 1000)
       : HANDOFF_DEFAULT_TTL_MS;
     const appNonce = typeof opts.appNonce === 'string' ? opts.appNonce.slice(0, 128) : '';
-    const clientType = opts.clientType === 'firetv'
-      ? 'firetv'
-      : (opts.clientType === 'web' ? 'web' : 'android');
+    const clientType = opts.clientType === 'web' ? 'web' : 'android';
 
     const account = this.getAccountById(accountId);
     if (!account) throw accountError('ACCOUNT_NOT_FOUND', 'Account not found', 404);
@@ -869,26 +867,6 @@ class AccountManager {
     return result;
   }
 
-  findPendingFireTvHandoff(appNonce) {
-    if (typeof appNonce !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(appNonce)) return null;
-
-    const now = Date.now();
-    let latest = null;
-    for (const [code, item] of this.handoffs.entries()) {
-      if (now > item.expiresAt) {
-        this.handoffs.delete(code);
-        continue;
-      }
-      if (item.clientType !== 'firetv' || !item.appNonce || !safeEqual(item.appNonce, appNonce)) continue;
-      if (!latest || item.createdAt > latest.createdAt) {
-        latest = { handoffCode: code, expiresAt: item.expiresAt, createdAt: item.createdAt };
-      }
-    }
-
-    if (!latest) return null;
-    return { handoffCode: latest.handoffCode, expiresAt: latest.expiresAt };
-  }
-
   consumeHandoff(handoffCode, appNonce = null) {
     if (!handoffCode || typeof handoffCode !== 'string') return null;
     const item = this.handoffs.get(handoffCode);
@@ -908,12 +886,8 @@ class AccountManager {
 
     let sessionToken = item.sessionToken;
     if (!sessionToken) {
-      const handoffClientType = item.clientType === 'firetv'
-        ? 'firetv'
-        : (item.clientType === 'web' ? 'web' : 'android');
-      const handoffDeviceName = handoffClientType === 'firetv'
-        ? 'Fire TV App'
-        : (handoffClientType === 'android' ? 'Android App' : 'Web Browser');
+      const handoffClientType = item.clientType === 'web' ? 'web' : 'android';
+      const handoffDeviceName = handoffClientType === 'android' ? 'Android App' : 'Web Browser';
       const newSession = this.createDeviceSession({
         accountId: item.accountId,
         deviceName: handoffDeviceName,

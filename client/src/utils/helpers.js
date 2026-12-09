@@ -79,12 +79,16 @@ export function mergeWatchHistories(base = {}, incoming = {}) {
         (inc?.duration > 0 && inc?.currentTime >= inc.duration - 15)
       );
       const useIncomingTime = (inc?.updatedAt || 0) >= (cur?.updatedAt || 0);
+      const title = (typeof inc?.title === 'string' && inc.title.trim())
+        ? inc.title
+        : (typeof cur?.title === 'string' ? cur.title : '');
       merged[fileId] = {
         currentTime: useIncomingTime ? inc.currentTime : cur.currentTime,
         duration: inc?.duration || cur?.duration || 0,
         progress: isWatched ? 100 : Math.max(cur?.progress || 0, inc?.progress || 0),
         watched: isWatched,
-        updatedAt: Math.max(cur?.updatedAt || 0, inc?.updatedAt || 0, Date.now())
+        updatedAt: Math.max(cur?.updatedAt || 0, inc?.updatedAt || 0, Date.now()),
+        ...(title ? { title } : {})
       };
     }
   }
@@ -167,6 +171,50 @@ export function shouldUseHlsForConversion() {
   return isAppleMobileDevice() && supportsNativeHls();
 }
 
+/**
+ * Best-effort client bandwidth hint. WebView/Android/TV browsers may omit the
+ * Network Information API, in which case the server's own delivery ceiling is
+ * the only bound. The 70% factor leaves room for protocol overhead and jitter.
+ */
+export function getClientMaxBitrateKbps(nav = (typeof navigator !== 'undefined' ? navigator : null)) {
+  if (!nav) return null;
+  const connection = nav.connection || nav.mozConnection || nav.webkitConnection;
+  if (connection?.saveData) return 800;
+  const downlink = Number(connection?.downlink);
+  if (!Number.isFinite(downlink) || downlink <= 0) return null;
+  return Math.round(Math.min(8000, Math.max(400, downlink * 1000 * 0.7)));
+}
+
+// Build the server-proxied thumbnail URL for a video card, hero, or poster.
+// When the server has a validated AI-generated 1920x1080 WebP it returns a
+// versioned URL; otherwise this keeps the existing Drive thumbnail proxy path
+// (which itself falls back to artwork/SVG while generation is pending).
+export function buildVideoThumbnailUrl(video) {
+  if (!video || !video.id) return '';
+// The owner can pin an external poster in the catalog. It is validated by
+// the server and only replaces the artwork; playback still uses `id`.
+const override = video.thumbnailOverride || video.catalog?.thumbnailOverride;
+if (typeof override === 'string' && /^https?:\/\//i.test(override)) {
+return override;
+}
+  const serverUrl = getServerUrl();
+  const aiUrl = video.aiThumbnail?.url;
+  if (typeof aiUrl === 'string' && aiUrl) {
+    return aiUrl.startsWith('http') ? aiUrl : `${serverUrl}${aiUrl}`;
+  }
+
+  return `${serverUrl}/api/drive/thumbnail/${encodeURIComponent(video.id)}`;
+}
+
+// Presentation title for catalog items. Playback, codec detection and stream
+// selection must keep using `name` (the Drive filename); only the UI uses this.
+export function getVideoDisplayTitle(video) {
+ if (!video) return '';
+ const candidate = video.displayTitle || video.catalogTitle || video.catalog?.title;
+ if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+ return typeof video.name === 'string' ? video.name : '';
+}
+
 // Unified stream URL builder with consistent auth, tokens, range vs convert query parameters
 export function buildStreamUrl(videoObj, options = {}) {
   if (!videoObj || !videoObj.id) return '';
@@ -177,7 +225,8 @@ export function buildStreamUrl(videoObj, options = {}) {
     boostVal = 1,
     delayVal = 0,
     transcodeVid = false,
-    isWarmup = false
+    isWarmup = false,
+    playerId = ''
   } = options;
 
   const q = [];
@@ -193,9 +242,8 @@ export function buildStreamUrl(videoObj, options = {}) {
     q.push(`dur=${Math.round(rawDur * 100) / 100}`);
   }
 
-  if (track === 'direct' && !transcodeVid && boostVal <= 1 && delayVal === 0) {
-    // Direct range stream without FFmpeg conversion (native HTTP 206 byte ranges)
-  } else {
+  const needsConversion = !(track === 'direct' && !transcodeVid && boostVal <= 1 && delayVal === 0);
+  if (needsConversion) {
     q.push('convert=true');
     q.push(`audioTrack=${track === 'direct' ? '0' : track}`);
     if (transcodeVid) {
@@ -210,15 +258,62 @@ export function buildStreamUrl(videoObj, options = {}) {
     if (delayVal !== 0) {
       q.push(`audioDelay=${delayVal}`);
     }
+    // An explicit quality tier (manual Quality selection) becomes the output
+    // ceiling and must reach HLS manifests and segment requests as well; Auto
+    // keeps the bandwidth guess so the server's own policy still decides.
+    const clientMaxBitrateKbps = options.maxBitrateKbps || getClientMaxBitrateKbps();
+    if (clientMaxBitrateKbps) {
+      q.push(`maxBitrate=${clientMaxBitrateKbps}`);
+    }
+    if (options.qualityHeight > 0) {
+      // The server scales the encode to this tier, so the label is real.
+      q.push(`quality=${Math.round(options.qualityHeight)}`);
+    }
+    if (playerId && !isWarmup && !shouldUseHlsForConversion()) {
+      q.push(`pid=${encodeURIComponent(playerId)}`);
+    }
   }
 
   const qs = q.length ? `?${q.join('&')}` : '';
-  const needsConversion = !(track === 'direct' && !transcodeVid && boostVal <= 1 && delayVal === 0);
   if (needsConversion && shouldUseHlsForConversion()) {
     // Same-origin authenticated HLS manifest. Apple WebKit requests the segments
     // relative to this URL, so the paired-device cookie is sent automatically.
     return `${getServerUrl()}/api/stream/${videoObj.id}/hls.m3u8${qs}`;
   }
   return `${getServerUrl()}/api/stream/${videoObj.id}${qs}`;
+}
+
+/**
+ * Computes the single consistent initial playback plan used by both initial
+ * render and mount effects so the player never starts one request and aborts it
+ * immediately with a duplicate load.
+ */
+export function resolveInitialStreamPlan(targetVideo, historyMap, playerId = '', options = {}) {
+  const rawMetaDur = targetVideo?.videoMediaMetadata?.durationMillis
+    ? parseInt(targetVideo.videoMediaMetadata.durationMillis, 10) / 1000
+    : 0;
+  const metaDur = Number.isFinite(rawMetaDur) && rawMetaDur > 0 ? rawMetaDur : 0;
+  const resumeProgress = historyMap?.[targetVideo?.id];
+  const initialResumeTime = (resumeProgress && resumeProgress.currentTime > 5 && (!metaDur || resumeProgress.currentTime < metaDur - 10))
+    ? resumeProgress.currentTime
+    : 0;
+  // A saved manual quality must be in effect from the very first request. It
+  // forces the converted path until the user returns to Auto.
+  const qualityHeight = Number(options.qualityHeight) > 0 ? Math.round(Number(options.qualityHeight)) : 0;
+  const wantsQuality = qualityHeight > 0;
+  const directPossible = canDirectStream(targetVideo) && !wantsQuality;
+  const transcodeNeeded = needsVideoTranscode(targetVideo) || wantsQuality;
+  const initialTrack = directPossible ? 'direct' : '0';
+  const url = buildStreamUrl(targetVideo, {
+    track: initialTrack,
+    ss: !directPossible ? initialResumeTime : 0,
+    boostVal: 1,
+    delayVal: 0,
+    transcodeVid: transcodeNeeded,
+    playerId,
+    maxBitrateKbps: options.qualityKbps || null,
+    qualityHeight
+  });
+  return { metaDur, initialResumeTime, directPossible, transcodeNeeded, initialTrack, url, qualityHeight };
 }
 

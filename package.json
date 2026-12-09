@@ -9,7 +9,8 @@
     "dev:server": "cd server && npm run dev",
     "dev:client": "cd client && npm run dev -- --host 0.0.0.0",
     "dev": "concurrently -n \"SERVER,CLIENT\" -c \"blue,green\" \"npm run dev:server\" \"npm run dev:client\"",
-    "tunnel": "cloudflared tunnel --edge-ip-version 4 --protocol http2 --url http://localhost:5000"
+    "tunnel": "cloudflared tunnel --edge-ip-version 4 --protocol http2 --url http://localhost:5000",
+    "thumbnails:backfill": "node server/thumbnail/backfill.js"
   },
   "devDependencies": {
     "concurrently": "^9.2.5"

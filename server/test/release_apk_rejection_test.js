@@ -24,7 +24,7 @@ try {
   ]));
 
   // 4. Create a valid mock release APK (no debug markers, valid release name)
-  const validMockReleaseApk = path.join(tmpDir, 'errorrtube-firetv.apk');
+  const validMockReleaseApk = path.join(tmpDir, 'errorrtube.apk');
   fs.writeFileSync(validMockReleaseApk, Buffer.from('VALID_RELEASE_CONTENT_WITHOUT_DEBUG_OR_UNSIGNED'));
 
   // Import the verification logic directly by mimicking isReleaseApk
@@ -57,7 +57,7 @@ try {
   assert.strictEqual(isReleaseApk(validMockReleaseApk), true, 'Should accept valid release APK');
 
   // Also test the real compiled release APK if present
-  const realReleaseApk = path.join(__dirname, '../../fire-tv-app/dist/errorrtube-firetv.apk');
+  const realReleaseApk = path.join(__dirname, '../../android-app/app/build/outputs/apk/release/app-release.apk');
   if (fs.existsSync(realReleaseApk)) {
     assert.strictEqual(isReleaseApk(realReleaseApk), true, 'Should accept actual packaged release APK');
   }

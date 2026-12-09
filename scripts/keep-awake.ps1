@@ -29,7 +29,14 @@ try {
 }
 
 $flags = [ErrorrTubePower]::ES_CONTINUOUS -bor [ErrorrTubePower]::ES_SYSTEM_REQUIRED -bor [ErrorrTubePower]::ES_DISPLAY_REQUIRED
-[void][ErrorrTubePower]::SetThreadExecutionState($flags)
+$previousState = [ErrorrTubePower]::SetThreadExecutionState($flags)
+if ($previousState -eq 0) {
+    $win32Error = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    [Console]::Error.WriteLine("SetThreadExecutionState failed with Windows error $win32Error.")
+    exit 1
+}
+
+[Console]::Out.WriteLine('ERRORRTUBE_KEEP_AWAKE_ACTIVE')
 
 try {
     while ($true) {

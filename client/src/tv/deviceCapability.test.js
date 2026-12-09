@@ -6,14 +6,13 @@ import {
   shouldPrewarmNextStream
 } from './deviceCapability.js';
 
-test('low-end Fire TV Sticks never warm a second decoder', () => {
+test('low-end TV devices never warm a second decoder', () => {
   assert.equal(pickCapabilityTier({ hardwareConcurrency: 2, deviceMemory: 1 }), 'limited');
   assert.equal(
     shouldPrewarmNextStream({ hardwareConcurrency: 2, deviceMemory: 1, activePaused: false, activeReadyState: 4 }),
     false
   );
-  assert.equal(pickCapabilityTier({ isFireTv: true, hardwareConcurrency: 4, deviceMemory: 2 }), 'limited');
-  assert.equal(shouldPrewarmNextStream({ isFireTv: true, activePaused: true }), false);
+  assert.equal(pickCapabilityTier({ isTv: true, hardwareConcurrency: 4, deviceMemory: 2 }), 'limited');
   assert.equal(shouldPrewarmNextStream({ isTv: true, activePaused: true }), false);
 });
 
@@ -53,10 +52,9 @@ test('capability hints degrade gracefully when the browser omits them', () => {
     deviceMemory: 0,
     saveData: false,
     effectiveType: '',
-    isFireTv: false,
     isTv: false
   });
   assert.equal(pickCapabilityTier({}), 'high');
   assert.equal(readDeviceCapability({ hardwareConcurrency: 4, connection: { saveData: true, effectiveType: '3g' } }).saveData, true);
-  assert.equal(readDeviceCapability({ userAgent: 'Mozilla/5.0 (Linux; Android 9; AFTMM) AppleWebKit/537.36' }).isFireTv, true);
+  assert.equal(readDeviceCapability({ userAgent: 'Mozilla/5.0 (Linux; Android 11; SmartTV) AppleWebKit/537.36' }).isTv, true);
 });

@@ -1,13 +1,21 @@
 # 🎬 errorrTube - Production Self-Hosted Video Streaming Application
 
-errorrTube is a modern, high-performance video streaming web application designed to stream personal video libraries from Google Drive directly to mobile devices (Android/iOS), smart TVs, laptops, and desktop computers.
+errorrTube is a modern, high-performance video streaming application for the web and the Android mobile app. It streams personal video libraries from Google Drive directly to browsers on phones, tablets, smart TVs, laptops, and desktop computers, and to the Android app.
 
-Built with **React 19**, **Vite**, **Tailwind CSS**, and a **Node.js Express streaming gateway**, errorrTube provides instant seeking, HTTP 206 byte-range streaming, on-the-fly audio track switching, subtitle extraction, watch progress synchronization, and owner-managed invited accounts on the web and Android.
+Built with **React 19**, **Vite**, **Tailwind CSS**, and a **Node.js Express streaming gateway**, errorrTube provides instant seeking, HTTP 206 byte-range streaming, on-the-fly audio track switching, subtitle extraction, watch progress synchronization, and owner-managed invited accounts.
+
+## Supported deliverables
+
+- **Website:** the React web app served by the Node.js backend, including its responsive desktop, mobile, and TV-browser layouts.
+- **Android mobile APK:** the native app in `android-app/` (`com.errorrtube.app`), signed and served from the generic APK download endpoints.
+
+These are the only supported application deliverables.
 
 ---
 
 ## 📑 Table of Contents
 
+- [Supported deliverables](#supported-deliverables)
 - [Deployment Model & Architecture](#-deployment-model--architecture)
   - [Multi-User Mode (Open Google Registration, Shared Owner Library)](#1-multi-user-mode-account_mode-multi--open-google-registration-with-a-shared-owner-library)
   - [Single-User Legacy Mode](#2-single-user-legacy-mode-account_mode-single-legacy-compatibility)
@@ -20,7 +28,9 @@ Built with **React 19**, **Vite**, **Tailwind CSS**, and a **Node.js Express str
   - [Manual Node.js Setup](#manual-nodejs-setup)
 - [Accessing Away From Home (Tailscale Private VPN)](#-accessing-away-from-home-tailscale-private-vpn)
 - [Environment Variables Guide](#-environment-variables-guide)
+- [AI-Generated Video Thumbnails](#%EF%B8%8F-ai-generated-video-thumbnails)
 - [Reverse Proxy & HTTPS (Caddy / Nginx)](#-reverse-proxy--https-caddy--nginx)
+- [Video Catalog, Watch Pages & Owner Publishing](#video-catalog-watch-pages--owner-publishing)
 - [Cloud Hosting vs. Self-Hosting: An Honest Cost Analysis](#-cloud-hosting-vs-self-hosting-an-honest-cost-analysis)
 - [Testing & Quality Assurance](#-testing--quality-assurance)
 
@@ -290,6 +300,8 @@ All runtime state is managed through a clean persistence adapter with atomic wri
 | :--- | :--- | :--- |
 | `data/session.json` | **Durable** | Encrypted session state, target folder ID, and authenticated user profile. |
 | `data/accounts.json` | **Durable** | User accounts, encrypted refresh tokens, and account-scoped preferences. |
+| `data/catalog.json` | **Durable** | Structured catalog metadata keyed by stable Drive file ID (titles, descriptions, categories/tags, publication status, thumbnails, timestamps). |
+| `data/video_catalog.json` | **Durable, legacy** | Thumbnail service's original file-ID/title/duration map. Retained for compatibility and migrated into `catalog.json` when needed. |
 | `data/watch_history.json` | **Durable** | Video playback timestamps, duration, progress percentages, and watched status. |
 | `data/device_sessions.json` | **Durable, seven-day device sessions** | Hashed device-cookie sessions; paired devices can be revoked from the host's Stream on Mobile panel. |
 | `data/media_cache.json` | **Ephemeral** | FFprobe audio/video stream layout cache (rebuilt on-the-fly if missing). |
@@ -412,6 +424,87 @@ Copy `server/.env.example` to `server/.env` to customize your setup:
 | `TELEGRAM_BOT_TOKEN` | *Empty* | Legacy Telegram pairing helper; not required for multi-user login. |
 | `TELEGRAM_ADMIN_CHAT_ID` | *Empty* | Owner’s numeric Telegram chat ID for the legacy helper. |
 | `MAX_CONCURRENT_TRANSCODES` | `3` | Maximum simultaneous FFmpeg transcoding streams. |
+| `THUMBNAIL_GENERATION_ENABLED` | `true` | Enables background AI thumbnail generation. Missing provider credentials simply keep the existing Drive/SVG fallback. |
+| `THUMBNAIL_PROVIDER` | `auto` | `auto` uses OpenAI when a key is present; `openai` requires `OPENAI_API_KEY`; `none` disables generation. |
+| `OPENAI_API_KEY` | *Empty* | Server-side image-generation credential. Never send it to browsers or APKs. |
+| `OPENAI_IMAGE_MODEL` | `gpt-image-1` | OpenAI image model; `dall-e-3` is also supported. Output is normalized to 1920x1080 WebP. |
+| `THUMBNAIL_CONCURRENCY` | `1` | Number of background thumbnail workers. Keep low to respect provider rate limits. |
+| `THUMBNAIL_MAX_ATTEMPTS` | `3` | Bounded retries for transient provider/network failures. |
+
+---
+
+## 🖼️ AI-Generated Video Thumbnails
+
+errorrTube can generate an original, landscape 1920x1080 (16:9) thumbnail for every video from its title plus any available description/category metadata. The feature is server-side only: provider credentials never reach the React client or Android app.
+
+### Configuration
+
+Add these to `server/.env` (see `server/.env.example`):
+
+```env
+THUMBNAIL_GENERATION_ENABLED=true
+THUMBNAIL_PROVIDER=auto
+OPENAI_API_KEY=sk-...server-side-only...
+OPENAI_IMAGE_MODEL=gpt-image-1
+THUMBNAIL_CONCURRENCY=1
+THUMBNAIL_MAX_ATTEMPTS=3
+```
+
+`THUMBNAIL_PROVIDER=auto` uses OpenAI when `OPENAI_API_KEY` is set and silently keeps the fallback otherwise. Set `THUMBNAIL_PROVIDER=none` to disable generation without removing the key. The provider returns a landscape image; the server validates the bytes, crops/scales it to exactly 1920x1080, and encodes WebP with the bundled FFmpeg. No extra native image dependency is required.
+
+### Automatic trigger (new and existing videos)
+
+This project has no HTTP video-upload endpoint; videos are uploaded to the owner's Google Drive library and appear through `/api/drive/files`. That listing is the upload-completion signal:
+
+1. A listing succeeds and returns video records.
+2. The server records each stable Drive file ID in `DATA_DIR/video_catalog.json` (titles may repeat; IDs are the key).
+3. Videos without a validated thumbnail are queued in the background when the listing is made by the owner (in multi-user mode) or an authorized device (in single-user mode). Member listings only update the catalog; this keeps shared provider spending under owner control. The listing response is **not** delayed by generation.
+4. The provider result is checked (PNG/JPEG/WebP magic bytes, decode, minimum size, landscape source), converted to a single WebP, verified with ffprobe as `1920x1080` / `webp`, and atomically written to `DATA_DIR/thumbnails/<stable-id-hash>.webp`.
+5. Generation state is stored in `DATA_DIR/video_thumbnails.json`, keyed by the same stable ID.
+6. `/api/drive/thumbnail/:fileId` serves the generated WebP first. Until it exists, the existing Drive thumbnail, entertainment artwork, or SVG placeholder is used, so cards remain usable.
+
+If an uploader already knows the Drive ID immediately after upload, it can start generation without waiting for the next listing:
+
+```http
+POST /api/admin/thumbnails/enqueue
+Authorization: Bearer <ADMIN_TOKEN>
+Content-Type: application/json
+
+{"video":{"id":"<drive-file-id>","name":"Video Name.mkv","description":"optional","category":"optional"}}
+```
+
+Thumbnail administration is host/owner-only:
+
+```http
+GET  /api/admin/thumbnails/status
+POST /api/admin/thumbnails/backfill   {"force":false,"limit":100,"ids":["optional"]}
+```
+
+### Backfilling existing videos
+
+The catalog is populated automatically when the library is listed. Browse each library folder once after deploying (or let normal browsing populate it), then run:
+
+```bash
+# Show what would be generated without calling the provider
+npm run thumbnails:backfill -- --dry-run
+
+# Generate only missing thumbnails (safe to rerun / resume)
+npm run thumbnails:backfill
+
+# Regenerate existing thumbnails, or limit this run
+npm run thumbnails:backfill -- --force --limit 25
+```
+
+You can also run it from `server/` as `npm run thumbnails:backfill`. Reruns skip videos with a valid stored WebP unless `--force` is supplied; successful records are persisted immediately, so an interrupted run resumes where it stopped.
+
+### Reliability and idempotency
+
+- One stable filename per Drive ID means retries overwrite in place and never create duplicate records or orphaned files.
+- Provider timeouts, HTTP 429/5xx, and transient network/storage errors are retried with exponential backoff up to `THUMBNAIL_MAX_ATTEMPTS`.
+- Invalid provider responses and bad image dimensions are rejected without saving a file.
+- Permanently failed videos enter an exponential cooldown before automatic retry; `--force` or the admin endpoint can retry immediately.
+- If the provider is unavailable, listing, playback, and the existing fallback thumbnail paths keep working.
+- Prompts delimit the user-controlled title, strip release/codec tags, infer only a broad genre, and explicitly forbid text, watermarks, logos, real people, and specific unsupported plot details.
 
 ---
 
@@ -487,6 +580,53 @@ If you use any platform with ephemeral storage, mount persistent storage for `DA
 
 ---
 
+## Video Catalog, Watch Pages & Owner Publishing
+
+### Structured catalog
+The server keeps a structured catalog in `DATA_DIR/catalog.json`. It is a versioned wrapper with one record per stable Google Drive file ID and a separate `updatedAt` timestamp. A record stores:
+
+- the original Drive filename (`driveName`), MIME type, size, and Drive timestamps;
+- the display `title`, its source (`suggested` or `owner`), confidence, and a `titleNeedsReview` flag;
+- description, category, tags, and an optional owner thumbnail URL;
+- publication status (`published`, `unlisted`, or `draft`) and `publishedAt`;
+- added/created/updated/last-seen timestamps, duration, dimensions, folder metadata, subtitles, and access-verification flags.
+
+Drive filenames and file IDs are never changed. Display titles are suggestions derived from filenames, folder names, and embedded media metadata (the extension, resolution, codec, source, and release-group noise are stripped while meaningful titles, years, and episode numbers are preserved). Low-confidence suggestions retain the original filename and are flagged for owner review. There is no required external metadata provider and no silent acceptance of an uncertain title.
+
+The catalog stores metadata only. It does not copy video bytes, does not create another media library, and is not stored in browser storage. Writes are validated, serialized under a lock, written through a temporary file plus rename, and backed up when a corrupt file must be replaced. The legacy thumbnail catalog (`DATA_DIR/video_catalog.json`) remains readable and is migrated into the structured catalog when present.
+
+### Publication status and access
+`published`, `unlisted`, and `draft` are **editorial labels**, not a member visibility boundary. Members can see, browse, and play every folder and verified video under the configured shared-library root. The only hidden content is the Drive folder named `multiverse` (folder-name match trims whitespace and ignores case) and everything inside it:
+
+- `published`, `unlisted`, and `draft`: all available to signed-in members in home discovery rows, category browsing, search, related videos, Continue Watching, history, and direct watch URLs.
+- Restricted `multiverse`: hidden from members in folder listings, search, home, related videos, and direct folder/video/stream requests. The owner and the accounts in `MULTIVERSE_ALLOWED_EMAILS` still see and play it.
+
+Visibility still requires the existing signed-in session and library access. The catalog never makes a Drive file public, never bypasses the owner-managed library, and never adds an upload or publishing endpoint for members. Unknown or stale Drive IDs remain subject to the existing access checks; catalog records that were only seeded from an unverified legacy list are not treated as proof of access.
+
+### Routes
+| Route | Purpose | Access |
+| --- | --- | --- |
+| `GET /watch/:videoId` | Canonical shareable watch page. The server returns the app shell; the client loads the existing library and opens the page directly on refresh. | Same session and library checks as the library. |
+| `GET /api/catalog/watch/:fileId` | Watch-page metadata, a player-ready video record, view count, and related videos. | Signed-in account; restricted multiverse owner-only. |
+| `GET /api/catalog/search` | Search/filter across accessible catalog metadata (title, description, category, tags, duration, added date). Supports `page`, `pageSize`, and `sort`. | Signed-in account; restricted multiverse owner-only. |
+| `GET /api/catalog/home` | Continue Watching, Recently Added, Popular, Browse by Category, and deterministic For You. | Signed-in account. |
+| `GET /api/catalog/stats` | Owner catalog counts and backfill state. | Owner-only. |
+| `POST /api/catalog/backfill` | Start an idempotent metadata backfill through the existing owner library listing. | Owner-only. |
+| `GET /api/catalog/backfill` | Current backfill progress. | Owner-only. |
+| `PUT /api/catalog/:fileId` | Edit whitelisted metadata, thumbnail override, or publication status. | Owner-only. |
+
+The canonical page loads the same authenticated video record the existing player uses, so it keeps the existing byte-range/HLS/transcode selection, watch progress, resume behavior, audio-track switch, and subtitle path. It does not create a second player or expose Drive credentials/private URLs to the browser. Opening a watch page never auto-plays; playback starts only from an explicit Play/card action.
+
+### Owner editing and backfill
+In multi-user mode, the owner can open **Settings → Catalog** to see catalog counts, run/supervise a library backfill, review low-confidence titles and unpublished entries, publish or unpublish, and open a watch page. On any watch page the owner can edit the display title, description, category, tags, thumbnail override, publication status, and publication date. Members never see these controls and the server rejects metadata writes from non-owners.
+
+Run the backfill from **Settings → Catalog** (or `POST /api/catalog/backfill`) after deploying. It walks the existing owner library through the authenticated listing path, creates/updates catalog metadata, and can be rerun safely; it never renames, moves, copies, or deletes Drive files. Newly discovered videos follow the same suggestion and verification path during ordinary browsing.
+
+### Backup and migration
+Back up the whole `DATA_DIR` while the server is stopped (or use a filesystem-consistent snapshot). At minimum, keep `catalog.json`, `video_catalog.json` (if present), `watch_history.json`, `view_counts.json`, `accounts.json`, `device_sessions.json`, and `.secret.key`. Restore by replacing `DATA_DIR` and starting the server. If `catalog.json` is missing, the server creates it and can seed/migrate from the legacy catalog; if it is corrupt, the server quarantines it with a timestamped `.bak` file before starting clean. No migration rewrites Drive content.
+
+---
+
 ## 🧪 Testing & Quality Assurance
 
 The codebase includes server and client checks:
@@ -499,7 +639,9 @@ The codebase includes server and client checks:
    - Verifies that a later owner login preserves the stored refresh token, that the encrypted token survives a restart with a persistent data directory/key, that a changed key is reported as unusable without leaking secrets, that `invalid_grant` is distinguished from transient token-service failures, that members cannot reconnect the owner library, and that `/api/session` reports the real credential state.
 4. **Telegram Bot Checks** (`server/telegram_bot_test.js`):
    - Uses a mocked Telegram API and sends no real messages. Checks approval, private link delivery states, separate device links, and chat revocation.
-4. **Comprehensive Streaming Suite** (`server/comprehensive_test_suite.js`):
+5. **AI Thumbnail Checks** (`server/test/thumbnail_generation_test.js`):
+   - Verifies prompt construction and title sanitization, exact 1920x1080 WebP output, byte/dimension validation, duplicate-title and unusual-ID safety, idempotent retries and force regeneration, transient retry limits, invalid-provider fallback, provider-unavailable behavior, upload/listing observation, resumable backfill, and restart persistence.
+6. **Comprehensive Streaming Suite** (`server/comprehensive_test_suite.js`):
    - Verifies video metadata retrieval.
    - Tests path traversal rejection (`HTTP 400`).
    - Verifies deleted / non-existent video handling (`HTTP 404`).
@@ -526,7 +668,15 @@ node server/test/migration_test.js
 # Client build & check
 npm --prefix client run build
 
-# Native Android and Fire TV unit/lint checks
+# Catalog, watch page, and discovery checks
+node server/test/catalog_title_test.js
+node server/test/catalog_test.js
+node server/test/catalog_backfill_test.js
+node server/test/catalog_http_test.js
+
+# Client unit checks
+npm --prefix client test
+
+# Native Android unit/lint checks
 (cd android-app && ./gradlew testDebugUnitTest lintDebug)
-(cd fire-tv-app && ./gradlew testDebugUnitTest lintDebug)
 ```

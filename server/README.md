@@ -13,7 +13,7 @@ The errorrTube backend is a Node.js/Express video streaming gateway. In multi-us
 - **Independent sessions.** Every browser/Android login gets a separate 32-byte opaque session token, stored as a SHA-256 hash. The cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. Logout revokes only the current session; users can revoke one session or all other sessions.
 - **Private user data.** Favorites, sort/autoplay preferences, watch history, progress, and session lists are account-scoped. Members cannot change the shared library root.
 - **Protected media.** All catalog/media/history/admin routes require a validated server session. Members can only open folders and file IDs discovered through authenticated catalog listings.
-- **Android and Fire TV handoff.** Google OAuth runs in the system browser/Custom Tabs, never an embedded WebView. The callback contains a single-use handoff plus an app nonce. Android handoffs expire after 60 seconds; Fire TV handoffs expire after five minutes so the app can recover when Fire OS leaves the browser in front. `POST /api/auth/handoff/pending` finds a Fire TV handoff by its saved nonce, and `POST /api/auth/handoff/exchange` validates and consumes it before setting the session cookie into the app’s private cookie store.
+- **Android handoff.** Google OAuth runs in the system browser/Custom Tabs, never an embedded WebView. The callback contains a single-use handoff plus an app nonce. Android handoffs expire after 60 seconds. `POST /api/auth/handoff/exchange` validates and consumes the handoff before setting the session cookie into the app’s private cookie store.
 - **Encryption at rest.** Owner refresh tokens use AES-256-GCM with `TOKEN_ENCRYPTION_KEY` or `DATA_DIR/.secret.key`.
 
 ### `ACCOUNT_MODE=single` (legacy compatibility)
@@ -41,6 +41,10 @@ DEFAULT_FOLDER_ID=your_shared_drive_folder_id
 ```
 
 See [`server/.env.example`](.env.example) for all options. Never commit real secrets.
+
+### AI-generated thumbnails
+
+Set `OPENAI_API_KEY` (server-side only) to enable background 1920x1080 WebP thumbnails. `THUMBNAIL_PROVIDER=auto` uses OpenAI when the key exists; `none` disables generation while keeping the existing Drive/SVG fallback. Listings catalog videos by stable Drive file ID; in multi-user mode only owner listings queue paid generation jobs, while member listings can still add records for a later owner backfill. Run `npm run thumbnails:backfill` (or `node thumbnail/backfill.js`) to process existing cataloged videos; reruns skip already-generated files unless `--force` is supplied. See the root README's “AI-Generated Video Thumbnails” section for the full flow, admin endpoints, retry behavior, and configuration.
 
 ### Google Cloud OAuth Consent Screen & Publishing
 
@@ -82,11 +86,41 @@ The response includes `code`, `status`, and a ready-to-share `shareUrl`. The own
 
 ## Sessions and account controls
 
-- `POST /api/auth/logout` revokes only the current session.
-- `GET /api/auth/devices` lists the current account’s sessions.
-- `POST /api/auth/devices/revoke` revokes one session.
-- `POST /api/auth/devices/revoke-others` keeps the current session and revokes the rest.
-- `POST /api/admin/accounts/status` and `/api/admin/accounts/revoke-sessions` are owner-only. The owner account cannot be disabled.
+- `POST /api/auth/logout` revokes only the current session. Every signed-in account may use it ("Sign out of this device").
+- `GET /api/auth/devices` returns device rows only to the owner/admin. A member response carries just `selfService.currentDeviceSignedIn` and a generic `selfService.otherSessionCount`; device names, types, user agents, IP addresses, session identifiers, and login/last-seen timestamps are never serialized to members.
+- `GET /api/admin/accounts/:accountId/sessions` is the owner-only detailed view for a managed account (account summary plus full session rows).
+- `POST /api/auth/devices/revoke` and `POST /api/auth/devices/revoke-others` are owner-only in multi-user mode (`403 ADMIN_REQUIRED` for members) and stay scoped to the caller’s own account.
+- `POST /api/admin/accounts/status` and `/api/admin/accounts/revoke-sessions` are owner-only. Disabling an account also revokes its sessions, and the owner account cannot be disabled.
+- `POST /api/auth/revoke` and `DELETE /api/session` clear the owner’s shared Drive credentials and are owner-only in multi-user mode.
+
+### Watch history and the seven-day view
+
+- `GET /api/history` returns the full stored history for the authenticated account and keeps driving resume/continue-watching. In multi-user mode `req.accountId` selects the bucket; a client-supplied `userEmail` is ignored.
+- `GET /api/history/recent` is the read model behind the avatar menu’s **History** screen. It returns distinct file IDs whose stored `updatedAt` is within the rolling seven days before now, newest first, capped at 100 (`truncated: true` when longer). The payload is `{ success, windowDays: 7, since, now, entries, truncated }`; each entry carries `{ id, title, currentTime, duration, progress, watched, updatedAt }`. Responses use `Cache-Control: no-store`.
+- The view never deletes or rewrites records. Entries older than seven days remain in `watch_history.json` and in `GET /api/history`, so playback progress and resume behaviour are unchanged.
+- `POST /api/history` accepts an optional display-only `title` (trimmed, control characters collapsed, at most 300 characters). Progress fields remain authoritative; a later progress-only update keeps the stored title. Titles are stored per account and returned only to that account.
+- For records that predate title persistence, the recent view may resolve a title through the authorized shared-library Drive metadata API (bounded to 24 lookups, four concurrent requests, six-second deadline, five-minute cache). Members only resolve file IDs already discovered in the library; otherwise the client shows an “Untitled video” fallback. Thumbnails are always served by `/api/drive/thumbnail/:id`; no Drive credentials or signed URLs are stored in the browser.
+
+## Structured video catalog, watch pages, and discovery
+
+`server/catalog.js` owns `DATA_DIR/catalog.json` (versioned wrapper, one entry per stable Drive file ID). It stores display metadata separately from Drive: suggested/owner title, title confidence/review flag, description, category/tags, thumbnail override, `published|unlisted|draft` status, publication time, added/created/updated/last-seen times, duration/dimensions, folder metadata, subtitles, and access-verification flags. No video bytes are copied and Drive filenames/IDs are never changed.
+
+Catalog visibility is layered on top of the existing authentication and owner-library checks:
+
+- Members and owners see every entry whose ID was verified through a live library listing/backfill. The restricted `multiverse` folder (name match trims whitespace and ignores case) and every descendant are hidden from members everywhere: folder listings, search, home, related videos, favorite/history cards, and direct folder/video/stream requests.
+- `published`, `unlisted`, and `draft` are editorial labels. They do not hide a verified non-restricted video from members in search, home discovery rows, related videos, Continue Watching, or direct watch URLs.
+- Status changes never make a Drive file public and never replace `canAccessLibraryFile`/folder checks. Legacy catalog seeds are unverified and do not grant member access.
+
+Routes:
+
+- `GET /api/catalog/watch/:fileId` — watch metadata, player-ready video ID/duration/subtitles, view count, and related videos.
+- `GET /api/catalog/search` — title/description/category/tag search with category, duration, added-date filters, sorting, facets, and pagination.
+- `GET /api/catalog/home` — Continue Watching, Recently Added, Popular, category counts, and a deterministic For You row based on the viewer's recent categories/tags.
+- `GET /api/catalog/stats`, `POST /api/catalog/backfill`, `GET /api/catalog/backfill`, `PUT /api/catalog/:fileId` — owner/admin only; metadata writes accept a whitelist and validate every field.
+
+`/watch/:videoId` is the canonical shareable client route. The SPA shell is served by the existing authenticated server; direct load/refresh reuses the same catalog/watch endpoint and existing player/stream selection. The page itself never auto-plays; Play starts the existing player, which owns byte-range/HLS/transcode selection, watch history, resume, audio tracks, subtitles, and recovery. Navigation to/from the page does not rewrite those systems.
+
+The owner runs a metadata-only backfill from **Settings → Catalog** or `POST /api/catalog/backfill`. The walk lists the existing library through the normal authenticated Drive path, suggests titles from filenames/folders/embedded metadata, flags low-confidence results for review, and is safe to rerun. It never renames, moves, copies, or deletes Drive files. New videos are observed through the same path when the library is listed.
 
 ## Persistence and concurrency
 
@@ -96,6 +130,9 @@ Durable JSON files live in `DATA_DIR`:
 - `invites.json`
 - `device_sessions.json`
 - `watch_history.json`
+- `catalog.json` (structured metadata, owner edits, publication status)
+- `video_catalog.json` (legacy thumbnail catalog, migrated when present)
+- `view_counts.json` (qualified view counts used by Popular)
 - `session.json` (legacy)
 - `.secret.key` (when no `TOKEN_ENCRYPTION_KEY`)
 
@@ -157,6 +194,15 @@ node server/test/multi_account_e2e_test.js
 
 # Invite-only security regression suite
 node server/test/multi_user_security_test.js
+
+# Seven-day watch history read model, title persistence, and account isolation
+node server/test/watch_history_recent_test.js
+
+# Catalog title, persistence, backfill, and HTTP access boundary
+node server/test/catalog_title_test.js
+node server/test/catalog_test.js
+node server/test/catalog_backfill_test.js
+node server/test/catalog_http_test.js
 
 # Existing server regression suites
 npm --prefix server test

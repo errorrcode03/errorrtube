@@ -24,6 +24,10 @@ export const STALL_RECOVERY_MAX_DELAY_MS = 10000;
 // still terminates.
 export const STALL_RECOVERY_RECHECK_MS = 1500;
 export const STALL_RECOVERY_MAX_RECHECKS = 2;
+export const STALL_STARTUP_GRACE_MS = 10000;
+export const STALL_PROGRESS_GRACE_MS = 4000;
+export const STALL_MAX_GRACE_MS = 12000;
+export const STALL_MAX_PROGRESS_RECHECKS = 6;
 // How far the playhead must move before we believe media is really advancing.
 export const STALL_RESUME_ADVANCE_SECONDS = 0.25;
 
@@ -131,20 +135,15 @@ export function confirmPlaybackResumed(
   currentTime,
   { epsilon = STALL_RESUME_ADVANCE_SECONDS, stalledAt = null } = {}
 ) {
+  if (state.terminal) return false;
   const observed = Number(currentTime);
   if (!Number.isFinite(observed)) return false;
   const baseline = Number.isFinite(stalledAt)
     ? stalledAt
     : state.stalledAt;
 
-  if (state.attempts === 0 && !state.terminal) {
-    // No recovery in progress; keep the baseline fresh for the next stall.
-    state.stalledAt = Number.isFinite(baseline) ? baseline : observed;
-    return false;
-  }
-
   if (Number.isFinite(baseline) && observed - baseline > epsilon) {
-    beginRecoveryEpisode(state, { stalledAt: observed, reason: 'resumed' });
+    beginRecoveryEpisode(state, { stalledAt: null, reason: 'resumed' });
     return true;
   }
   return false;
@@ -230,4 +229,27 @@ export function evaluateStallSweep(state, {
  */
 export function isStallRecoveryPending(state) {
   return Boolean(state.awaitingResume) && !state.terminal;
+}
+
+/**
+ * Prevents the watchdog from aborting a healthy stream while FFmpeg is still
+ * starting up or while media bytes are actively arriving (`progress` events).
+ */
+export function shouldDeferStallSweep({
+  isConverted = false,
+  readyState = 0,
+  sourceElapsedMs = 0,
+  sinceLastProgressMs = Infinity,
+  stallElapsedMs = 0,
+  graceRechecks = 0
+} = {}) {
+  if (graceRechecks >= STALL_MAX_PROGRESS_RECHECKS) return false;
+  if (stallElapsedMs >= STALL_MAX_GRACE_MS) return false;
+  if (isConverted && readyState === 0 && sourceElapsedMs < STALL_STARTUP_GRACE_MS) {
+    return true;
+  }
+  if (sinceLastProgressMs < STALL_PROGRESS_GRACE_MS) {
+    return true;
+  }
+  return false;
 }

@@ -449,6 +449,17 @@ async function run() {
     server = startServer({ port, dataDir: tempDir, mockGooglePort });
     await waitForServer(baseUrl, server);
 
+    // Startup verification probes the stored owner token in the background so
+    // /api/auth/config and /api/health report the real state right away.
+    let authConfigAfterStart = null;
+    for (let i = 0; i < 20; i += 1) {
+      authConfigAfterStart = await owner.get('/api/auth/config');
+      if (authConfigAfterStart.json?.libraryState === 'owner_reconnect_required') break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.strictEqual(authConfigAfterStart.json?.libraryAvailable, false);
+    assert.strictEqual(authConfigAfterStart.json?.libraryState, 'owner_reconnect_required');
+
     const revokedSession = await owner.get('/api/session');
     assert.strictEqual(revokedSession.json?.libraryAvailable, false);
     assert.strictEqual(revokedSession.json?.libraryState, 'owner_reconnect_required');
@@ -493,6 +504,7 @@ async function run() {
     const reconnect = await signIn(ownerSecondLogin, 'owner', { purpose: 'library' });
     assert.strictEqual(reconnect.callback.statusCode, 302);
     assert(String(reconnect.callback.headers.location).includes('auth=success'));
+    assert(String(reconnect.start.json?.url).includes(`login_hint=${encodeURIComponent(OWNER_EMAIL)}`));
 
     const reconnectedSession = await ownerSecondLogin.get('/api/session');
     assert.strictEqual(reconnectedSession.json?.libraryState, 'ready');

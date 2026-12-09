@@ -118,26 +118,26 @@ function runTests() {
     const replayed = mgr.consumeHandoff(handoff.handoffCode);
     assert.strictEqual(replayed, null, 'Handoff code must not be reusable');
 
-    // Fire TV handoffs keep their platform metadata for account device lists.
-    const fireTvNonce = 'test_firetv_nonce_0123456789';
-    const fireTvHandoff = mgr.createHandoff({
+    // Android handoffs keep their platform metadata for account device lists.
+    const androidNonce = 'test_android_nonce_0123456789';
+    const androidHandoff = mgr.createHandoff({
       accountId: acc1.id,
-      appNonce: fireTvNonce,
-      clientType: 'firetv',
+      appNonce: androidNonce,
+      clientType: 'android',
       ttlMs: 5000
     });
-    assert.strictEqual(mgr.consumeHandoff(fireTvHandoff.handoffCode, 'wrong_nonce_0123456789ab'), null);
-    const fireTvHandoff2 = mgr.createHandoff({
+    assert.strictEqual(mgr.consumeHandoff(androidHandoff.handoffCode, 'wrong_nonce_0123456789ab'), null);
+    const androidHandoff2 = mgr.createHandoff({
       accountId: acc1.id,
-      appNonce: fireTvNonce,
-      clientType: 'firetv',
+      appNonce: androidNonce,
+      clientType: 'android',
       ttlMs: 5000
     });
-    const fireTvResult = mgr.consumeHandoff(fireTvHandoff2.handoffCode, fireTvNonce);
-    assert(fireTvResult);
-    const fireTvSession = mgr.validateSession(fireTvResult.sessionToken);
-    assert.strictEqual(fireTvSession.session.clientType, 'firetv');
-    assert.strictEqual(fireTvSession.session.deviceName, 'Fire TV App');
+    const androidResult = mgr.consumeHandoff(androidHandoff2.handoffCode, androidNonce);
+    assert(androidResult);
+    const androidSession = mgr.validateSession(androidResult.sessionToken);
+    assert.strictEqual(androidSession.session.clientType, 'android');
+    assert.strictEqual(androidSession.session.deviceName, 'Android App');
 
     // Expired handoffs are rejected and still consumed.
     const expiredHandoff = mgr.createHandoff({ accountId: acc1.id, ttlMs: 1 });

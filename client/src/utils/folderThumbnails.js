@@ -41,37 +41,35 @@ export function generateFolderSvg(name) {
   const type = detectEntertainmentType(name);
 
   let badgeText = 'CINEMA MOVIE';
-  let badgeColor = '#dc2626';
-  let gradStart = '#2b090a';
-  let gradEnd = '#0d0d11';
-  let accent = '#ef4444';
+  let badgeColor = '#E8A860';
+  let gradStart = '#291016';
+  let gradEnd = '#0B0D12';
+  let accent = '#F04452';
 
   if (type === 'CARTOON') {
     badgeText = 'ANIMATED CARTOON';
-    badgeColor = '#06b6d4';
-    gradStart = '#161938';
-    gradEnd = '#0b0c16';
-    accent = '#38bdf8';
+    gradStart = '#2B2118';
+    gradEnd = '#0B0D12';
+    accent = '#F04452';
   } else if (type === 'SERIES') {
     badgeText = 'WEB SERIES';
-    badgeColor = '#8b5cf6';
-    gradStart = '#1e1035';
-    gradEnd = '#0b0b12';
-    accent = '#a78bfa';
+    gradStart = '#1B2029';
+    gradEnd = '#0B0D12';
+    accent = '#F04452';
   }
 
   let sprocketsTop = '';
   let sprocketsBottom = '';
   for (let x = 20; x <= 620; x += 32) {
-    sprocketsTop += `<rect x="${x}" y="12" width="16" height="10" rx="3" fill="#ffffff" opacity="0.12"/>`;
-    sprocketsBottom += `<rect x="${x}" y="338" width="16" height="10" rx="3" fill="#ffffff" opacity="0.12"/>`;
+    sprocketsTop += `<rect x="${x}" y="12" width="16" height="10" rx="3" fill="#F5F6F8" opacity="0.12"/>`;
+    sprocketsBottom += `<rect x="${x}" y="338" width="16" height="10" rx="3" fill="#F5F6F8" opacity="0.12"/>`;
   }
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
     <defs>
       <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
         <stop offset="0%" stop-color="${gradStart}"/>
-        <stop offset="50%" stop-color="#111116"/>
+        <stop offset="50%" stop-color="#151923"/>
         <stop offset="100%" stop-color="${gradEnd}"/>
       </linearGradient>
       <radialGradient id="spotlight" cx="50%" cy="45%" r="55%">
@@ -80,9 +78,9 @@ export function generateFolderSvg(name) {
         <stop offset="100%" stop-color="#000000" stop-opacity="0.95"/>
       </radialGradient>
       <linearGradient id="cardOverlay" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#000000" stop-opacity="0.4"/>
-        <stop offset="50%" stop-color="#000000" stop-opacity="0.1"/>
-        <stop offset="100%" stop-color="#000000" stop-opacity="0.92"/>
+        <stop offset="0%" stop-color="#0B0D12" stop-opacity="0.4"/>
+        <stop offset="50%" stop-color="#0B0D12" stop-opacity="0.1"/>
+        <stop offset="100%" stop-color="#0B0D12" stop-opacity="0.92"/>
       </linearGradient>
       <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
         <feGaussianBlur stdDeviation="6" result="blur"/>
@@ -95,11 +93,11 @@ export function generateFolderSvg(name) {
 
     <g>${sprocketsTop}</g>
     <g>${sprocketsBottom}</g>
-    <line x1="16" y1="28" x2="624" y2="28" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
-    <line x1="16" y1="332" x2="624" y2="332" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+    <line x1="16" y1="28" x2="624" y2="28" stroke="#F5F6F8" stroke-opacity="0.08" stroke-width="1"/>
+    <line x1="16" y1="332" x2="624" y2="332" stroke="#F5F6F8" stroke-opacity="0.08" stroke-width="1"/>
 
-    <circle cx="320" cy="150" r="54" fill="#0c0d14" stroke="${accent}" stroke-opacity="0.4" stroke-width="2"/>
-    <circle cx="320" cy="150" r="46" fill="none" stroke="#ffffff" stroke-opacity="0.06" stroke-width="1" stroke-dasharray="4 4"/>
+    <circle cx="320" cy="150" r="54" fill="#151923" stroke="${accent}" stroke-opacity="0.4" stroke-width="2"/>
+    <circle cx="320" cy="150" r="46" fill="none" stroke="#F5F6F8" stroke-opacity="0.06" stroke-width="1" stroke-dasharray="4 4"/>
     <circle cx="320" cy="150" r="38" fill="${badgeColor}" opacity="0.15" filter="url(#glow)"/>
 
     <polygon points="312,135 336,150 312,165" fill="${accent}"/>
@@ -107,17 +105,17 @@ export function generateFolderSvg(name) {
     <g transform="translate(32, 42)">
       <rect width="138" height="24" rx="12" fill="${badgeColor}" fill-opacity="0.2" stroke="${badgeColor}" stroke-opacity="0.5" stroke-width="1"/>
       <circle cx="14" cy="12" r="4" fill="${badgeColor}"/>
-      <text x="24" y="16" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10" font-weight="800" letter-spacing="1.2">${badgeText}</text>
+      <text x="24" y="16" fill="#F5F6F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10" font-weight="800" letter-spacing="1.2">${badgeText}</text>
     </g>
 
     <g transform="translate(540, 42)">
-      <rect width="68" height="24" rx="6" fill="#000000" fill-opacity="0.7" stroke="#ffffff" stroke-opacity="0.15" stroke-width="1"/>
-      <text x="34" y="16" fill="#e5e5e5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10" font-weight="800" letter-spacing="1" text-anchor="middle">COLLECTION</text>
+      <rect width="68" height="24" rx="6" fill="#000000" fill-opacity="0.7" stroke="#F5F6F8" stroke-opacity="0.15" stroke-width="1"/>
+      <text x="34" y="16" fill="#F5F6F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10" font-weight="800" letter-spacing="1" text-anchor="middle">COLLECTION</text>
     </g>
 
     <rect width="640" height="360" fill="url(#cardOverlay)"/>
 
-    <text x="320" y="248" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif" font-size="22" font-weight="900" letter-spacing="0.5" text-anchor="middle">${safeTitle}</text>
+    <text x="320" y="248" fill="#F5F6F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif" font-size="22" font-weight="900" letter-spacing="0.5" text-anchor="middle">${safeTitle}</text>
     <text x="320" y="274" fill="${accent}" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" font-weight="800" letter-spacing="3" text-anchor="middle">ERRORRTUBE • ENTERTAINMENT</text>
   </svg>`;
 

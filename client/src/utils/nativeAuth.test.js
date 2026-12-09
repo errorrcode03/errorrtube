@@ -1,27 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startNativeSignIn, hasFireTvSignInBridge } from './nativeAuth.js';
+import { startNativeSignIn } from './nativeAuth.js';
 
-test('starts the Fire TV native bridge before the Android bridge', () => {
-  const calls = [];
-  const win = {
-    ErrorrTubeFireTVHost: {
-      startGoogleSignIn(invite) {
-        calls.push(['firetv', invite]);
-      }
-    },
-    ErrorrTubeAndroid: {
-      startGoogleSignIn(invite) {
-        calls.push(['android', invite]);
-      }
-    }
-  };
-
-  assert.equal(startNativeSignIn('inv_firetv_example_123', win), 'firetv');
-  assert.deepEqual(calls, [['firetv', 'inv_firetv_example_123']]);
-});
-
-test('keeps the existing Android bridge path working', () => {
+test('starts the Android native bridge', () => {
   const calls = [];
   const win = {
     ErrorrTubeAndroid: {
@@ -42,18 +23,12 @@ test('returns null when no native bridge is available so web OAuth can continue'
 
 test('does not fall through to web OAuth when a recognized bridge throws', () => {
   const win = {
-    ErrorrTubeFireTVHost: {
+    ErrorrTubeAndroid: {
       startGoogleSignIn() {
         throw new Error('activity unavailable');
       }
     }
   };
 
-  assert.equal(startNativeSignIn('', win), 'firetv');
-});
-
-test('detects the Fire TV sign-in bridge specifically', () => {
-  assert.equal(hasFireTvSignInBridge({ ErrorrTubeFireTVHost: { startGoogleSignIn() {} } }), true);
-  assert.equal(hasFireTvSignInBridge({ ErrorrTubeFireTVHost: {} }), false);
-  assert.equal(hasFireTvSignInBridge({ ErrorrTubeAndroid: { startGoogleSignIn() {} } }), false);
+  assert.equal(startNativeSignIn('', win), 'android');
 });

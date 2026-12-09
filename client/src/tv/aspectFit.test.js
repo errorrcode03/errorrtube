@@ -82,3 +82,17 @@ test('normalizes unknown modes and rotations instead of breaking layout', () => 
   assert.equal(isPerpendicular(270), true);
   assert.equal(isPerpendicular(180), false);
 });
+
+test('stable presentation box for non-perpendicular orientations preserves container bounds without offsets', () => {
+  const p0 = resolveVideoPresentation({ mode: 'contain', rotation: 0, containerWidth: 1920, containerHeight: 1080 });
+  assert.equal(p0.perpendicular, false);
+  assert.equal(p0.box.width, 1920);
+  assert.equal(p0.box.height, 1080);
+  assert.equal(p0.box.transform, undefined);
+
+  const p180 = resolveVideoPresentation({ mode: 'contain', rotation: 180, containerWidth: 1920, containerHeight: 1080 });
+  assert.equal(p180.perpendicular, false);
+  assert.equal(p180.box.width, 1920);
+  assert.equal(p180.box.height, 1080);
+  assert.equal(p180.box.transform, 'rotate(180deg)');
+});

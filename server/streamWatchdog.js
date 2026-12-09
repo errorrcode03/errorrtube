@@ -20,6 +20,9 @@ const DEFAULTS = {
   upstreamHeaderMs: 15000,
   // No upstream body bytes for this long -> treat as a stall.
   upstreamStallMs: 15000,
+  // A client that stops reading (paused tab) may hold a transcode slot; this
+  // only bounds that pause, it is not an output-inactivity timeout.
+  backpressureMs: 120000,
   // Byte-range resume attempts inside one client request.
   maxUpstreamRecoveryAttempts: 3
 };
@@ -42,6 +45,7 @@ function resolveStreamTimeouts(env = process.env) {
     ffmpegInactivityMs: positiveInt(source.FFMPEG_INACTIVITY_TIMEOUT_MS, DEFAULTS.ffmpegInactivityMs),
     upstreamHeaderMs: positiveInt(source.STREAM_UPSTREAM_HEADER_TIMEOUT_MS, DEFAULTS.upstreamHeaderMs),
     upstreamStallMs: positiveInt(source.STREAM_UPSTREAM_STALL_TIMEOUT_MS, DEFAULTS.upstreamStallMs),
+    backpressureMs: positiveInt(source.STREAM_BACKPRESSURE_TIMEOUT_MS, DEFAULTS.backpressureMs),
     maxUpstreamRecoveryAttempts: positiveInt(source.STREAM_UPSTREAM_MAX_RECOVERY_ATTEMPTS, DEFAULTS.maxUpstreamRecoveryAttempts, 1)
   };
 }
@@ -165,6 +169,11 @@ function createInactivityWatchdog({
   return {
     start: arm,
     bump: arm,
+    // Backpressure is not inactivity: the client is healthy, it has simply
+    // filled its buffer. Pause the timer while stdout is paused and re-arm it
+    // when the response drains.
+    pause: clear,
+    resume: arm,
     stop: () => {
       stopped = true;
       clear();
@@ -181,10 +190,122 @@ function createInactivityWatchdog({
   };
 }
 
+/**
+ * Pump one upstream readable stream into an HTTP response while running a stall
+ * watchdog that pauses whenever the downstream response applies backpressure.
+ *
+ * Without pausing on backpressure, a healthy client that buffers ahead or pauses
+ * playback causes the upstream pipe to pause, tripping the upstream stall
+ * watchdog and aborting a healthy Google Drive transfer.
+ */
+function attachBackpressureAwareUpstream({
+  upstreamStream,
+  res,
+  stallTimeoutMs,
+  onBytes,
+  onEnd,
+  onError,
+  onStall,
+  isAborted = () => false,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout
+}) {
+  let backpressured = false;
+  let finished = false;
+
+  const watchdog = createInactivityWatchdog({
+    timeoutMs: stallTimeoutMs,
+    onTimeout: () => {
+      if (finished || isAborted() || backpressured) return;
+      finished = true;
+      detach();
+      onStall();
+    },
+    setTimer,
+    clearTimer
+  });
+
+  const pauseUpstream = () => {
+    if (backpressured || finished) return;
+    backpressured = true;
+    watchdog.pause();
+    try { upstreamStream.pause?.(); } catch {}
+  };
+
+  const onDrain = () => {
+    if (!backpressured || finished || isAborted() || res.writableEnded || res.destroyed) return;
+    backpressured = false;
+    watchdog.resume();
+    try { upstreamStream.resume?.(); } catch {}
+  };
+
+  const cleanupAndError = (err) => {
+    if (finished || isAborted()) return;
+    finished = true;
+    detach();
+    onError(err);
+  };
+
+  const onData = (chunk) => {
+    if (finished || isAborted() || res.writableEnded || res.destroyed) return;
+    if (onBytes) onBytes(chunk.length);
+    try {
+      const ok = res.write(chunk);
+      if (!ok) {
+        pauseUpstream();
+      } else {
+        watchdog.bump();
+      }
+    } catch (writeErr) {
+      cleanupAndError(writeErr);
+    }
+  };
+
+  const onUpstreamEnd = () => {
+    if (finished || isAborted()) return;
+    finished = true;
+    detach();
+    onEnd();
+  };
+
+  function detach() {
+    watchdog.stop();
+    res.removeListener('drain', onDrain);
+    upstreamStream.removeListener('data', onData);
+    upstreamStream.removeListener('end', onUpstreamEnd);
+    upstreamStream.removeListener('error', cleanupAndError);
+  }
+
+  if (res.writableNeedDrain) {
+    try { upstreamStream.pause?.(); } catch {}
+  }
+  res.on('drain', onDrain);
+  upstreamStream.on('data', onData);
+  upstreamStream.on('end', onUpstreamEnd);
+  upstreamStream.on('error', cleanupAndError);
+
+  if (res.writableNeedDrain) {
+    pauseUpstream();
+  } else {
+    watchdog.start();
+  }
+
+  return {
+    stop: () => {
+      finished = true;
+      detach();
+    },
+    get backpressured() {
+      return backpressured;
+    }
+  };
+}
+
 module.exports = {
   DEFAULTS,
   resolveStreamTimeouts,
   buildResumeRange,
   validateResumeResponse,
-  createInactivityWatchdog
+  createInactivityWatchdog,
+  attachBackpressureAwareUpstream
 };

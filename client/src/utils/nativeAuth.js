@@ -1,9 +1,9 @@
 /**
- * Native sign-in bridges exposed by the dedicated errorrTube Android apps.
+ * Native sign-in bridge exposed by the errorrTube Android app.
  *
- * On Fire TV the WebView host exposes `ErrorrTubeFireTVHost.startGoogleSignIn`.
+ * The Android WebView host exposes `ErrorrTubeAndroid.startGoogleSignIn`.
  * It must be called before the ordinary web OAuth flow: that flow would sign in
- * the external browser, not the Fire TV app's WebView cookie store.
+ * the external browser, not the Android app's WebView cookie store.
  */
 
 function getWindow(targetWindow) {
@@ -23,23 +23,11 @@ function invokeBridge(bridge, inviteCode) {
 }
 
 /**
- * Returns 'firetv' | 'android' | null. A non-null result means the caller must
- * return immediately and must not start ordinary web OAuth.
+ * Returns 'android' | null. A non-null result means the caller must return
+ * immediately and must not start ordinary web OAuth.
  */
 export function startNativeSignIn(inviteCode = '', targetWindow) {
   const win = getWindow(targetWindow);
   if (!win) return null;
-
-  if (invokeBridge(win.ErrorrTubeFireTVHost, inviteCode)) {
-    return 'firetv';
-  }
-  if (invokeBridge(win.ErrorrTubeAndroid, inviteCode)) {
-    return 'android';
-  }
-  return null;
-}
-
-export function hasFireTvSignInBridge(targetWindow) {
-  const win = getWindow(targetWindow);
-  return Boolean(win && win.ErrorrTubeFireTVHost && typeof win.ErrorrTubeFireTVHost.startGoogleSignIn === 'function');
+  return invokeBridge(win.ErrorrTubeAndroid, inviteCode) ? 'android' : null;
 }

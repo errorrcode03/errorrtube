@@ -9,9 +9,14 @@ import {
   confirmPlaybackResumed,
   settleRecoveryAttempt,
   isStallRecoveryPending,
+  shouldDeferStallSweep,
   recoveryRetryPosition,
   stallRecoveryDelayMs,
   STALL_RECOVERY_MAX_ATTEMPTS,
+  STALL_STARTUP_GRACE_MS,
+  STALL_PROGRESS_GRACE_MS,
+  STALL_MAX_GRACE_MS,
+  STALL_MAX_PROGRESS_RECHECKS,
   STALL_RESUME_ADVANCE_SECONDS,
   STALL_SWEEP,
   STALLED_ERROR_CODE
@@ -241,4 +246,175 @@ test('settling a failed recovery attempt keeps the attempt budget intact', () =>
   assert.equal(isStallRecoveryPending(state), false);
   assert.equal(state.attempts, 1, 'a failed source must not refund the attempt');
   assert.equal(settleRecoveryAttempt(state), false);
+});
+
+test('regression: stall event with readyState >= 3 continues bounded recovery when playback is frozen', () => {
+  const state = createStallRecoveryState();
+  const frozenPosition = 45.2;
+  noteStalledPosition(state, { stalledAt: frozenPosition });
+
+  // First sweep with readyState 3 (HAVE_FUTURE_DATA) while frozen
+  const firstSweep = evaluateStallSweep(state, {
+    position: frozenPosition,
+    duration: 300,
+    readyState: 3,
+    seeking: false,
+    paused: false
+  });
+  assert.equal(firstSweep.action, STALL_SWEEP.RETRY, 'must not ignore frozen playback even when readyState >= 3');
+  assert.equal(firstSweep.attempt, 1);
+  assert.ok(firstSweep.retryPosition > frozenPosition);
+
+  // Subsequent sweep still frozen at readyState 4 (HAVE_ENOUGH_DATA)
+  const secondSweep = evaluateStallSweep(state, {
+    position: frozenPosition,
+    duration: 300,
+    readyState: 4,
+    seeking: false,
+    paused: false
+  });
+  assert.equal(secondSweep.action, STALL_SWEEP.RETRY);
+  assert.equal(secondSweep.attempt, 2);
+
+  // Third sweep still frozen
+  const thirdSweep = evaluateStallSweep(state, {
+    position: frozenPosition,
+    duration: 300,
+    readyState: 4,
+    seeking: false,
+    paused: false
+  });
+  assert.equal(thirdSweep.action, STALL_SWEEP.RETRY);
+  assert.equal(thirdSweep.attempt, 3);
+
+  // Fourth sweep: terminal exhaustion
+  const finalSweep = evaluateStallSweep(state, {
+    position: frozenPosition,
+    duration: 300,
+    readyState: 4,
+    seeking: false,
+    paused: false
+  });
+  assert.equal(finalSweep.action, STALL_SWEEP.TERMINAL);
+  assert.equal(finalSweep.position, frozenPosition);
+  assert.equal(state.terminal, true);
+});
+
+test('regression: normal short buffering before retry resets watchdog without consuming budget', () => {
+  const state = createStallRecoveryState();
+  const stallPosition = 120.0;
+  // Stall watchdog armed at 120.0 (attempts is 0)
+  noteStalledPosition(state, { stalledAt: stallPosition });
+  assert.equal(state.attempts, 0);
+
+  // Playhead advances naturally by 0.8s during normal buffering (< 3.5s watchdog delay)
+  const advancedPosition = 120.8;
+  const resumed = confirmPlaybackResumed(state, advancedPosition);
+  assert.equal(resumed, true, 'must recognize natural resumption before attempt 1');
+  assert.equal(state.attempts, 0, 'natural recovery does not consume attempts');
+  assert.equal(state.stalledAt, null, 'stalled position is cleared on resumption');
+  assert.equal(state.episode, 1, 'episode is incremented');
+});
+
+test('regression: real buffer stall proceeds through bounded retries and terminates', () => {
+  const state = createStallRecoveryState({ maxAttempts: 3 });
+  const stallPos = 80.0;
+  noteStalledPosition(state, { stalledAt: stallPos });
+
+  for (let i = 1; i <= 3; i++) {
+    const sweep = evaluateStallSweep(state, { position: stallPos, duration: 200, readyState: 2 });
+    assert.equal(sweep.action, STALL_SWEEP.RETRY);
+    assert.equal(sweep.attempt, i);
+  }
+  const terminal = evaluateStallSweep(state, { position: stallPos, duration: 200, readyState: 2 });
+  assert.equal(terminal.action, STALL_SWEEP.TERMINAL);
+  assert.equal(terminal.position, stallPos);
+});
+
+test('regression: paused player immediately cancels stall recovery and does not retry', () => {
+  const state = createStallRecoveryState();
+  noteStalledPosition(state, { stalledAt: 55.0 });
+  const sweep = evaluateStallSweep(state, { position: 55.0, duration: 300, paused: true });
+  assert.equal(sweep.action, STALL_SWEEP.PAUSED);
+  assert.equal(state.attempts, 0);
+  assert.equal(state.terminal, false);
+});
+
+test('regression: active user seek starts a fresh recovery episode', () => {
+  const state = createStallRecoveryState();
+  // Simulate 2 failed recovery attempts
+  evaluateStallSweep(state, { position: 10, duration: 500 });
+  evaluateStallSweep(state, { position: 10, duration: 500 });
+  assert.equal(state.attempts, 2);
+
+  // User seeks to 250s
+  beginRecoveryEpisode(state, { stalledAt: null, reason: 'user-seek' });
+  assert.equal(state.attempts, 0, 'user seek clears retry count');
+  assert.equal(state.terminal, false);
+  assert.equal(state.stalledAt, null);
+  assert.equal(state.reason, 'user-seek');
+});
+
+test('regression: recovery preserves saved position and does not seek to 0', () => {
+  const pos = 345.67;
+  const retryPos = recoveryRetryPosition(pos, 600);
+  assert.ok(retryPos > pos, 'retry position nudges slightly forward');
+  assert.ok(retryPos - pos < 1.0, 'retry position stays within 1s of stall position');
+  assert.ok(retryPos > 340, 'must not seek to 0');
+});
+
+test('shouldDeferStallSweep protects FFmpeg startup and active fragment downloads without unbounded loops', () => {
+  assert.equal(shouldDeferStallSweep({
+    isConverted: true,
+    readyState: 0,
+    sourceElapsedMs: 3600,
+    sinceLastProgressMs: 3600,
+    stallElapsedMs: 3500,
+    graceRechecks: 0
+  }), true, 'defers while converted stream is still starting FFmpeg');
+
+  assert.equal(shouldDeferStallSweep({
+    isConverted: true,
+    readyState: 0,
+    sourceElapsedMs: STALL_STARTUP_GRACE_MS,
+    sinceLastProgressMs: 5000,
+    stallElapsedMs: 3500,
+    graceRechecks: 0
+  }), false, 'does not defer past FFmpeg startup grace window');
+
+  assert.equal(shouldDeferStallSweep({
+    isConverted: true,
+    readyState: 2,
+    sourceElapsedMs: 25000,
+    sinceLastProgressMs: STALL_PROGRESS_GRACE_MS - 500,
+    stallElapsedMs: 4000,
+    graceRechecks: 1
+  }), true, 'defers while bytes are actively arriving');
+
+  assert.equal(shouldDeferStallSweep({
+    isConverted: true,
+    readyState: 2,
+    sourceElapsedMs: 25000,
+    sinceLastProgressMs: STALL_PROGRESS_GRACE_MS,
+    stallElapsedMs: 4000,
+    graceRechecks: 1
+  }), false, 'runs recovery once progress stops arriving');
+
+  assert.equal(shouldDeferStallSweep({
+    isConverted: true,
+    readyState: 2,
+    sourceElapsedMs: 25000,
+    sinceLastProgressMs: 100,
+    stallElapsedMs: STALL_MAX_GRACE_MS,
+    graceRechecks: 2
+  }), false, 'respects max grace time cap');
+
+  assert.equal(shouldDeferStallSweep({
+    isConverted: true,
+    readyState: 2,
+    sourceElapsedMs: 25000,
+    sinceLastProgressMs: 100,
+    stallElapsedMs: 5000,
+    graceRechecks: STALL_MAX_PROGRESS_RECHECKS
+  }), false, 'respects max grace recheck cap');
 });

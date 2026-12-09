@@ -1,5 +1,5 @@
 /**
- * Explicit Fire TV remote-control contract.
+ * Explicit TV remote-control contract.
  *
  * One table describes every remote key for every layer of the app. The TV
  * provider and the player both consume this contract, so a direction can never
@@ -128,7 +128,7 @@ export function resolveRemoteAction(input = {}) {
 
   // A native dialog (React modal) always traps movement and closes on Back.
   // A focused slider keeps Left/Right so the native range control can change
-  // its value (overscan, volume); Up/Down still leave it.
+  // its value (volume, seek); Up/Down still leave it.
   if (layer === 'dialog') {
     if (isSlider && (actionKey === 'left' || actionKey === 'right')) {
       return { type: 'passthrough', consume: false, actionKey };
@@ -198,7 +198,7 @@ export function resolveRemoteAction(input = {}) {
   }
 
   // Library browsing. Left/Right on a text input deliberately navigates to a
-  // neighbour instead of being consumed as caret movement: the Fire TV on-screen
+  // neighbour instead of being consumed as caret movement: the TV on-screen
   // keyboard owns text editing, and a consumed arrow would trap focus in search.
   if (DIRECTION_KEYS.has(actionKey)) {
     return { type: 'navigate', direction: actionKey, consume: true, actionKey, isTextInput };

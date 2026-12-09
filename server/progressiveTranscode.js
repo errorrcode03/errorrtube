@@ -14,6 +14,11 @@ const { createInactivityWatchdog } = require('./streamWatchdog');
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15000;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 15000;
+// A paused browser can leave the response unread for a long time. Keep the
+// process and its transcode slot bounded without mistaking normal buffering
+// for a dead FFmpeg.
+const DEFAULT_BACKPRESSURE_TIMEOUT_MS = 120000;
+const DEFAULT_BACKPRESSURE_LOG_DELAY_MS = 5000;
 const MIN_MEDIA_HEADER_BYTES = 12;
 const LARGE_HEADER_BUFFER_BYTES = 262144;
 const INVALID_HEADER_BUFFER_BYTES = 65536;
@@ -35,6 +40,8 @@ function runProgressiveAttempt({
   spawn,
   startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
   inactivityTimeoutMs = DEFAULT_INACTIVITY_TIMEOUT_MS,
+  backpressureTimeoutMs = DEFAULT_BACKPRESSURE_TIMEOUT_MS,
+  backpressureLogDelayMs = DEFAULT_BACKPRESSURE_LOG_DELAY_MS,
   onSpawn,
   onStderr,
   onTerminal
@@ -54,13 +61,30 @@ function runProgressiveAttempt({
     let stderr = '';
     let settled = false;
     let inactivity = null;
+    let backpressured = false;
+    let backpressureTimer = null;
+    let backpressureLogTimer = null;
+    let loggedBackpressure = false;
+
+    const clearBackpressureLogTimer = () => {
+      if (backpressureLogTimer) {
+        clearTimeout(backpressureLogTimer);
+        backpressureLogTimer = null;
+      }
+    };
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(startupTimer);
+      clearBackpressureLogTimer();
+      if (backpressureTimer) {
+        clearTimeout(backpressureTimer);
+        backpressureTimer = null;
+      }
       if (inactivity) inactivity.stop();
       res.removeListener('close', onResClose);
+      res.removeListener('drain', onDrain);
       if (onTerminal && !result.ok && (result.clientGone || result.headersSent)) {
         try { onTerminal(result); } catch {}
       }
@@ -85,6 +109,72 @@ function runProgressiveAttempt({
       finish({ ok: false, reason: 'startup-timeout', stderr });
     }, startupTimeoutMs);
 
+    function enterBackpressure() {
+      if (backpressured || settled) return;
+      backpressured = true;
+      // The browser filled its buffer; this is normal. Stop counting output
+      // inactivity while stdout is paused, otherwise the watchdog kills a
+      // healthy transcode and the browser restarts it with a Range request.
+      if (inactivity) inactivity.pause();
+      try { proc.stdout.pause(); } catch {}
+      // Short backpressure/drain cycles happen on almost every chunk when
+      // stream-copying faster than real-time; only log sustained pauses.
+      if (process.env.DEBUG_STREAM_BACKPRESSURE === 'true') {
+        loggedBackpressure = true;
+        console.log('[Stream] Client backpressure: pausing FFmpeg output until the response drains.');
+      } else {
+        clearBackpressureLogTimer();
+        backpressureLogTimer = setTimeout(() => {
+          backpressureLogTimer = null;
+          if (settled || !backpressured) return;
+          loggedBackpressure = true;
+          console.log('[Stream] Client backpressure: pausing FFmpeg output until the response drains.');
+        }, backpressureLogDelayMs);
+      }
+      backpressureTimer = setTimeout(() => {
+        backpressureTimer = null;
+        clearBackpressureLogTimer();
+        if (settled) return;
+        console.warn(`[Stream] Client stopped reading for ${backpressureTimeoutMs}ms; terminating the converted stream.`);
+        kill();
+        finish({ ok: false, reason: 'client-backpressure-timeout', headersSent: committed });
+        if (committed && !res.writableEnded) {
+          try { res.destroy(); } catch {}
+        }
+      }, backpressureTimeoutMs);
+    }
+
+    function onDrain() {
+      if (settled || !backpressured) return;
+      backpressured = false;
+      clearBackpressureLogTimer();
+      if (backpressureTimer) {
+        clearTimeout(backpressureTimer);
+        backpressureTimer = null;
+      }
+      if (inactivity) inactivity.resume();
+      try { proc.stdout.resume(); } catch {}
+      if (loggedBackpressure) {
+        loggedBackpressure = false;
+        console.log('[Stream] Client drained: resuming FFmpeg output.');
+      }
+    }
+
+    function writeToClient(chunk) {
+      if (settled) return;
+      try {
+        if (!res.write(chunk)) {
+          if (!backpressured) {
+            enterBackpressure();
+            res.once('drain', onDrain);
+          }
+        }
+      } catch {
+        kill();
+        finish({ ok: false, reason: 'client-closed', clientGone: true });
+      }
+    }
+
     const commitHeaders = () => {
       if (committed || settled) return;
       committed = true;
@@ -103,15 +193,7 @@ function runProgressiveAttempt({
       if (startupBuffer.length > 0) {
         const pending = startupBuffer;
         startupBuffer = Buffer.alloc(0);
-        try {
-          if (!res.write(pending)) {
-            proc.stdout.pause();
-            res.once('drain', () => proc.stdout.resume());
-          }
-        } catch {
-          kill();
-          finish({ ok: false, reason: 'client-closed', clientGone: true });
-        }
+        writeToClient(pending);
       }
     };
 
@@ -146,16 +228,9 @@ function runProgressiveAttempt({
         return;
       }
       // Output bytes are the only activity that proves FFmpeg is still alive.
-      inactivity.bump();
-      try {
-        if (!res.write(chunk)) {
-          proc.stdout.pause();
-          res.once('drain', () => proc.stdout.resume());
-        }
-      } catch {
-        kill();
-        finish({ ok: false, reason: 'client-closed', clientGone: true });
-      }
+      // While backpressured we deliberately pause that timer instead.
+      if (!backpressured) inactivity.bump();
+      writeToClient(chunk);
     });
 
     proc.stderr.on('data', (chunk) => {
@@ -185,5 +260,6 @@ function runProgressiveAttempt({
 module.exports = {
   runProgressiveAttempt,
   DEFAULT_STARTUP_TIMEOUT_MS,
-  DEFAULT_INACTIVITY_TIMEOUT_MS
+  DEFAULT_INACTIVITY_TIMEOUT_MS,
+  DEFAULT_BACKPRESSURE_TIMEOUT_MS
 };

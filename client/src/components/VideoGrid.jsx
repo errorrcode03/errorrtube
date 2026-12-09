@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 
 /** TV-friendly sort options: a single actionable button instead of a native
- * <select>, whose popup cannot be reached by a Fire TV remote. */
+ * <select>, whose popup cannot be reached by a TV remote. */
 const SORT_OPTIONS = [
   { value: 'date-desc', label: 'Newest', longLabel: 'Date Added (Newest)' },
   { value: 'date-asc', label: 'Oldest', longLabel: 'Date Added (Oldest)' },
@@ -311,7 +311,11 @@ export default function VideoGrid({ onPlayVideo }) {
     authConfig,
     authExpired,
     libraryAvailable,
-    libraryMessage
+    libraryState,
+    libraryMessage,
+    libraryOwnerActionRequired,
+    libraryAction,
+    reconnectLibrary
   } = useDrive();
   const { isTv, engine } = useTv();
 
@@ -408,7 +412,7 @@ export default function VideoGrid({ onPlayVideo }) {
   }, [isTv, loadingMore, sortedFiles.length, engine]);
 
   return (
-    <div data-tv-scope="library" className={`max-w-[1920px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-8 ${isTv ? 'tv-safe-inline' : ''}`}>
+    <div data-tv-scope="library" className={`max-w-[1920px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-8`}>
       {/* Folder Navigation Trail */}
       <FolderBreadcrumb />
 
@@ -420,15 +424,15 @@ export default function VideoGrid({ onPlayVideo }) {
       {/* Library Controls Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-5 mb-6 sm:mb-8">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
-            <HardDrive className="w-5 h-5 text-red-500 shrink-0" />
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-rf-ink flex items-center gap-2.5">
+            <HardDrive className="w-5 h-5 text-rf-accent shrink-0" />
             <span>Library Collection</span>
-            <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#121217] text-neutral-300 font-mono font-medium border border-[#232330] shrink-0">
+            <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-rf-surface text-rf-muted font-mono font-medium border border-rf-line shrink-0">
               {sortedFiles.length} {sortedFiles.length === 1 ? 'video' : 'videos'}
               {sortedFolders.length > 0 && ` • ${sortedFolders.length} ${sortedFolders.length === 1 ? 'collection' : 'collections'}`}
             </span>
           </h1>
-          <p className="text-xs sm:text-sm text-neutral-400 mt-0.5">
+          <p className="text-xs sm:text-sm text-rf-muted mt-0.5">
             Personal high-definition streaming directly from Google Drive
           </p>
         </div>
@@ -436,19 +440,19 @@ export default function VideoGrid({ onPlayVideo }) {
         {/* Tab Filters, Sort & Refresh */}
         <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 no-scrollbar max-w-full sm:flex-wrap" data-tv-scope="filters">
           {/* Segmented Filter Chips */}
-          <div className="flex items-center bg-[#101015] p-1 rounded-xl border border-[#20202c] text-xs font-semibold shrink-0" data-tv-wrap="horizontal">
+          <div className="flex items-center bg-rf-surface p-1 rounded-xl border border-rf-line text-xs font-semibold shrink-0" data-tv-wrap="horizontal">
             <button
               type="button"
               onClick={() => setActiveTab('all')}
               aria-pressed={activeTab === 'all'}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
                 activeTab === 'all'
-                  ? 'bg-[#dc2626] text-white shadow-sm'
-                  : 'text-neutral-400 hover:text-white'
+                  ? 'bg-rf-accent text-rf-ink shadow-sm'
+                  : 'text-rf-muted hover:text-rf-ink'
               }`}
             >
               <span>All</span>
-              <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${activeTab === 'all' ? 'bg-black/30 text-white' : 'bg-[#181822] text-neutral-400'}`}>
+              <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${activeTab === 'all' ? 'bg-rf-page/30 text-rf-ink' : 'bg-rf-surface text-rf-muted'}`}>
                 {files.length}
               </span>
             </button>
@@ -459,14 +463,14 @@ export default function VideoGrid({ onPlayVideo }) {
               aria-pressed={activeTab === 'continue'}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all whitespace-nowrap cursor-pointer ${
                 activeTab === 'continue'
-                  ? 'bg-[#dc2626] text-white shadow-sm'
-                  : 'text-neutral-400 hover:text-white'
+                  ? 'bg-rf-accent text-rf-ink shadow-sm'
+                  : 'text-rf-muted hover:text-rf-ink'
               }`}
             >
               <Clock className="w-3.5 h-3.5 shrink-0" />
               <span>Continue</span>
               {continueCount > 0 && (
-                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${activeTab === 'continue' ? 'bg-black/30 text-white' : 'bg-[#181822] text-neutral-400'}`}>
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${activeTab === 'continue' ? 'bg-rf-page/30 text-rf-ink' : 'bg-rf-surface text-rf-muted'}`}>
                   {continueCount}
                 </span>
               )}
@@ -478,14 +482,14 @@ export default function VideoGrid({ onPlayVideo }) {
               aria-pressed={activeTab === 'favorites'}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all whitespace-nowrap cursor-pointer ${
                 activeTab === 'favorites'
-                  ? 'bg-[#dc2626] text-white shadow-sm'
-                  : 'text-neutral-400 hover:text-white'
+                  ? 'bg-rf-accent text-rf-ink shadow-sm'
+                  : 'text-rf-muted hover:text-rf-ink'
               }`}
             >
               <Star className="w-3.5 h-3.5 shrink-0" />
               <span>Favorites</span>
               {favoritesCount > 0 && (
-                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${activeTab === 'favorites' ? 'bg-black/30 text-white' : 'bg-[#181822] text-neutral-400'}`}>
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${activeTab === 'favorites' ? 'bg-rf-page/30 text-rf-ink' : 'bg-rf-surface text-rf-muted'}`}>
                   {favoritesCount}
                 </span>
               )}
@@ -493,9 +497,9 @@ export default function VideoGrid({ onPlayVideo }) {
           </div>
 
           {/* Sort By Option */}
-          <div className="flex items-center gap-1.5 bg-[#101015] px-2.5 py-1.5 rounded-xl border border-[#20202c] hover:border-[#303040] transition-colors shrink-0">
-            <ArrowUpDown className="w-3.5 h-3.5 text-red-500 shrink-0" />
-            <label htmlFor="sort-select" className={`text-xs text-neutral-400 font-medium whitespace-nowrap ${isTv ? 'hidden' : 'hidden sm:inline'}`}>Sort:</label>
+          <div className="flex items-center gap-1.5 bg-rf-surface px-2.5 py-1.5 rounded-xl border border-rf-line hover:border-rf-accent/40 transition-colors shrink-0">
+            <ArrowUpDown className="w-3.5 h-3.5 text-rf-accent shrink-0" />
+            <label htmlFor="sort-select" className={`text-xs text-rf-muted font-medium whitespace-nowrap ${isTv ? 'hidden' : 'hidden sm:inline'}`}>Sort:</label>
             {isTv ? (
               <button
                 type="button"
@@ -505,7 +509,7 @@ export default function VideoGrid({ onPlayVideo }) {
                   setSortBy(next.value);
                 }}
                 aria-label={`Sort library: ${SORT_OPTIONS.find((option) => option.value === sortBy)?.label || 'Date added, newest first'}. Activate to change.`}
-                className="bg-transparent text-xs font-semibold text-neutral-200 hover:text-white cursor-pointer pr-1 whitespace-nowrap"
+                className="bg-transparent text-xs font-semibold text-rf-ink hover:text-rf-ink cursor-pointer pr-1 whitespace-nowrap"
               >
                 {SORT_OPTIONS.find((option) => option.value === sortBy)?.label || 'Newest'}
               </button>
@@ -515,10 +519,10 @@ export default function VideoGrid({ onPlayVideo }) {
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value)}
                 aria-label="Sort library files"
-                className="bg-transparent text-xs font-semibold text-neutral-200 hover:text-white focus:outline-none cursor-pointer pr-1"
+                className="bg-transparent text-xs font-semibold text-rf-ink hover:text-rf-ink focus:outline-none cursor-pointer pr-1"
               >
                 {SORT_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value} className="bg-[#101015] text-neutral-200">
+                  <option key={option.value} value={option.value} className="bg-rf-surface text-rf-ink">
                     {option.longLabel}
                   </option>
                 ))}
@@ -533,39 +537,39 @@ export default function VideoGrid({ onPlayVideo }) {
             disabled={loading}
             title="Refresh Google Drive files"
             aria-label="Refresh library"
-            className="p-2 rounded-xl bg-[#101015] hover:bg-[#161620] text-neutral-400 hover:text-white border border-[#20202c] transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
+            className="p-2 rounded-xl bg-rf-surface hover:bg-rf-raised text-rf-muted hover:text-rf-ink border border-rf-line transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-red-500' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-rf-accent' : ''}`} />
           </button>
         </div>
       </div>
 
       {/* Legacy Host-Pairing Notice (Only shown in single-user mode for un-paired remote browsers) */}
       {!isMultiUserEffective && !isLocalhost && !isPaired && !loading && (
-        <section role={pairingState === 'claiming' || pairingState === 'checking' ? 'status' : 'alert'} aria-live="polite" className="bg-[#160d0d] border border-red-800/50 rounded-3xl p-6 text-center max-w-xl mx-auto my-6 shadow-2xl">
-          <div className="w-12 h-12 rounded-2xl bg-red-950/70 border border-red-800/50 text-red-400 flex items-center justify-center mx-auto mb-3">
+        <section role={pairingState === 'claiming' || pairingState === 'checking' ? 'status' : 'alert'} aria-live="polite" className="bg-[#160d0d] border border-rf-accent/40 rounded-3xl p-6 text-center max-w-xl mx-auto my-6 shadow-2xl">
+          <div className="w-12 h-12 rounded-2xl bg-rf-accent/10 border border-rf-accent/40 text-rf-accent flex items-center justify-center mx-auto mb-3">
             {pairingState === 'claiming' || pairingState === 'checking'
               ? <RefreshCw className="w-6 h-6 animate-spin" />
               : <ShieldCheck className="w-6 h-6" />}
           </div>
-          <h2 className="text-base sm:text-lg font-bold text-white mb-1.5">{pairingNotice.title}</h2>
-          <p className="text-xs sm:text-sm text-neutral-300 leading-relaxed">{pairingNotice.message}</p>
+          <h2 className="text-base sm:text-lg font-bold text-rf-ink mb-1.5">{pairingNotice.title}</h2>
+          <p className="text-xs sm:text-sm text-rf-muted leading-relaxed">{pairingNotice.message}</p>
           {!pairingNotice.busy && !['server-unreachable', 'tunnel-unavailable'].includes(pairingState) && (
-            <p className="text-[11px] text-neutral-400 mt-3">The unused link stays valid only while the host server remains running. After pairing, this browser’s device session is permanent.</p>
+            <p className="text-[11px] text-rf-muted mt-3">The unused link stays valid only while the host server remains running. After pairing, this browser’s device session is permanent.</p>
           )}
         </section>
       )}
 
       {/* Multi-user sign-in / invitation gate */}
       {isMultiUserEffective && !user && !loading && (
-        <section aria-label="Sign in to errorrTube" className="bg-[#0f0f14] border border-[#242432] rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
-          <div className="w-14 h-14 rounded-2xl bg-red-950/60 border border-red-800/40 text-red-400 flex items-center justify-center mx-auto mb-4">
+        <section data-nosnippet aria-label="Sign in to errorrTube" className="bg-rf-surface border border-rf-line rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
+          <div className="w-14 h-14 rounded-2xl bg-rf-accent/10 border border-rf-accent/40 text-rf-accent flex items-center justify-center mx-auto mb-4">
             <ShieldCheck className="w-7 h-7" />
           </div>
-          <h2 className="text-lg sm:text-xl font-bold text-white mb-2">
+          <h2 className="text-lg sm:text-xl font-bold text-rf-ink mb-2">
             {authConfig?.ownerSetupRequired ? 'Owner setup required' : authExpired ? 'Your session expired' : 'Sign in to errorrTube'}
           </h2>
-          <p className="text-xs sm:text-sm text-neutral-400 mb-5 leading-relaxed">
+          <p className="text-xs sm:text-sm text-rf-muted mb-5 leading-relaxed">
             {authConfig?.ownerSetupRequired
               ? 'The server owner must complete first-time Google sign-in before others can stream. If you are the owner, sign in with the Google account configured on the server.'
               : authExpired
@@ -587,7 +591,7 @@ export default function VideoGrid({ onPlayVideo }) {
 
           {authConfig?.requiresInvite && (
             <div className="mb-4 text-left">
-              <label htmlFor="invite-code-input" className="block text-[11px] font-bold uppercase tracking-wider text-neutral-400 mb-1.5">
+              <label htmlFor="invite-code-input" className="block text-[11px] font-bold uppercase tracking-wider text-rf-muted mb-1.5">
                 Invitation link or code (optional)
               </label>
               <input
@@ -602,7 +606,7 @@ export default function VideoGrid({ onPlayVideo }) {
                 placeholder="https://errorrtube.in/?invite=… or inv_…"
                 autoComplete="off"
                 spellCheck="false"
-                className="w-full bg-[#0a0a0e] text-xs sm:text-sm rounded-xl px-3.5 py-2.5 border border-[#262634] text-neutral-100 placeholder-neutral-600 focus:outline-none focus:border-red-500/80 focus:ring-1 focus:ring-red-500/40"
+                className="w-full bg-rf-page text-xs sm:text-sm rounded-xl px-3.5 py-2.5 border border-rf-line text-rf-ink placeholder-rf-muted/60 focus:outline-none focus:border-rf-accent focus:ring-1 focus:ring-rf-accent/60"
               />
             </div>
           )}
@@ -612,7 +616,7 @@ export default function VideoGrid({ onPlayVideo }) {
               type="button"
               onClick={() => handleGoogleLogin(inviteInput)}
               disabled={authConfig?.googleOAuthConfigured === false}
-              className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-950/40 cursor-pointer"
+              className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 disabled:opacity-50 disabled:cursor-not-allowed text-rf-ink text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-rf-accent/20 cursor-pointer"
             >
               <LogIn className="w-4 h-4" />
               <span>Sign in with Google</span>
@@ -620,7 +624,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={() => setIsSettingsModalOpen(true)}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#14141b] hover:bg-[#1c1c26] border border-[#262634] text-neutral-300 text-xs sm:text-sm font-medium transition-colors cursor-pointer"
+              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-muted text-xs sm:text-sm font-medium transition-colors cursor-pointer"
             >
               Account &amp; sessions
             </button>
@@ -630,29 +634,29 @@ export default function VideoGrid({ onPlayVideo }) {
 
       {/* Legacy single-user Drive / pairing state */}
       {!isMultiUserEffective && !isDriveConnected && !loading && !hasAnyItems && (
-        <section aria-label="Connect Google Drive" className="bg-[#0f0f14] border border-[#242432] rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
-          <div className="w-14 h-14 rounded-2xl bg-red-950/60 border border-red-800/40 text-red-400 flex items-center justify-center mx-auto mb-4">
+        <section aria-label="Connect Google Drive" className="bg-rf-surface border border-rf-line rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
+          <div className="w-14 h-14 rounded-2xl bg-rf-accent/10 border border-rf-accent/40 text-rf-accent flex items-center justify-center mx-auto mb-4">
             <HardDrive className="w-7 h-7" />
           </div>
-          <h2 className="text-lg sm:text-xl font-bold text-white mb-2">
+          <h2 className="text-lg sm:text-xl font-bold text-rf-ink mb-2">
             {isLocalhost ? 'Connect Your Personal Drive' : 'Sync Phone with PC Library'}
           </h2>
           {isLocalhost ? (
-            <p className="text-xs sm:text-sm text-neutral-400 mb-6 leading-relaxed">
+            <p className="text-xs sm:text-sm text-rf-muted mb-6 leading-relaxed">
               Connect your Google Drive to stream your private movie and video library directly over local Wi-Fi with high fidelity and zero cloud fees.
             </p>
           ) : (
-            <div className="bg-[#14141a] border border-[#262634] rounded-2xl p-4 text-left my-4 text-xs text-neutral-300 space-y-2.5">
-              <div className="font-bold text-xs uppercase tracking-wider text-red-400 flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-red-500" />
+            <div className="bg-rf-surface border border-rf-line rounded-2xl p-4 text-left my-4 text-xs text-rf-muted space-y-2.5">
+              <div className="font-bold text-xs uppercase tracking-wider text-rf-accent flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-rf-accent" />
                 Two-step mobile sync:
               </div>
-              <div className="flex items-start gap-2.5 text-neutral-300">
-                <span className="w-4 h-4 rounded-full bg-red-600 text-white flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5">1</span>
-                <span>On your PC, open <strong className="text-white font-mono bg-black/60 px-1.5 py-0.5 rounded">http://localhost:5000</strong> and sign into Google Drive.</span>
+              <div className="flex items-start gap-2.5 text-rf-muted">
+                <span className="w-4 h-4 rounded-full bg-rf-accent text-rf-ink flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5">1</span>
+                <span>On your PC, open <strong className="text-rf-ink font-mono bg-rf-page/60 px-1.5 py-0.5 rounded">http://localhost:5000</strong> and sign into Google Drive.</span>
               </div>
-              <div className="flex items-start gap-2.5 text-neutral-300">
-                <span className="w-4 h-4 rounded-full bg-red-600 text-white flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5">2</span>
+              <div className="flex items-start gap-2.5 text-rf-muted">
+                <span className="w-4 h-4 rounded-full bg-rf-accent text-rf-ink flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5">2</span>
                 <span>Then tap <strong>"Sync with PC Session"</strong> below to stream seamlessly!</span>
               </div>
             </div>
@@ -662,7 +666,7 @@ export default function VideoGrid({ onPlayVideo }) {
               <button
                 type="button"
                 onClick={handleGoogleLogin}
-                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-950/40 cursor-pointer"
+                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-rf-accent/20 cursor-pointer"
               >
                 <LogIn className="w-4 h-4" />
                 <span>Connect Google Drive</span>
@@ -678,7 +682,7 @@ export default function VideoGrid({ onPlayVideo }) {
                     showToast(res.message, 'error');
                   }
                 }}
-                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-red-950/40 cursor-pointer"
+                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-lg shadow-rf-accent/20 cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>Sync with PC Session</span>
@@ -687,7 +691,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={() => setIsSettingsModalOpen(true)}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#14141b] hover:bg-[#1c1c26] border border-[#262634] text-neutral-300 text-xs sm:text-sm font-medium transition-colors cursor-pointer"
+              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-muted text-xs sm:text-sm font-medium transition-colors cursor-pointer"
             >
               Configure Settings
             </button>
@@ -697,14 +701,14 @@ export default function VideoGrid({ onPlayVideo }) {
 
       {/* Session Expired Notice */}
       {isSessionExpired && !apiKey && (
-        <section aria-label="Session Expired" className="bg-[#160d0d] border border-red-800/50 rounded-3xl p-6 sm:p-8 text-center max-w-xl mx-auto my-6 shadow-2xl">
-          <div className="w-12 h-12 rounded-2xl bg-red-950/70 border border-red-800/50 text-red-400 flex items-center justify-center mx-auto mb-3">
+        <section aria-label="Session Expired" className="bg-[#160d0d] border border-rf-accent/40 rounded-3xl p-6 sm:p-8 text-center max-w-xl mx-auto my-6 shadow-2xl">
+          <div className="w-12 h-12 rounded-2xl bg-rf-accent/10 border border-rf-accent/40 text-rf-accent flex items-center justify-center mx-auto mb-3">
             <RefreshCw className="w-6 h-6" />
           </div>
-          <h2 className="text-base sm:text-lg font-bold text-white mb-1.5">
+          <h2 className="text-base sm:text-lg font-bold text-rf-ink mb-1.5">
             Google Session Expired
           </h2>
-          <p className="text-xs sm:text-sm text-neutral-300 mb-5 leading-relaxed">
+          <p className="text-xs sm:text-sm text-rf-muted mb-5 leading-relaxed">
             Google access tokens expire after 1 hour for security. Click below to refresh your connection and resume instant playback.
           </p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
@@ -712,7 +716,7 @@ export default function VideoGrid({ onPlayVideo }) {
               <button
                 type="button"
                 onClick={handleGoogleLogin}
-                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-md shadow-red-950/40 cursor-pointer"
+                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-md shadow-rf-accent/20 cursor-pointer"
               >
                 <LogIn className="w-4 h-4" />
                 <span>Reconnect Google Account</span>
@@ -728,7 +732,7 @@ export default function VideoGrid({ onPlayVideo }) {
                     showToast(res.message, 'error');
                   }
                 }}
-                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-md shadow-red-950/40 cursor-pointer"
+                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-all shadow-md shadow-rf-accent/20 cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>Sync with PC Session</span>
@@ -737,7 +741,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={() => setIsSettingsModalOpen(true)}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#14141b] hover:bg-[#1c1c26] border border-[#262634] text-neutral-300 text-xs sm:text-sm font-medium transition-colors cursor-pointer"
+              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-muted text-xs sm:text-sm font-medium transition-colors cursor-pointer"
             >
               Settings
             </button>
@@ -747,21 +751,51 @@ export default function VideoGrid({ onPlayVideo }) {
 
       {/* Upstream Error Notice */}
       {error && !isSessionExpired && (
-        <div role="alert" className="bg-[#180e0e] border border-red-900/40 text-rose-200 rounded-2xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+        <div role="alert" className="bg-[#180e0e] border border-rf-accent/40 text-rose-200 rounded-2xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
           <div className="flex items-start gap-3">
-            <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+            <AlertCircle className="w-5 h-5 text-rf-accent shrink-0 mt-0.5" />
             <div className="text-xs sm:text-sm">
-              <div className="font-semibold text-rose-300">{isMultiUser ? 'Library Notice' : 'Google Drive Notice'}</div>
-              <div className="text-neutral-300 mt-0.5">{error}</div>
+              <div className="font-semibold text-rose-300">
+                {isMultiUserEffective
+                  ? (libraryState === 'owner_reconnect_required'
+                    ? 'Google Drive Connection Expired'
+                    : libraryState === 'credential_unreadable'
+                      ? 'Google Drive Credential Unreadable'
+                      : !libraryAvailable
+                        ? 'Shared Library Unavailable'
+                        : 'Library Notice')
+                  : 'Google Drive Notice'}
+              </div>
+              <div className="text-rf-muted mt-0.5">{error}</div>
             </div>
           </div>
-          <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
+          <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto shrink-0">
+            {isMultiUserEffective && userRole === 'owner' && !libraryAvailable &&
+              ['reconnect_library', 'connect_library', 'restore_or_reconnect'].includes(libraryAction) && (
+              <button
+                type="button"
+                onClick={reconnectLibrary}
+                className="px-3.5 py-1.5 bg-rf-accent hover:bg-rf-accent/85 rounded-lg text-xs font-bold text-rf-ink inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-md shadow-rf-accent/20"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Reconnect Google Drive</span>
+              </button>
+            )}
+            {isMultiUserEffective && userRole === 'owner' && !libraryAvailable && (
+              <button
+                type="button"
+                onClick={() => setIsSettingsModalOpen(true)}
+                className="px-3 py-1.5 bg-rf-raised hover:bg-rf-raised border border-rf-line rounded-lg text-xs font-semibold text-rf-ink transition-colors cursor-pointer"
+              >
+                Open Settings
+              </button>
+            )}
             {error.includes('Google Drive API') && (
               <a
                 href="https://console.cloud.google.com/apis/library/drive.googleapis.com"
                 target="_blank"
                 rel="noreferrer"
-                className="px-3.5 py-1.5 bg-[#dc2626] hover:bg-[#b91c1c] rounded-lg text-xs font-bold text-white transition-colors"
+                className="px-3.5 py-1.5 bg-rf-accent hover:bg-rf-accent/85 rounded-lg text-xs font-bold text-rf-ink transition-colors"
               >
                 Enable Drive API
               </a>
@@ -769,7 +803,7 @@ export default function VideoGrid({ onPlayVideo }) {
             <button
               type="button"
               onClick={refresh}
-              className="px-3 py-1.5 bg-[#251010] hover:bg-[#321515] rounded-lg text-xs font-semibold text-white transition-colors cursor-pointer"
+              className="px-3 py-1.5 bg-rf-accent hover:bg-rf-accent/85 rounded-lg text-xs font-semibold text-rf-ink transition-colors cursor-pointer"
             >
               Retry
             </button>
@@ -783,21 +817,21 @@ export default function VideoGrid({ onPlayVideo }) {
           {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((i) => (
             <div
               key={i}
-              className="bg-[#0e0e13] border border-[#1b1b24] rounded-2xl overflow-hidden flex flex-col"
+              className="bg-rf-surface border border-rf-line rounded-2xl overflow-hidden flex flex-col"
             >
-              <div className="relative aspect-video w-full bg-[#08080b] overflow-hidden">
+              <div className="relative aspect-video w-full bg-rf-page overflow-hidden">
                 <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/[0.04] to-transparent animate-shimmer" />
-                <div className="absolute top-2.5 left-2.5 w-12 h-4 rounded-md bg-[#16161f]" />
-                <div className="absolute bottom-2.5 right-2.5 w-14 h-4 rounded-md bg-[#16161f]" />
+                <div className="absolute top-2.5 left-2.5 w-12 h-4 rounded-md bg-rf-surface" />
+                <div className="absolute bottom-2.5 right-2.5 w-14 h-4 rounded-md bg-rf-surface" />
               </div>
               <div className="p-3.5 space-y-3 flex-1 flex flex-col justify-between">
                 <div className="space-y-2">
-                  <div className="h-4 bg-[#181822] rounded w-4/5" />
-                  <div className="h-3 bg-[#13131b] rounded w-3/5" />
+                  <div className="h-4 bg-rf-surface rounded w-4/5" />
+                  <div className="h-3 bg-rf-surface rounded w-3/5" />
                 </div>
-                <div className="pt-2 border-t border-[#181822] flex items-center justify-between">
-                  <div className="h-3 bg-[#15151e] rounded w-12" />
-                  <div className="h-3 bg-[#15151e] rounded w-16" />
+                <div className="pt-2 border-t border-rf-line flex items-center justify-between">
+                  <div className="h-3 bg-rf-surface rounded w-12" />
+                  <div className="h-3 bg-rf-surface rounded w-16" />
                 </div>
               </div>
             </div>
@@ -806,19 +840,19 @@ export default function VideoGrid({ onPlayVideo }) {
       )}
 
       {/* Empty State */}
-      {!loading && !hasAnyItems && (
+      {!loading && !error && !isSessionExpired && !hasAnyItems && (isMultiUserEffective ? Boolean(user) : (isDriveConnected && (isLocalhost || isPaired))) && (
         <div className="text-center py-16 px-4">
-          <div className="w-16 h-16 rounded-2xl bg-[#101015] text-neutral-500 flex items-center justify-center mx-auto mb-4 border border-[#20202c]">
-            {searchQuery ? <SearchX className="w-8 h-8" /> : (isMultiUser && !user) ? <LogIn className="w-8 h-8 text-red-500" /> : <Film className="w-8 h-8" />}
+          <div className="w-16 h-16 rounded-2xl bg-rf-surface text-rf-muted/80 flex items-center justify-center mx-auto mb-4 border border-rf-line">
+            {searchQuery ? <SearchX className="w-8 h-8" /> : (isMultiUser && !user) ? <LogIn className="w-8 h-8 text-rf-accent" /> : <Film className="w-8 h-8" />}
           </div>
-          <h3 className="text-base font-semibold text-neutral-200 mb-1">
+          <h3 className="text-base font-semibold text-rf-ink mb-1">
             {searchQuery
               ? `No files matching "${searchQuery}"`
               : (isMultiUser && !user)
                 ? 'Sign in to access your video library'
                 : 'This directory has no video files'}
           </h3>
-          <p className="text-xs text-neutral-400 max-w-sm mx-auto mb-4">
+          <p className="text-xs text-rf-muted max-w-sm mx-auto mb-4">
             {searchQuery
               ? 'Try searching with a different keyword, or clear the search input to view all files.'
               : (isMultiUser && !user)
@@ -830,7 +864,7 @@ export default function VideoGrid({ onPlayVideo }) {
               type="button"
               onClick={() => setSearchQuery('')}
               data-tv-autofocus="true"
-              className="px-4 py-2 rounded-xl bg-[#14141b] hover:bg-[#1a1a24] text-xs font-semibold text-neutral-200 border border-[#262634] transition-colors cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-rf-surface hover:bg-rf-raised text-xs font-semibold text-rf-ink border border-rf-line transition-colors cursor-pointer"
             >
               Clear Search
             </button>
@@ -839,7 +873,7 @@ export default function VideoGrid({ onPlayVideo }) {
               type="button"
               onClick={handleGoogleLogin}
               data-tv-autofocus="true"
-              className="px-6 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-lg shadow-red-950/40 transition-all cursor-pointer"
+              className="px-6 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-lg shadow-rf-accent/20 transition-all cursor-pointer"
             >
               <LogIn className="w-4 h-4" />
               <span>Sign in with Google</span>
@@ -852,8 +886,8 @@ export default function VideoGrid({ onPlayVideo }) {
       {!loading && sortedFolders.length > 0 && (
         <section aria-label="Collections and Folders" data-tv-scope="collections" className="mb-8 sm:mb-10">
           <div className="flex items-center gap-2 mb-3.5">
-            <Layers className="w-4 h-4 text-red-500" />
-            <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-neutral-300">
+            <Layers className="w-4 h-4 text-rf-accent" />
+            <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-rf-muted">
               Collections ({sortedFolders.length})
             </h2>
           </div>
@@ -880,8 +914,8 @@ export default function VideoGrid({ onPlayVideo }) {
         <section aria-label="Videos in Library" data-tv-scope="videos">
           {sortedFolders.length > 0 && (
             <div className="flex items-center gap-2 mb-3.5">
-              <Film className="w-4 h-4 text-red-500" />
-              <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-neutral-300">
+              <Film className="w-4 h-4 text-rf-accent" />
+              <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-rf-muted">
                 Videos ({sortedFiles.length})
               </h2>
             </div>
@@ -910,12 +944,12 @@ export default function VideoGrid({ onPlayVideo }) {
                 onClick={handleLoadMore}
                 disabled={loadingMore}
                 data-tv-pagination="true"
-                className="px-6 py-3 rounded-2xl bg-[#14141d] hover:bg-[#1e1e2c] border border-[#262638] hover:border-[#383850] text-neutral-200 hover:text-white font-semibold text-sm transition-all flex items-center gap-2.5 shadow-lg disabled:opacity-50 cursor-pointer"
+                className="px-6 py-3 rounded-2xl bg-rf-surface hover:bg-rf-raised border border-rf-line hover:border-rf-accent/40 text-rf-ink hover:text-rf-ink font-semibold text-sm transition-all flex items-center gap-2.5 shadow-lg disabled:opacity-50 cursor-pointer"
               >
-                <RefreshCw className={`w-4 h-4 ${loadingMore ? 'animate-spin text-red-500' : 'text-neutral-400'}`} />
+                <RefreshCw className={`w-4 h-4 ${loadingMore ? 'animate-spin text-rf-accent' : 'text-rf-muted'}`} />
                 <span>{loadingMore ? 'Loading more videos...' : 'Load More Videos'}</span>
               </button>
-              <p className="text-xs text-neutral-500 font-mono">
+              <p className="text-xs text-rf-muted/80 font-mono">
                 Loaded {sortedFiles.length} items • More items available in this folder
               </p>
               <div ref={sentinelRef} className="h-4 w-full" aria-hidden="true" />
@@ -926,8 +960,8 @@ export default function VideoGrid({ onPlayVideo }) {
 
       {/* When folder has subfolders but 0 direct videos */}
       {!loading && sortedFolders.length > 0 && sortedFiles.length === 0 && (
-        <div className="text-center py-8 px-4 bg-[#0e0e13]/60 border border-[#1b1b24] rounded-2xl">
-          <p className="text-xs text-neutral-400">
+        <div className="text-center py-8 px-4 bg-rf-surface border border-rf-line rounded-2xl">
+          <p className="text-xs text-rf-muted">
             No video files directly in this directory level. Click any collection above to browse its videos.
           </p>
         </div>

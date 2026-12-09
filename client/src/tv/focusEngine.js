@@ -537,7 +537,7 @@ export class TvFocusEngine {
 
   /**
    * Activates the focused control exactly once.
-   * Text fields open the Fire TV keyboard; selects open their picker; every
+   * Text fields open the TV keyboard; selects open their picker; every
    * other control receives a single synthetic click.
    */
   activate(event) {

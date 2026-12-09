@@ -4,7 +4,6 @@ import { getServerUrl, mergeWatchHistories } from '../utils/helpers';
 import safeStorage from '../utils/storage';
 import { buildGoogleAuthUrl, getInviteCodeFromSearch, normalizeInviteCode } from '../utils/oauth';
 import { startNativeSignIn } from '../utils/nativeAuth';
-import { isInsideFireTvApp } from '../utils/fireTvDetection';
 
 import {
   subscribeItemWatch,
@@ -139,6 +138,8 @@ export function DriveProvider({ children }) {
   const [isMultiUser, setIsMultiUser] = useState(() => initialMultiUser);
   const [userRole, setUserRole] = useState('');
   const [activeSessions, setActiveSessions] = useState([]);
+  // Members receive a generic self-service summary instead of device rows.
+  const [deviceSummary, setDeviceSummary] = useState(null);
   const [invites, setInvites] = useState([]);
   const [accounts, setAccounts] = useState([]);
   const [inviteCode, setInviteCodeState] = useState(initialInviteCode);
@@ -159,6 +160,21 @@ export function DriveProvider({ children }) {
     if (typeof data.libraryMessage === 'string') setLibraryMessage(data.libraryMessage);
     if (typeof data.libraryOwnerActionRequired === 'boolean') setLibraryOwnerActionRequired(data.libraryOwnerActionRequired);
     if (typeof data.libraryAction === 'string') setLibraryAction(data.libraryAction);
+  }, []);
+
+  const refreshLibraryStatus = useCallback(async () => {
+    try {
+      const res = await axios.get(`${getServerUrl()}/api/session`, { withCredentials: true });
+      applyLibraryStatus(res.data);
+      return res.data;
+    } catch {
+      return null;
+    }
+  }, [applyLibraryStatus]);
+
+  const reconnectLibrary = useCallback(() => {
+    const url = buildGoogleAuthUrl(getServerUrl(), { purpose: 'library' });
+    window.location.assign(url);
   }, []);
 
   const setInviteCode = useCallback((value) => {
@@ -254,6 +270,7 @@ export function DriveProvider({ children }) {
   const [activeVideo, setActiveVideo] = useState(null);
   const [isMobileQRModalOpen, setIsMobileQRModalOpen] = useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isPlayerMinimized, setIsPlayerMinimized] = useState(false);
 
   // In-app non-blocking toast notifications
@@ -276,6 +293,11 @@ export function DriveProvider({ children }) {
     const saved = safeStorage.getJSON('drivestream_history', {}, (v) => v && typeof v === 'object' && !Array.isArray(v));
     return mergeWatchHistories({}, saved);
   });
+
+  // Seven-day history read model for the account menu (server-scoped).
+  const [recentHistory, setRecentHistory] = useState([]);
+  const [recentHistoryStatus, setRecentHistoryStatus] = useState('idle');
+  const [recentHistoryTruncated, setRecentHistoryTruncated] = useState(false);
 
   // Favorites (strictly guaranteed to be an array)
   const [favorites, setFavorites] = useState(() => {
@@ -733,6 +755,7 @@ export function DriveProvider({ children }) {
           preferencesReadyAccountRef.current = '';
           setPreferencesReadyAccountId('');
           setActiveSessions([]);
+          setDeviceSummary(null);
           setInvites([]);
           setAccounts([]);
           setActiveVideo(null);
@@ -1200,6 +1223,10 @@ export function DriveProvider({ children }) {
       }
 
       if (isMultiUser && responseCode === 'LIBRARY_SOURCE_UNAVAILABLE') {
+        setFiles([]);
+        setFolders([]);
+        setNextPageToken(null);
+        setHasMore(false);
         setLibraryAvailable(false);
         if (err.response?.data?.libraryState) setLibraryState(err.response.data.libraryState);
         if (err.response?.data?.libraryMessage || err.response?.data?.message) {
@@ -1254,8 +1281,10 @@ export function DriveProvider({ children }) {
           setIsSessionExpired(false);
           setError(err.response?.data?.details || err.message);
         }
+      } else if (!err.response || err.response.status >= 502) {
+        setError('Cannot reach the errorrTube server (it may be offline or restarting). Make sure the server is running on the host PC, then retry.');
       } else {
-        const rawDetails = err.response?.data?.details || err.message;
+        const rawDetails = err.response?.data?.message || err.response?.data?.details || err.response?.data?.error || err.message;
         setError(rawDetails || 'Error accessing Google Drive folder.');
       }
     } finally {
@@ -1410,9 +1439,9 @@ export function DriveProvider({ children }) {
     const effectiveInvite = normalizeInviteCode(inviteOverride) || resolveInviteCode();
     if (effectiveInvite) setInviteCode(effectiveInvite);
 
-    // If running inside a native app, invoke its Custom Tabs Google OAuth flow
-    // directly. Fire TV is checked first: its bridge hands the one-time result
-    // back to this app's WebView cookie store instead of the browser's.
+    // If running inside the Android app, invoke its Custom Tabs Google OAuth
+    // flow directly. It hands the one-time result back to this app's WebView
+    // cookie store instead of the browser's.
     if (typeof window !== 'undefined' && startNativeSignIn(effectiveInvite || '', window)) {
       return;
     }
@@ -1431,10 +1460,8 @@ export function DriveProvider({ children }) {
         showToast(message, 'error');
         return;
       }
-      const clientType = (typeof window !== 'undefined' && isInsideFireTvApp(window)) ? 'firetv' : '';
       const url = buildGoogleAuthUrl(getServerUrl(), {
-        inviteCode: effectiveInvite,
-        client: clientType
+        inviteCode: effectiveInvite
       });
       window.location.assign(url);
       return;
@@ -1626,6 +1653,7 @@ export function DriveProvider({ children }) {
     preferencesDirtyRef.current = false;
     setPreferencesReadyAccountId('');
     setActiveSessions([]);
+    setDeviceSummary(null);
     setInvites([]);
     setAccounts([]);
     setActiveVideo(null);
@@ -1635,6 +1663,10 @@ export function DriveProvider({ children }) {
     setIsSessionExpired(false);
     setAuthExpired(false);
     setError(null);
+    setIsHistoryOpen(false);
+    setRecentHistory([]);
+    setRecentHistoryTruncated(false);
+    setRecentHistoryStatus('idle');
     setInviteCode('');
     safeStorage.removeItem('drivestream_token');
     safeStorage.removeItem('drivestream_token_time');
@@ -1655,19 +1687,69 @@ export function DriveProvider({ children }) {
     await syncWithHost(false);
   };
 
+  // Switch account: end this browser session (reusing the existing logout
+  // path, which clears history, favorites, preferences, and cached account
+  // details), then start the existing Google sign-in flow so another account
+  // can be chosen. Server-side account data, saved watch history, and the
+  // shared Google Drive grant are intentionally untouched.
+  const authActionsRef = useRef({ logout: null, handleGoogleLogin: null, isMultiUser: false });
+  useEffect(() => {
+    authActionsRef.current = { logout, handleGoogleLogin, isMultiUser };
+  });
+  const switchAccount = useCallback(async () => {
+    const actions = authActionsRef.current;
+    if (!actions.isMultiUser || !actions.logout || !actions.handleGoogleLogin) return;
+    await actions.logout();
+    await actions.handleGoogleLogin('');
+  }, []);
+
   // Multi-device and invite management methods
   const fetchDevices = useCallback(async () => {
     try {
       const res = await axios.get(`${getServerUrl()}/api/auth/devices`, { withCredentials: true });
-      if (res.data?.devices) {
-        setActiveSessions(res.data.devices);
-      }
+      // Members get only a generic summary; the owner/admin also gets device rows.
+      setActiveSessions(Array.isArray(res.data?.devices) ? res.data.devices : []);
+      setDeviceSummary(res.data?.selfService && typeof res.data.selfService === 'object'
+        ? res.data.selfService
+        : null);
       return res.data?.devices || [];
     } catch (err) {
       console.warn('Could not fetch connected devices:', err.message);
       return [];
     }
   }, []);
+
+  // Seven rolling days of this account's watch history, newest first. The
+  // server scopes the read to the authenticated account; no email is sent.
+  const fetchRecentHistory = useCallback(async () => {
+    setRecentHistoryStatus('loading');
+    try {
+      const res = await axios.get(`${getServerUrl()}/api/history/recent`, { withCredentials: true });
+      setRecentHistory(Array.isArray(res.data?.entries) ? res.data.entries : []);
+      setRecentHistoryTruncated(Boolean(res.data?.truncated));
+      setRecentHistoryStatus('ready');
+    } catch (err) {
+      setRecentHistory([]);
+      setRecentHistoryTruncated(false);
+      setRecentHistoryStatus('error');
+      console.warn('Could not load recent watch history:', err.message);
+    }
+  }, []);
+
+  // Owner/admin only: detailed session rows for an account they manage.
+  const fetchAccountSessions = useCallback(async (accountId) => {
+    if (!accountId) return null;
+    try {
+      const res = await axios.get(
+        `${getServerUrl()}/api/admin/accounts/${encodeURIComponent(accountId)}/sessions`,
+        { withCredentials: true }
+      );
+      return res.data?.sessions ? res.data : null;
+    } catch (err) {
+      showToast('Failed to load device sessions: ' + (err.response?.data?.error || err.message), 'error');
+      return null;
+    }
+  }, [showToast]);
 
   const revokeDevice = useCallback(async (sessionId) => {
     try {
@@ -1813,12 +1895,21 @@ export function DriveProvider({ children }) {
       (duration > 0 && currentTime >= duration - 15)
     );
 
+    // Persist a display title with the playback progress so History can render
+    // this video later even when its folder is no longer loaded. The title is
+    // display-only; it never selects the file or grants access.
+    const currentTitle = (activeVideo && activeVideo.id === fileId && typeof activeVideo.name === 'string')
+      ? activeVideo.name.replace(/\s+/g, ' ').trim().slice(0, 300)
+      : '';
+    const title = currentTitle || (typeof prevItem.title === 'string' ? prevItem.title : '');
+
     const updatedItem = {
       currentTime,
       duration,
       progress: isWatched ? 100 : Math.max(prevItem.progress || 0, rawProgress),
       watched: isWatched,
-      updatedAt: Date.now()
+      updatedAt: Date.now(),
+      ...(title ? { title } : {})
     };
 
     // Update refs immediately
@@ -1866,6 +1957,7 @@ export function DriveProvider({ children }) {
         duration: updatedItem.duration,
         progress: updatedItem.progress,
         watched: updatedItem.watched,
+        title,
         userEmail
       }, { withCredentials: true }).catch(() => {});
     }
@@ -1987,7 +2079,9 @@ export function DriveProvider({ children }) {
     isMultiUser,
     userRole,
     activeSessions,
+    deviceSummary,
     fetchDevices,
+    fetchAccountSessions,
     revokeDevice,
     revokeOtherDevices,
     inviteCode,
@@ -1999,6 +2093,8 @@ export function DriveProvider({ children }) {
     libraryMessage,
     libraryOwnerActionRequired,
     libraryAction,
+    reconnectLibrary,
+    refreshLibraryStatus,
     invites,
     fetchInvites,
     createInvite,
@@ -2034,6 +2130,10 @@ export function DriveProvider({ children }) {
     setActiveVideo,
     watchHistory,
     updateWatchHistory,
+    recentHistory,
+    recentHistoryStatus,
+    recentHistoryTruncated,
+    fetchRecentHistory,
     viewCounts,
     recordView,
     favorites,
@@ -2042,6 +2142,9 @@ export function DriveProvider({ children }) {
     setIsMobileQRModalOpen,
     isSettingsModalOpen,
     setIsSettingsModalOpen,
+    isHistoryOpen,
+    setIsHistoryOpen,
+    switchAccount,
     adminToken,
     updateAdminToken,
     autoPlayNext,
@@ -2056,14 +2159,16 @@ export function DriveProvider({ children }) {
     mode, token, serverOAuthSession, isDriveConnected, clearExpiredToken, apiKey, targetFolderId, user,
     googleClientId, updateClientId, handleGoogleLogin, refreshTokenSilently, setManualAccessToken, syncWithHost, isLocalhost,
     deviceToken, isPaired, pairingState, unpairDevice, logout, disconnectGoogleAccount, isMultiUser, userRole,
-    activeSessions, fetchDevices, revokeDevice, revokeOtherDevices, inviteCode, authConfig, authExpired,
+    activeSessions, deviceSummary, fetchDevices, fetchAccountSessions, revokeDevice, revokeOtherDevices, inviteCode, authConfig, authExpired,
     libraryAvailable, libraryState, libraryMessage, libraryOwnerActionRequired, libraryAction,
+    reconnectLibrary, refreshLibraryStatus,
     invites, fetchInvites, createInvite, revokeInvite, accounts, fetchAccounts, setAccountStatus,
     revokeAccountSessions, sortedFiles, files, sortedFolders, folders, sortBy, sortItems, folderStack, currentFolder,
     searchQuery, loading, error, isSessionExpired, loadContent, nextPageToken, hasMore, loadingMore, loadMoreContent,
-    networkInfo, fetchNetworkInfo, activeVideo, watchHistory, updateWatchHistory, viewCounts, recordView, favorites,
-    toggleFavorite, isMobileQRModalOpen, isSettingsModalOpen, adminToken, autoPlayNext, isPlayerMinimized, toasts,
-    showToast, dismissToast
+    networkInfo, fetchNetworkInfo, activeVideo, watchHistory, updateWatchHistory, recentHistory, recentHistoryStatus,
+    recentHistoryTruncated, fetchRecentHistory, viewCounts, recordView, favorites,
+    toggleFavorite, isMobileQRModalOpen, isSettingsModalOpen, isHistoryOpen, switchAccount, adminToken, autoPlayNext,
+    isPlayerMinimized, toasts, showToast, dismissToast
   ]);
 
   return (

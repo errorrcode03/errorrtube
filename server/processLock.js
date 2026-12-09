@@ -166,7 +166,25 @@ const processLock = {
         startedAt: Date.now()
       }, null, 2), 'utf8');
       pollerLockHeldLocally = true;
-    } catch {}
+    } catch (err) {
+      console.warn('[ProcessLock] Could not write poller lock:', err.message);
+      return { acquired: false, reason: 'write_failed', error: err.message };
+    }
+
+    const cleanup = () => {
+      try {
+        if (pollerLockHeldLocally && fs.existsSync(POLLER_LOCK_FILE)) {
+          const current = JSON.parse(fs.readFileSync(POLLER_LOCK_FILE, 'utf8'));
+          if (current.pid === process.pid) {
+            fs.unlinkSync(POLLER_LOCK_FILE);
+          }
+        }
+      } catch {}
+    };
+
+    process.once('exit', cleanup);
+    process.once('SIGINT', cleanup);
+    process.once('SIGTERM', cleanup);
 
     return { acquired: true, pid: process.pid };
   },
