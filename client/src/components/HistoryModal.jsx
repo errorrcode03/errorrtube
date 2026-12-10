@@ -151,7 +151,7 @@ export default function HistoryModal() {
       data-tv-scope="history"
       className="fixed inset-0 z-[60] flex flex-col bg-rf-page"
     >
-      <header className="border-b border-rf-line bg-rf-page px-3.5 py-3 backdrop-blur-xl sm:px-6">
+      <header className="border-b border-rf-line bg-rf-page px-3.5 py-3 sm:px-6">
         <div className="mx-auto flex max-w-4xl items-center gap-3">
           <button
             ref={closeButtonRef}

@@ -63,10 +63,10 @@ function FolderCardComponent({ folder, onNavigate, tvIndex }) {
 
         {/* Top Badges (Matches VideoCard) */}
         <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 z-10 pointer-events-none">
-          <span className="px-2 py-0.5 rounded-md bg-rf-page/85 backdrop-blur-md text-[10px] font-bold tracking-wider text-rf-accent border border-rf-accent/40 uppercase flex items-center gap-1 font-mono shadow-sm">
+          <span className="px-2 py-0.5 rounded-md bg-rf-page/90 text-[10px] font-bold tracking-wider text-rf-accent border border-rf-accent/40 uppercase flex items-center gap-1 font-mono shadow-sm">
             <Layers className="w-3 h-3 text-rf-accent" /> COLLECTION
           </span>
-          <span className="px-1.5 py-0.5 rounded-md bg-rf-page/85 backdrop-blur-md text-[9px] font-bold tracking-wider text-rf-warm border border-rf-warm/30 uppercase font-mono shadow-sm">
+          <span className="px-1.5 py-0.5 rounded-md bg-rf-page/90 text-[9px] font-bold tracking-wider text-rf-warm border border-rf-warm/30 uppercase font-mono shadow-sm">
             4K UHD
           </span>
         </div>
@@ -93,7 +93,7 @@ function FolderCardComponent({ folder, onNavigate, tvIndex }) {
         </div>
 
         {/* Hover Action Overlay */}
-        <div className="absolute inset-0 bg-rf-page/45 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center backdrop-blur-[1px] pointer-events-none">
+        <div className="absolute inset-0 bg-rf-page/45 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center pointer-events-none">
           <div className="px-3.5 py-1.5 rounded-xl bg-rf-accent/10 text-rf-ink text-xs font-bold flex items-center gap-1.5 transform group-hover:scale-105 transition-transform duration-200 shadow-xl shadow-rf-accent/20">
             <FolderOpen className="w-3.5 h-3.5" />
             <span>Open Collection</span>

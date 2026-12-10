@@ -112,19 +112,19 @@ export default function FeaturedHero({ onPlayVideo, activeTab = 'all' }) {
         <div className="pointer-events-auto space-y-3 sm:space-y-4">
           {/* Tag Pill */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold tracking-wider uppercase font-mono bg-rf-accent/10 border border-rf-accent/40 text-rf-accent/80 backdrop-blur-md shadow-sm">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold tracking-wider uppercase font-mono bg-rf-accent/10 border border-rf-accent/40 text-rf-accent/80 shadow-sm">
               <span className="w-1.5 h-1.5 rounded-full bg-rf-accent animate-pulse" />
               {isContinueWatching ? 'Continue Watching' : 'Spotlight in Library'}
             </span>
 
             {resolutionBadge && (
-              <span className="px-2.5 py-0.5 rounded-md text-[11px] font-bold font-mono bg-rf-page/80 border border-rf-warm/30 text-rf-warm backdrop-blur-md">
+              <span className="px-2.5 py-0.5 rounded-md text-[11px] font-bold font-mono bg-rf-page/90 border border-rf-warm/30 text-rf-warm">
                 {resolutionBadge}
               </span>
             )}
 
             {isHevc && (
-              <span className="hidden sm:inline-block px-2.5 py-0.5 rounded-md text-[11px] font-bold font-mono bg-rf-page/80 border border-rose-500/30 text-rose-300 backdrop-blur-md">
+              <span className="hidden sm:inline-block px-2.5 py-0.5 rounded-md text-[11px] font-bold font-mono bg-rf-page/90 border border-rose-500/30 text-rose-300">
                 HEVC 10-Bit
               </span>
             )}
@@ -132,7 +132,7 @@ export default function FeaturedHero({ onPlayVideo, activeTab = 'all' }) {
             {/* View Count Tag Pill (Label) */}
             <span
               title={exactHeroViews}
-              className="px-2.5 py-0.5 rounded-md text-[11px] font-bold font-mono bg-rf-page/80 border border-rf-line text-rf-muted backdrop-blur-md flex items-center gap-1.5 shadow-sm"
+              className="px-2.5 py-0.5 rounded-md text-[11px] font-bold font-mono bg-rf-page/90 border border-rf-line text-rf-muted flex items-center gap-1.5 shadow-sm"
             >
               <Eye className="w-3 h-3 text-rf-muted" />
               <span>{formattedHeroViewsCompact}</span>

@@ -38,7 +38,7 @@ export default function Navbar() {
   const hasGoogleConnection = Boolean(token || serverOAuthSession);
 
   return (
-    <header data-nosnippet data-tv-header="true" data-tv-scope="nav" className="sticky top-0 z-40 backdrop-blur-xl bg-rf-page border-b border-rf-line px-3.5 sm:px-6 lg:px-8 py-2.5 sm:py-3 transition-colors">
+    <header data-nosnippet data-tv-header="true" data-tv-scope="nav" className="sticky top-0 z-40 bg-rf-page border-b border-rf-line px-3.5 sm:px-6 lg:px-8 py-2.5 sm:py-3 transition-colors">
       <div className="max-w-[1920px] mx-auto flex items-center justify-between gap-3 sm:gap-6">
         {/* Brand Logo & Home Navigation */}
         <div className="flex items-center gap-3 sm:gap-4 shrink-0">

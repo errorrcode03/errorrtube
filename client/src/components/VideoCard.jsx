@@ -87,7 +87,7 @@ function VideoCardComponent({ video, onPlay, tvIndex }) {
         <div className="absolute inset-0 bg-gradient-to-t from-rf-page/85 via-rf-page/30 to-rf-page/25 pointer-events-none" />
 
         {/* Hover Play Button Overlay */}
-        <div className="absolute inset-0 bg-rf-page/40 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center backdrop-blur-[1px] pointer-events-none">
+        <div className="absolute inset-0 bg-rf-page/40 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center pointer-events-none">
           <div className="w-11 h-11 rounded-full bg-rf-accent/10 text-rf-ink flex items-center justify-center transform group-hover:scale-110 transition-transform duration-200 shadow-xl shadow-rf-accent/20">
             <Play className="w-4 h-4 fill-rf-ink translate-x-0.5" />
           </div>
@@ -95,16 +95,16 @@ function VideoCardComponent({ video, onPlay, tvIndex }) {
 
         {/* Top Badges (Format & Resolution) */}
         <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 z-10 pointer-events-none">
-          <span className="px-1.5 py-0.5 rounded-md bg-rf-page/80 backdrop-blur-md text-[10px] font-bold tracking-wider text-rf-muted border border-rf-line uppercase font-mono shadow-sm">
+          <span className="px-1.5 py-0.5 rounded-md bg-rf-page/90 text-[10px] font-bold tracking-wider text-rf-muted border border-rf-line uppercase font-mono shadow-sm">
             {extension}
           </span>
           {resolutionBadge && (
-            <span className="px-1.5 py-0.5 rounded-md bg-rf-page/80 backdrop-blur-md text-[10px] font-bold text-rf-warm border border-rf-warm/30 font-mono shadow-sm">
+            <span className="px-1.5 py-0.5 rounded-md bg-rf-page/90 text-[10px] font-bold text-rf-warm border border-rf-warm/30 font-mono shadow-sm">
               {resolutionBadge}
             </span>
           )}
           {isHevc && (
-            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded-md bg-rf-page/80 backdrop-blur-md text-[10px] font-bold text-rose-300 border border-rose-500/20 font-mono shadow-sm">
+            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded-md bg-rf-page/90 text-[10px] font-bold text-rose-300 border border-rose-500/20 font-mono shadow-sm">
               HEVC
             </span>
           )}
@@ -142,7 +142,7 @@ function VideoCardComponent({ video, onPlay, tvIndex }) {
             className={`p-1.5 rounded-full transition-all duration-150 cursor-pointer ${
               isFavorite
                 ? 'bg-rf-accent/10 text-rf-ink shadow-md shadow-rf-accent/20 scale-105'
-                : 'bg-rf-page/75 hover:bg-rf-page text-rf-muted hover:text-rf-ink backdrop-blur-md border border-rf-line'
+                : 'bg-rf-page/85 hover:bg-rf-page text-rf-muted hover:text-rf-ink border border-rf-line'
             }`}
             title={isFavorite ? 'Remove from favorites' : 'Add to favorites'}
           >
@@ -153,7 +153,7 @@ function VideoCardComponent({ video, onPlay, tvIndex }) {
         {/* View Count Badge on Thumbnail (Label) */}
         <div
           title={exactViews}
-          className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md bg-rf-page/85 backdrop-blur-md text-[10px] font-mono font-medium text-rf-ink border border-rf-line flex items-center gap-1 shadow-sm tabular-nums pointer-events-none"
+          className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md bg-rf-page/90 text-[10px] font-mono font-medium text-rf-ink border border-rf-line flex items-center gap-1 shadow-sm tabular-nums pointer-events-none"
         >
           <Eye className="w-3 h-3 text-rf-muted" />
           <span>{formattedViews}</span>
@@ -161,7 +161,7 @@ function VideoCardComponent({ video, onPlay, tvIndex }) {
 
         {/* Duration Badge */}
         {duration && (
-          <div className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-rf-page/85 backdrop-blur-md text-[10px] font-mono font-medium text-rf-ink border border-rf-line flex items-center gap-1 shadow-sm tabular-nums pointer-events-none">
+          <div className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-rf-page/90 text-[10px] font-mono font-medium text-rf-ink border border-rf-line flex items-center gap-1 shadow-sm tabular-nums pointer-events-none">
             <Clock className="w-3 h-3 text-rf-muted" />
             {duration}
           </div>

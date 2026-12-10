@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { useDrive } from '../context/DriveContext';
 import { useTv } from '../tv/TvProvider';
 import VideoCard from './VideoCard';
@@ -85,6 +85,12 @@ function VirtualizedGrid({
   const [scrollY, setScrollY] = useState(() => (typeof window !== 'undefined' ? window.scrollY : 0));
   const [viewportHeight, setViewportHeight] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 800));
 
+  // Mirrors used by the scroll handler so it can decide whether the rendered
+  // row window actually changed without depending on render closures.
+  const containerTopRef = useRef(0);
+  const viewportHeightRef = useRef(viewportHeight);
+  const windowRangeRef = useRef({ first: -1, last: -1 });
+
   // Refs mirror render state so the imperative TV controller never needs to be
   // re-registered (and focus never jumps) when the grid re-renders.
   const columnsRef = useRef(columns);
@@ -92,6 +98,8 @@ function VirtualizedGrid({
   const rowHeightRef = useRef(estimatedRowHeight);
   columnsRef.current = columns;
   itemsRef.current = items;
+  viewportHeightRef.current = viewportHeight;
+  containerTopRef.current = containerTop;
 
   const updateContainerTop = useCallback(() => {
     if (containerRef.current) {
@@ -100,12 +108,33 @@ function VirtualizedGrid({
     }
   }, []);
 
+  /**
+   * Commit a scroll position only when the visible row range crosses a
+   * boundary. Scrolling previously re-rendered the whole grid on every frame
+   * even though the same rows stayed on screen.
+   */
+  const syncScrollWindow = useCallback(() => {
+    const height = rowHeightRef.current || estimatedRowHeight;
+    const columnsNow = columnsRef.current || 1;
+    const total = Math.ceil(itemsRef.current.length / columnsNow);
+    const relative = Math.max(0, window.scrollY - containerTopRef.current);
+    const first = Math.min(total, Math.max(0, Math.floor(relative / height) - overscanRows));
+    const last = Math.min(
+      total,
+      Math.max(0, Math.ceil((relative + viewportHeightRef.current) / height) + overscanRows)
+    );
+    const previous = windowRangeRef.current;
+    if (previous.first === first && previous.last === last) return;
+    windowRangeRef.current = { first, last };
+    setScrollY(window.scrollY);
+  }, [estimatedRowHeight, overscanRows]);
+
   useEffect(() => {
     let ticking = false;
     const handleScroll = () => {
       if (!ticking) {
         window.requestAnimationFrame(() => {
-          setScrollY(window.scrollY);
+          syncScrollWindow();
           ticking = false;
         });
         ticking = true;
@@ -116,34 +145,68 @@ function VirtualizedGrid({
       const cols = computeColumns(window.innerWidth);
       setColumns(cols);
       setViewportHeight(window.innerHeight);
+      windowRangeRef.current = { first: -1, last: -1 };
       updateContainerTop();
     };
 
     window.addEventListener('scroll', handleScroll, { passive: true });
     window.addEventListener('resize', handleResize);
-    updateContainerTop();
 
     return () => {
       window.removeEventListener('scroll', handleScroll);
       window.removeEventListener('resize', handleResize);
     };
-  }, [updateContainerTop]);
+  }, [syncScrollWindow, updateContainerTop]);
 
-  // Dynamically measure a rendered card so the spacer math matches reality.
-  useEffect(() => {
-    if (measurerRef.current) {
-      const h = measurerRef.current.offsetHeight;
-      if (h > 60 && Math.abs(h - measuredRowHeight) > 6) {
-        setMeasuredRowHeight(h);
-      }
+  // Measure a rendered card so the spacer math matches reality. A
+  // ResizeObserver replaces the previous dependency-less effect that read
+  // offsetHeight on every render (a forced synchronous layout each commit).
+  const measureObserverRef = useRef(null);
+  const setMeasurerNode = useCallback((node) => {
+    measurerRef.current = node;
+    if (measureObserverRef.current) {
+      measureObserverRef.current.disconnect();
+      measureObserverRef.current = null;
     }
-  });
+    if (!node || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const height = node.offsetHeight;
+      if (height <= 60) return;
+      setMeasuredRowHeight((previous) => {
+        if (Math.abs(height - previous) <= 6) return previous;
+        windowRangeRef.current = { first: -1, last: -1 };
+        return height;
+      });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    measureObserverRef.current = observer;
+  }, []);
+
+  useEffect(() => () => {
+    if (measureObserverRef.current) measureObserverRef.current.disconnect();
+  }, []);
 
   const rowHeight = measuredRowHeight || estimatedRowHeight;
   rowHeightRef.current = rowHeight;
 
   const isVirtualized = items.length > Math.max(columns * 6, minItemsForVirtualization);
   const totalRows = Math.ceil(items.length / columns);
+
+  // The grid's document offset only changes when content above it reflows.
+  // Reading it in a layout effect keeps the render path free of
+  // getBoundingClientRect() calls, which forced a synchronous layout whenever
+  // the scroll window re-rendered.
+  useLayoutEffect(() => {
+    updateContainerTop();
+  }, [updateContainerTop, isVirtualized, items.length, columns, viewportHeight]);
+
+  // Re-anchor the rendered window when the grid's offset above the fold moves
+  // (hero image load, folder breadcrumb, etc.).
+  useLayoutEffect(() => {
+    syncScrollWindow();
+  }, [containerTop, syncScrollWindow]);
 
   // Attach the element that remote focus treats as the grid boundary.
   const setGridElement = useCallback((node) => {
@@ -226,7 +289,7 @@ function VirtualizedGrid({
     );
   }
 
-  const containerOffsetTop = containerTop || (containerRef.current ? containerRef.current.getBoundingClientRect().top + scrollY : 0);
+  const containerOffsetTop = containerTop;
   const relativeScroll = Math.max(0, scrollY - containerOffsetTop);
   const startRow = Math.max(0, Math.floor(relativeScroll / rowHeight) - overscanRows);
   const endRow = Math.min(
@@ -259,7 +322,7 @@ function VirtualizedGrid({
         {visibleItems.map((item, idx) => (
           <div
             key={itemKey(item) || (startIndex + idx)}
-            ref={idx === 0 ? measurerRef : undefined}
+            ref={idx === 0 ? setMeasurerNode : undefined}
           >
             {renderItem(item, startIndex + idx)}
           </div>
