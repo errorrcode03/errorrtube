@@ -6,20 +6,21 @@ import {
   HardDrive,
   Smartphone,
   Settings,
+  SlidersHorizontal,
   LogIn,
   Search,
-  X,
-  Wifi,
-  Sparkles
+  X
 } from 'lucide-react';
 
-export default function Navbar() {
+export default function Navbar({ configurationOpen = false, onToggleConfiguration }) {
   const {
     token,
     serverOAuthSession,
     apiKey,
     handleGoogleLogin,
     isMultiUser,
+    sessionChecked,
+    user,
     userRole,
     searchQuery,
     setSearchQuery,
@@ -35,7 +36,9 @@ export default function Navbar() {
   } = useDrive();
 
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
-  const hasGoogleConnection = Boolean(token || serverOAuthSession);
+  const hasGoogleConnection = isMultiUser
+    ? Boolean(user && (token || serverOAuthSession))
+    : Boolean(token || serverOAuthSession);
 
   return (
     <header data-nosnippet data-tv-header="true" data-tv-scope="nav" className="sticky top-0 z-40 bg-rf-page border-b border-rf-line px-3.5 sm:px-6 lg:px-8 py-2.5 sm:py-3 transition-colors">
@@ -80,13 +83,17 @@ export default function Navbar() {
             <HardDrive className="w-3.5 h-3.5 text-rf-accent shrink-0" />
             <span>Google Drive</span>
             {isMultiUser ? (
-              hasGoogleConnection ? (
+              !sessionChecked ? (
+                <span className="text-[11px] text-rf-muted/80 pl-1 border-l border-rf-line">
+                  Checking…
+                </span>
+              ) : hasGoogleConnection ? (
                 libraryAvailable ? (
                   <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-400 font-medium pl-1 border-l border-rf-line">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                     Connected
                   </span>
-                ) : userRole === 'owner' && libraryOwnerActionRequired ? (
+                ) : userRole === 'owner' && libraryOwnerActionRequired && libraryState !== 'configuration_error' ? (
                   <button
                     type="button"
                     onClick={reconnectLibrary}
@@ -195,7 +202,7 @@ export default function Navbar() {
           ) : isSessionExpired && !apiKey ? (
             <button
               type="button"
-              onClick={handleGoogleLogin}
+              onClick={() => handleGoogleLogin('')}
               title="Click to reconnect your Google Drive session"
               className="flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold transition-all shadow-md shadow-rf-accent/20 hover:scale-[1.02] active:scale-[0.98] shrink-0"
             >
@@ -215,7 +222,7 @@ export default function Navbar() {
               </button>
               <button
                 type="button"
-                onClick={handleGoogleLogin}
+                onClick={() => handleGoogleLogin('')}
                 title="Optional: Sign in with Google Account"
                 aria-label="Sign in with Google Account"
                 className="hidden md:flex items-center gap-1 px-2.5 py-1.5 sm:py-2 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-muted hover:text-rf-ink text-xs font-semibold transition-colors"
@@ -227,7 +234,7 @@ export default function Navbar() {
           ) : (
             <button
               type="button"
-              onClick={handleGoogleLogin}
+              onClick={() => handleGoogleLogin('')}
               className="flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs font-bold transition-all shadow-md shadow-rf-accent/20 hover:scale-[1.02] active:scale-[0.98] shrink-0"
             >
               <LogIn className="w-3.5 h-3.5" />
@@ -235,6 +242,25 @@ export default function Navbar() {
               <span className="sm:hidden">{isMultiUser ? 'Sign In' : (isLocalhost ? 'Connect' : 'Sync')}</span>
             </button>
           )}
+
+          {/* Configuration Page Entry (all supported surfaces: desktop, phone,
+              Android WebView and TV — a plain focusable button, so the TV
+              focus engine and keyboard navigation reach it like any nav action) */}
+          <button
+            type="button"
+            onClick={() => onToggleConfiguration?.()}
+            title="Configuration: library & playback preferences"
+            aria-label="Configuration settings"
+            aria-pressed={configurationOpen}
+            className={`flex items-center px-2 min-[600px]:px-2.5 gap-0 min-[600px]:gap-1.5 py-1.5 sm:py-2 rounded-xl border text-[11px] sm:text-xs font-semibold transition-all shadow-sm cursor-pointer shrink-0 ${
+              configurationOpen
+                ? 'bg-rf-accent/15 border-rf-accent/50 text-rf-accent'
+                : 'bg-rf-surface hover:bg-rf-raised border-rf-line hover:border-rf-accent/40 text-rf-muted hover:text-rf-ink'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-rf-accent shrink-0" />
+            <span className="hidden min-[600px]:inline">Configuration</span>
+          </button>
 
           {/* Settings Button */}
           <button

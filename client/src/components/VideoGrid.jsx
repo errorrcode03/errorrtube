@@ -6,6 +6,14 @@ import FolderCard from './FolderCard';
 import FolderBreadcrumb from './FolderBreadcrumb';
 import FeaturedHero from './FeaturedHero';
 import { getPairingNotice } from '../utils/pairingState';
+import { getLibraryErrorMeta } from '../utils/authStatus';
+import { isUnwatchedSort, LIBRARY_SORT_CHOICES as SORT_OPTIONS } from '../utils/librarySort';
+import { isVideoWatched } from '../utils/history';
+import {
+  shouldMeasureGridLayout,
+  measureRowStrideFromHeights,
+  computeVirtualWindow
+} from '../utils/virtualGridMetrics';
 import {
   Film,
   HardDrive,
@@ -20,14 +28,11 @@ import {
   ShieldCheck
 } from 'lucide-react';
 
-/** TV-friendly sort options: a single actionable button instead of a native
- * <select>, whose popup cannot be reached by a TV remote. */
-const SORT_OPTIONS = [
-  { value: 'date-desc', label: 'Newest', longLabel: 'Date Added (Newest)' },
-  { value: 'date-asc', label: 'Oldest', longLabel: 'Date Added (Oldest)' },
-  { value: 'name-asc', label: 'A \u2192 Z', longLabel: 'Title (A - Z)' },
-  { value: 'name-desc', label: 'Z \u2192 A', longLabel: 'Title (Z - A)' }
-];
+/** Sort choices come from utils/librarySort.js (LIBRARY_SORT_CHOICES) so the
+ * library control, the Configuration page and the stored preference all use
+ * the exact same values and labels. `longLabel` fills the desktop <select>;
+ * `label` drives the TV cycle button, since a native select popup cannot be
+ * reached by a TV remote. */
 
 function computeColumns(width) {
   if (typeof width !== 'number') return 4;
@@ -72,7 +77,8 @@ function VirtualizedGrid({
   tvKind = 'videos'
 }) {
   const containerRef = useRef(null);
-  const measurerRef = useRef(null);
+  const itemsGridRef = useRef(null);
+  const lastMeasuredLayoutRef = useRef({ width: 0, columns: 0, height: 0 });
   const { engine, isTv } = useTv();
   const [measuredRowHeight, setMeasuredRowHeight] = useState(0);
   const [containerTop, setContainerTop] = useState(0);
@@ -104,7 +110,8 @@ function VirtualizedGrid({
   const updateContainerTop = useCallback(() => {
     if (containerRef.current) {
       const rect = containerRef.current.getBoundingClientRect();
-      setContainerTop(rect.top + window.scrollY);
+      const nextTop = rect.top + window.scrollY;
+      setContainerTop((previous) => (Math.abs(previous - nextTop) <= 0.5 ? previous : nextTop));
     }
   }, []);
 
@@ -116,13 +123,15 @@ function VirtualizedGrid({
   const syncScrollWindow = useCallback(() => {
     const height = rowHeightRef.current || estimatedRowHeight;
     const columnsNow = columnsRef.current || 1;
-    const total = Math.ceil(itemsRef.current.length / columnsNow);
-    const relative = Math.max(0, window.scrollY - containerTopRef.current);
-    const first = Math.min(total, Math.max(0, Math.floor(relative / height) - overscanRows));
-    const last = Math.min(
-      total,
-      Math.max(0, Math.ceil((relative + viewportHeightRef.current) / height) + overscanRows)
-    );
+    const { startRow: first, endRow: last } = computeVirtualWindow({
+      scrollY: window.scrollY,
+      containerTop: containerTopRef.current,
+      viewportHeight: viewportHeightRef.current,
+      rowHeight: height,
+      columns: columnsNow,
+      totalItems: itemsRef.current.length,
+      overscanRows
+    });
     const previous = windowRangeRef.current;
     if (previous.first === first && previous.last === last) return;
     windowRangeRef.current = { first, last };
@@ -158,41 +167,43 @@ function VirtualizedGrid({
     };
   }, [syncScrollWindow, updateContainerTop]);
 
-  // Measure a rendered card so the spacer math matches reality. A
-  // ResizeObserver replaces the previous dependency-less effect that read
-  // offsetHeight on every render (a forced synchronous layout each commit).
-  const measureObserverRef = useRef(null);
-  const setMeasurerNode = useCallback((node) => {
-    measurerRef.current = node;
-    if (measureObserverRef.current) {
-      measureObserverRef.current.disconnect();
-      measureObserverRef.current = null;
-    }
-    if (!node || typeof ResizeObserver === 'undefined') return;
-    const measure = () => {
-      const height = node.offsetHeight;
-      if (height <= 60) return;
-      setMeasuredRowHeight((previous) => {
-        if (Math.abs(height - previous) <= 6) return previous;
-        windowRangeRef.current = { first: -1, last: -1 };
-        return height;
-      });
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    measureObserverRef.current = observer;
-  }, []);
-
-  useEffect(() => () => {
-    if (measureObserverRef.current) measureObserverRef.current.disconnect();
-  }, []);
-
   const rowHeight = measuredRowHeight || estimatedRowHeight;
   rowHeightRef.current = rowHeight;
 
   const isVirtualized = items.length > Math.max(columns * 6, minItemsForVirtualization);
-  const totalRows = Math.ceil(items.length / columns);
+
+  // Measure the rendered row stride once per layout width/column change via
+  // ResizeObserver on the persistent grid element rather than a ref callback
+  // on the shifting first visible card. Measuring visibleItems[0] synchronously
+  // during ref attachment caused a React #185 feedback loop whenever mixed card
+  // heights caused startRow to oscillate across a row boundary.
+  useEffect(() => {
+    if (!isVirtualized || typeof ResizeObserver === 'undefined') {
+      lastMeasuredLayoutRef.current = { width: 0, columns: 0, height: 0 };
+      return undefined;
+    }
+    const gridEl = itemsGridRef.current;
+    if (!gridEl) return undefined;
+
+    const measure = () => {
+      const width = gridEl.clientWidth;
+      if (!shouldMeasureGridLayout({ width, columns, lastMeasured: lastMeasuredLayoutRef.current })) {
+        return;
+      }
+      const heights = Array.from(gridEl.children, (child) => child.offsetHeight);
+      const style = typeof window !== 'undefined' ? window.getComputedStyle(gridEl) : null;
+      const rowGap = style ? (parseFloat(style.rowGap) || 0) : 0;
+      const nextHeight = measureRowStrideFromHeights(heights, columns, rowGap);
+      if (nextHeight <= 0) return;
+
+      lastMeasuredLayoutRef.current = { width, columns, height: nextHeight };
+      setMeasuredRowHeight((previous) => (Math.abs(nextHeight - previous) <= 6 ? previous : nextHeight));
+    };
+
+    const observer = new ResizeObserver(measure);
+    observer.observe(gridEl);
+    return () => observer.disconnect();
+  }, [isVirtualized, columns]);
 
   // The grid's document offset only changes when content above it reflows.
   // Reading it in a layout effect keeps the render path free of
@@ -202,11 +213,12 @@ function VirtualizedGrid({
     updateContainerTop();
   }, [updateContainerTop, isVirtualized, items.length, columns, viewportHeight]);
 
-  // Re-anchor the rendered window when the grid's offset above the fold moves
-  // (hero image load, folder breadcrumb, etc.).
+  // Re-anchor the rendered window when the grid's offset above the fold or
+  // layout geometry changes (hero image load, folder breadcrumb, resize).
   useLayoutEffect(() => {
+    windowRangeRef.current = { first: -1, last: -1 };
     syncScrollWindow();
-  }, [containerTop, syncScrollWindow]);
+  }, [containerTop, measuredRowHeight, columns, viewportHeight, syncScrollWindow]);
 
   // Attach the element that remote focus treats as the grid boundary.
   const setGridElement = useCallback((node) => {
@@ -289,19 +301,20 @@ function VirtualizedGrid({
     );
   }
 
-  const containerOffsetTop = containerTop;
-  const relativeScroll = Math.max(0, scrollY - containerOffsetTop);
-  const startRow = Math.max(0, Math.floor(relativeScroll / rowHeight) - overscanRows);
-  const endRow = Math.min(
-    totalRows,
-    Math.ceil((relativeScroll + viewportHeight) / rowHeight) + overscanRows
-  );
-
-  const startIndex = startRow * columns;
-  const endIndex = Math.min(items.length, endRow * columns);
-
-  const topSpacerHeight = startRow * rowHeight;
-  const bottomSpacerHeight = Math.max(0, (totalRows - endRow) * rowHeight);
+  const {
+    startIndex,
+    endIndex,
+    topSpacerHeight,
+    bottomSpacerHeight
+  } = computeVirtualWindow({
+    scrollY,
+    containerTop,
+    viewportHeight,
+    rowHeight,
+    columns,
+    totalItems: items.length,
+    overscanRows
+  });
 
   const visibleItems = items.slice(startIndex, endIndex);
 
@@ -318,12 +331,9 @@ function VirtualizedGrid({
       {topSpacerHeight > 0 && (
         <div style={{ height: `${topSpacerHeight}px` }} aria-hidden="true" />
       )}
-      <div className={className}>
+      <div ref={itemsGridRef} className={className}>
         {visibleItems.map((item, idx) => (
-          <div
-            key={itemKey(item) || (startIndex + idx)}
-            ref={idx === 0 ? setMeasurerNode : undefined}
-          >
+          <div key={itemKey(item) || (startIndex + idx)}>
             {renderItem(item, startIndex + idx)}
           </div>
         ))}
@@ -373,6 +383,10 @@ export default function VideoGrid({ onPlayVideo }) {
     setInviteCode,
     authConfig,
     authExpired,
+    sessionChecked,
+    sessionError,
+    authError,
+    clearAuthError,
     libraryAvailable,
     libraryState,
     libraryMessage,
@@ -415,10 +429,7 @@ export default function VideoGrid({ onPlayVideo }) {
   const continueCount = useMemo(() => {
     return (files || []).filter((video) => {
       const hist = watchHistory?.[video.id];
-      const isWatched = Boolean(
-        hist && (hist.watched || hist.progress >= 90 || (hist.duration > 0 && hist.currentTime >= hist.duration - 15))
-      );
-      return hist && hist.progress > 0 && !isWatched;
+      return hist && hist.progress > 0 && !isVideoWatched(hist);
     }).length;
   }, [files, watchHistory]);
 
@@ -436,25 +447,42 @@ export default function VideoGrid({ onPlayVideo }) {
 
   const filteredFiles = useMemo(() => {
     const safeFavs = Array.isArray(favorites) ? favorites : [];
+    const unwatchedSort = isUnwatchedSort(sortBy);
     return (files || []).filter((video) => {
       if (activeTab === 'continue') {
         const hist = watchHistory?.[video.id];
-        const isWatched = Boolean(
-          hist && (hist.watched || hist.progress >= 90 || (hist.duration > 0 && hist.currentTime >= hist.duration - 15))
-        );
-        return hist && hist.progress > 0 && !isWatched;
+        return hist && hist.progress > 0 && !isVideoWatched(hist);
       }
       if (activeTab === 'favorites') {
         return safeFavs.includes(video.id);
       }
+      // The Unwatched orders show only videos the CURRENT account has not
+      // watched, using this account's own watch history and the app-wide
+      // watched definition (watched flag, >=90% progress, or the final 15s).
+      // Folders never appear here, so no folder can be hidden for lacking a
+      // watch-history entry.
+      if (unwatchedSort) {
+        return !isVideoWatched(watchHistory?.[video.id]);
+      }
       return true;
     });
-  }, [files, activeTab, watchHistory, favorites]);
+  }, [files, activeTab, watchHistory, favorites, sortBy]);
 
   const sortedFolders = sortItems ? sortItems(filteredFolders, sortBy) : filteredFolders;
   const sortedFiles = sortItems ? sortItems(filteredFiles, sortBy) : filteredFiles;
 
   const hasAnyItems = sortedFolders.length > 0 || sortedFiles.length > 0;
+  const showSignedOutGate = isMultiUserEffective && !user;
+  const showCheckingSession = showSignedOutGate && !sessionChecked;
+  const libraryMeta = getLibraryErrorMeta({
+    isMultiUser: isMultiUserEffective,
+    userRole,
+    libraryAvailable,
+    libraryState,
+    libraryAction,
+    libraryMessage,
+    error
+  });
 
   // Remote pagination: load more, then put focus on the first newly appended
   // card instead of leaving it on a button far above the new content.
@@ -477,22 +505,31 @@ export default function VideoGrid({ onPlayVideo }) {
   return (
     <div data-tv-scope="library" className={`max-w-[1920px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-8`}>
       {/* Folder Navigation Trail */}
-      <FolderBreadcrumb />
+      {!showSignedOutGate && <FolderBreadcrumb />}
 
       {/* Restrained Cinematic Featured Spotlight (Only appears if a genuine video candidate exists) */}
-      {!loading && (
+      {!showSignedOutGate && !loading && (
         <FeaturedHero onPlayVideo={onPlayVideo} activeTab={activeTab} />
       )}
 
       {/* Library Controls Bar */}
+      {!showSignedOutGate && (
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-5 mb-6 sm:mb-8">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-rf-ink flex items-center gap-2.5">
             <HardDrive className="w-5 h-5 text-rf-accent shrink-0" />
             <span>Library Collection</span>
             <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-rf-surface text-rf-muted font-mono font-medium border border-rf-line shrink-0">
-              {sortedFiles.length} {sortedFiles.length === 1 ? 'video' : 'videos'}
-              {sortedFolders.length > 0 && ` • ${sortedFolders.length} ${sortedFolders.length === 1 ? 'collection' : 'collections'}`}
+              {loading
+                ? 'Loading…'
+                : (error || (isMultiUserEffective && !libraryAvailable && !hasAnyItems))
+                  ? 'Unavailable'
+                  : (
+                    <>
+                      {sortedFiles.length} {sortedFiles.length === 1 ? 'video' : 'videos'}
+                      {sortedFolders.length > 0 && ` • ${sortedFolders.length} ${sortedFolders.length === 1 ? 'collection' : 'collections'}`}
+                    </>
+                  )}
             </span>
           </h1>
           <p className="text-xs sm:text-sm text-rf-muted mt-0.5">
@@ -606,6 +643,7 @@ export default function VideoGrid({ onPlayVideo }) {
           </button>
         </div>
       </div>
+      )}
 
       {/* Legacy Host-Pairing Notice (Only shown in single-user mode for un-paired remote browsers) */}
       {!isMultiUserEffective && !isLocalhost && !isPaired && !loading && (
@@ -623,8 +661,21 @@ export default function VideoGrid({ onPlayVideo }) {
         </section>
       )}
 
+      {/* Multi-user initial session verification state */}
+      {showCheckingSession && !loading && (
+        <section data-nosnippet aria-label="Checking session" className="bg-rf-surface border border-rf-line rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
+          <div className="w-14 h-14 rounded-2xl bg-rf-accent/10 border border-rf-accent/40 text-rf-accent flex items-center justify-center mx-auto mb-4">
+            <RefreshCw className="w-7 h-7 animate-spin" />
+          </div>
+          <h2 className="text-lg sm:text-xl font-bold text-rf-ink mb-2">Checking your session</h2>
+          <p className="text-xs sm:text-sm text-rf-muted leading-relaxed">
+            Verifying your account session and shared library status with the server…
+          </p>
+        </section>
+      )}
+
       {/* Multi-user sign-in / invitation gate */}
-      {isMultiUserEffective && !user && !loading && (
+      {isMultiUserEffective && !user && sessionChecked && !loading && (
         <section data-nosnippet aria-label="Sign in to errorrTube" className="bg-rf-surface border border-rf-line rounded-3xl p-6 sm:p-10 text-center max-w-xl mx-auto my-10 shadow-2xl">
           <div className="w-14 h-14 rounded-2xl bg-rf-accent/10 border border-rf-accent/40 text-rf-accent flex items-center justify-center mx-auto mb-4">
             <ShieldCheck className="w-7 h-7" />
@@ -637,18 +688,55 @@ export default function VideoGrid({ onPlayVideo }) {
               ? 'The server owner must complete first-time Google sign-in before others can stream. If you are the owner, sign in with the Google account configured on the server.'
               : authExpired
                 ? 'Your browser session was revoked or expired. Sign in again to continue. Other devices stay signed in.'
-                : 'Sign in directly with your Google account to access the shared video library. Registration is open to any Google account; each user has their own private watch history and preferences.'}
+                : authConfig?.requiresInvite
+                  ? 'Sign in with your invited Google account to access the shared video library.'
+                  : 'Sign in directly with your Google account to access the shared video library. Each user has their own private watch history and preferences.'}
           </p>
 
-          {!authConfig?.googleOAuthConfigured && (
-            <div className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
-              Google sign-in is not configured on this server yet. The owner must set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.
+          {authError && (
+            <div role="alert" className="mb-4 rounded-xl border border-rf-accent/50 bg-[#180e0e] px-3.5 py-2.5 text-left text-xs text-rose-200 flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rf-accent shrink-0 mt-0.5" />
+                <span>{authError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={clearAuthError}
+                className="text-[11px] font-semibold text-rf-muted hover:text-rf-ink shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
-          {userRole !== 'owner' && !libraryAvailable && (
+          {sessionError && (
+            <div role="alert" className="mb-4 rounded-xl border border-amber-700/60 bg-amber-950/30 px-3.5 py-2.5 text-left text-xs text-amber-200 flex items-center justify-between gap-3">
+              <span>{sessionError}</span>
+              <button
+                type="button"
+                onClick={() => syncWithHost(true)}
+                className="px-2.5 py-1 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-[11px] font-semibold text-amber-100 shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {authConfig && authConfig.googleOAuthConfigured === false && (
             <div className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
-              {libraryMessage || 'The owner’s shared library source is not connected. Playback will be unavailable until the owner reconnects Google Drive.'}
+              Google sign-in is not configured on this server yet. Set matching GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in server configuration and restart.
+            </div>
+          )}
+
+          {authConfig && authConfig.googleOAuthConfigured !== false && authConfig.oauthRedirectConfigured === false && (
+            <div className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+              Server OAuth redirect URI configuration does not match the active origin. Check PUBLIC_ORIGIN and GOOGLE_REDIRECT_URI.
+            </div>
+          )}
+
+          {!libraryAvailable && libraryState !== 'unknown' && (
+            <div className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+              {libraryMessage || 'The owner’s shared Google Drive library is not connected yet. Sign in first; only the owner can connect or repair the shared Drive source.'}
             </div>
           )}
 
@@ -812,29 +900,54 @@ export default function VideoGrid({ onPlayVideo }) {
         </section>
       )}
 
-      {/* Upstream Error Notice */}
-      {error && !isSessionExpired && (
+      {/* Signed-in Auth / Reconnect Callback Notice */}
+      {!showSignedOutGate && authError && (
         <div role="alert" className="bg-[#180e0e] border border-rf-accent/40 text-rose-200 rounded-2xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
           <div className="flex items-start gap-3">
             <AlertCircle className="w-5 h-5 text-rf-accent shrink-0 mt-0.5" />
             <div className="text-xs sm:text-sm">
-              <div className="font-semibold text-rose-300">
-                {isMultiUserEffective
-                  ? (libraryState === 'owner_reconnect_required'
-                    ? 'Google Drive Connection Expired'
-                    : libraryState === 'credential_unreadable'
-                      ? 'Google Drive Credential Unreadable'
-                      : !libraryAvailable
-                        ? 'Shared Library Unavailable'
-                        : 'Library Notice')
-                  : 'Google Drive Notice'}
-              </div>
-              <div className="text-rf-muted mt-0.5">{error}</div>
+              <div className="font-semibold text-rose-300">Google Authorization Notice</div>
+              <div className="text-rf-muted mt-0.5">{authError}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
+            {isMultiUserEffective && userRole === 'owner' && (
+              <button
+                type="button"
+                onClick={reconnectLibrary}
+                className="px-3 py-1.5 bg-rf-accent hover:bg-rf-accent/85 rounded-lg text-xs font-semibold text-rf-ink transition-colors cursor-pointer"
+              >
+                Reconnect Google Drive
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearAuthError}
+              className="px-3 py-1.5 bg-rf-raised hover:bg-rf-surface border border-rf-line rounded-lg text-xs font-medium text-rf-muted hover:text-rf-ink transition-colors cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Upstream Error Notice */}
+      {!showSignedOutGate && error && !isSessionExpired && (
+        <div role="alert" className="bg-[#180e0e] border border-rf-accent/40 text-rose-200 rounded-2xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-rf-accent shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm">
+              <div className="font-semibold text-rose-300">{libraryMeta.title}</div>
+              <div className="text-rf-muted mt-0.5">{libraryMeta.message}</div>
+              {libraryMeta.showEncryptionRecoveryHint && (
+                <div className="text-[11px] text-amber-200/90 mt-1.5">
+                  To recover the existing grant without losing it, verify <code>TOKEN_ENCRYPTION_KEY</code> (or <code>DATA_DIR/.secret.key</code>) and restart the server, or reconnect Google Drive to issue a new encrypted refresh token.
+                </div>
+              )}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto shrink-0">
-            {isMultiUserEffective && userRole === 'owner' && !libraryAvailable &&
-              ['reconnect_library', 'connect_library', 'restore_or_reconnect'].includes(libraryAction) && (
+            {libraryMeta.showReconnectButton && (
               <button
                 type="button"
                 onClick={reconnectLibrary}
@@ -903,26 +1016,22 @@ export default function VideoGrid({ onPlayVideo }) {
       )}
 
       {/* Empty State */}
-      {!loading && !error && !isSessionExpired && !hasAnyItems && (isMultiUserEffective ? Boolean(user) : (isDriveConnected && (isLocalhost || isPaired))) && (
+      {!showSignedOutGate && !loading && !error && !isSessionExpired && !hasAnyItems && (isMultiUserEffective ? Boolean(user) : (isDriveConnected && (isLocalhost || isPaired))) && (
         <div className="text-center py-16 px-4">
           <div className="w-16 h-16 rounded-2xl bg-rf-surface text-rf-muted/80 flex items-center justify-center mx-auto mb-4 border border-rf-line">
-            {searchQuery ? <SearchX className="w-8 h-8" /> : (isMultiUser && !user) ? <LogIn className="w-8 h-8 text-rf-accent" /> : <Film className="w-8 h-8" />}
+            {searchQuery ? <SearchX className="w-8 h-8" /> : <Film className="w-8 h-8" />}
           </div>
           <h3 className="text-base font-semibold text-rf-ink mb-1">
             {searchQuery
               ? `No files matching "${searchQuery}"`
-              : (isMultiUser && !user)
-                ? 'Sign in to access your video library'
-                : 'This directory has no video files'}
+              : 'This directory has no video files'}
           </h3>
           <p className="text-xs text-rf-muted max-w-sm mx-auto mb-4">
             {searchQuery
               ? 'Try searching with a different keyword, or clear the search input to view all files.'
-              : (isMultiUser && !user)
-                ? 'Connect your personal Google account to start streaming your private Google Drive videos.'
-                : 'Add videos (.mp4, .mkv, .webm, .mov) or subdirectories to your Google Drive folder.'}
+              : 'Add videos (.mp4, .mkv, .webm, .mov) or subdirectories to your Google Drive folder.'}
           </p>
-          {searchQuery ? (
+          {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
@@ -931,17 +1040,7 @@ export default function VideoGrid({ onPlayVideo }) {
             >
               Clear Search
             </button>
-          ) : (isMultiUser && !user) ? (
-            <button
-              type="button"
-              onClick={handleGoogleLogin}
-              data-tv-autofocus="true"
-              className="px-6 py-2.5 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-lg shadow-rf-accent/20 transition-all cursor-pointer"
-            >
-              <LogIn className="w-4 h-4" />
-              <span>Sign in with Google</span>
-            </button>
-          ) : null}
+          )}
         </div>
       )}
 

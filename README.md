@@ -113,6 +113,8 @@ In Google Cloud Console, create an **OAuth client ID → Web application**:
 
 Exact matching is required. Do not derive trusted callback URLs from the request `Host` header.
 
+> **Separate flows & credential precedence:** Normal user sign-in requests `openid email profile` only to establish the app session cookie and identify the user; it never connects Google Drive. The shared library relies separately on the owner-managed Drive refresh token (**Settings → Library Source → Reconnect owner Google Drive** or `GOOGLE_REFRESH_TOKEN`). In multi-user mode, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `server/.env` always override any stale client credentials saved in `DATA_DIR/session.json`. When restoring or changing an OAuth client, ensure `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` belong to the same Web client and restart the server.
+
 #### Publishing Status (Testing vs. In Production):
 - **Testing mode:** Google restricts OAuth sign-in exclusively to Google accounts explicitly added under **APIs & Services → OAuth consent screen → Test users**.
 - **Production (recommended):** Click **Publish App** on the **OAuth consent screen** page so ordinary users are not limited to test users. Do not leave a Drive-scoped app in Testing mode.
@@ -411,8 +413,8 @@ Copy `server/.env.example` to `server/.env` to customize your setup:
 | `TOKEN_ENCRYPTION_KEY` | *Auto-generated* | Stable, private secret for AES-256-GCM refresh token encryption at rest. Never change it after the owner connects Drive. Back it up with `DATA_DIR` if you use the generated key file. |
 | `DATA_DIR` | `server/data` | Durable account, invitation, session, and watch-history directory. Use an absolute path on persistent storage. |
 | `DEFAULT_FOLDER_ID` | *Sample Folder* | Root folder ID of the owner-managed shared video library. |
-| `GOOGLE_CLIENT_ID` | *Required in multi* | Google OAuth 2.0 Web Client ID. |
-| `GOOGLE_CLIENT_SECRET` | *Required in multi* | Google OAuth 2.0 Client Secret; server-side only. |
+| `GOOGLE_CLIENT_ID` | *Required in multi* | Google OAuth 2.0 Web Client ID (overrides any legacy `session.json` value). |
+| `GOOGLE_CLIENT_SECRET` | *Required in multi* | Google OAuth 2.0 Client Secret matching `GOOGLE_CLIENT_ID`; server-side only (overrides `session.json`). |
 | `GOOGLE_REFRESH_TOKEN` | *Optional* | Server-managed offline refresh token for the owner’s shared library (headless alternative to connecting through the website). |
 | `GOOGLE_API_KEY` | *Optional* | Only used when `SHARED_LIBRARY_ALLOW_API_KEY=true`; never sent to clients. |
 | `SHARED_LIBRARY_ALLOW_API_KEY` | `false` | Allow API-key fallback for a deliberately public library. Keep false for private libraries. |

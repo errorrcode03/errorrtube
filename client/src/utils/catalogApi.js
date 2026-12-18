@@ -11,7 +11,7 @@ export class CatalogApiError extends Error {
 
 async function request(path, options = {}) {
   const response = await fetch(`${getServerUrl()}${path}`, {
-    credentials: 'same-origin',
+    credentials: 'include',
     ...options,
     headers: {
       Accept: 'application/json',

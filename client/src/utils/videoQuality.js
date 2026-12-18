@@ -28,6 +28,17 @@ export const QUALITY_TOLERANCE_RATIO = 1.05;
 
 const PLAYBACK_QUALITY_STORAGE_KEY = 'errorrtube.playbackQuality';
 
+/**
+ * Existing quality preference storage. In multi-user mode the key is scoped to
+ * the signed-in account so one account's saved default cannot leak into
+ * another account on the same browser; single-user/anonymous playback keeps
+ * using the original global key for backward compatibility.
+ */
+export function playbackQualityStorageKey(accountId) {
+  const id = typeof accountId === 'string' ? accountId.trim() : '';
+  return id ? `${PLAYBACK_QUALITY_STORAGE_KEY}:${id}` : PLAYBACK_QUALITY_STORAGE_KEY;
+}
+
 function positiveNumber(value) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : null;
@@ -193,10 +204,13 @@ export function qualityButtonLabel({ quality } = {}) {
   return quality;
 }
 
-export function resolveInitialQuality(storage = (typeof window !== 'undefined' ? window.localStorage : null)) {
+export function resolveInitialQuality(
+  storage = (typeof window !== 'undefined' ? window.localStorage : null),
+  accountId = ''
+) {
   if (!storage || typeof storage.getItem !== 'function') return QUALITY_AUTO;
   try {
-    const stored = storage.getItem(PLAYBACK_QUALITY_STORAGE_KEY);
+    const stored = storage.getItem(playbackQualityStorageKey(accountId));
     if (!stored) return QUALITY_AUTO;
     return qualityLevelForLabel(stored) ? stored : QUALITY_AUTO;
   } catch {
@@ -204,10 +218,14 @@ export function resolveInitialQuality(storage = (typeof window !== 'undefined' ?
   }
 }
 
-export function storeQuality(quality, storage = (typeof window !== 'undefined' ? window.localStorage : null)) {
+export function storeQuality(
+  quality,
+  storage = (typeof window !== 'undefined' ? window.localStorage : null),
+  accountId = ''
+) {
   if (!storage || typeof storage.setItem !== 'function') return;
   try {
-    storage.setItem(PLAYBACK_QUALITY_STORAGE_KEY, quality === QUALITY_AUTO ? QUALITY_AUTO : String(quality));
+    storage.setItem(playbackQualityStorageKey(accountId), quality === QUALITY_AUTO ? QUALITY_AUTO : String(quality));
   } catch {}
 }
 

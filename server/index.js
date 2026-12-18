@@ -585,7 +585,7 @@ const internalStreamToken = crypto.randomBytes(32).toString('hex');
 const DEFAULT_FOLDER_ID = process.env.DEFAULT_FOLDER_ID || '1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z';
 const PERMANENT_COOKIE_MAX_AGE_MS = 100 * 365.25 * 24 * 60 * 60 * 1000; // ~100 years (browser permanent)
 const DEVICE_SESSION_TTL_MS = PERMANENT_COOKIE_MAX_AGE_MS;
-const ACCOUNT_SORT_OPTIONS = new Set(['date-desc', 'date-asc', 'name-asc', 'name-desc']);
+const ACCOUNT_SORT_OPTIONS = new Set(['date-desc', 'date-asc', 'name-asc', 'name-desc', 'unwatched-asc', 'unwatched-desc']);
 
 function getSharedLibraryFolderId() {
   if (!isMultiUserMode()) {
@@ -1234,8 +1234,8 @@ function loadSession() {
       return {
         accessToken: accessToken || process.env.GOOGLE_ACCESS_TOKEN || '',
         refreshToken: data.refreshToken || process.env.GOOGLE_REFRESH_TOKEN || '',
-        clientSecret: data.clientSecret || process.env.GOOGLE_CLIENT_SECRET || '',
-        clientId: data.clientId || process.env.GOOGLE_CLIENT_ID || '',
+        clientSecret: data.clientSecret || '',
+        clientId: data.clientId || '',
         apiKey: data.apiKey || process.env.GOOGLE_API_KEY || '',
         targetFolderId: data.targetFolderId || DEFAULT_FOLDER_ID,
         userEmail: data.userEmail || 'sayan2003mistri@gmail.com',
@@ -1252,8 +1252,8 @@ function loadSession() {
   return {
     accessToken: process.env.GOOGLE_ACCESS_TOKEN || '',
     refreshToken: process.env.GOOGLE_REFRESH_TOKEN || '',
-    clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
-    clientId: process.env.GOOGLE_CLIENT_ID || '',
+    clientSecret: '',
+    clientId: '',
     apiKey: process.env.GOOGLE_API_KEY || '',
     targetFolderId: DEFAULT_FOLDER_ID,
     userEmail: 'sayan2003mistri@gmail.com',
@@ -1268,10 +1268,40 @@ function loadSession() {
 let sharedSession = loadSession();
 let tokenRefreshPromise = null;
 
+/**
+ * Resolves the active Google OAuth client ID and secret.
+ * Environment configuration (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET) is
+ * always authoritative over legacy values persisted in data/session.json, and a
+ * secret saved for a different client ID is never paired with an env client ID.
+ */
+function getActiveGoogleOAuthClient() {
+  const envClientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+  const envClientSecret = String(process.env.GOOGLE_CLIENT_SECRET || '').trim();
+  const savedClientId = String(sharedSession?.clientId || '').trim();
+  const savedClientSecret = String(sharedSession?.clientSecret || '').trim();
+
+  if (envClientId || envClientSecret) {
+    const sameSavedClient = Boolean(envClientId && savedClientId && savedClientId === envClientId);
+    const canUseSavedId = !isMultiUserMode() && !envClientId && Boolean(savedClientId);
+    const canUseSavedSecret = !isMultiUserMode() && !envClientSecret && (sameSavedClient || (!envClientId && Boolean(savedClientSecret)));
+    return {
+      clientId: envClientId || (canUseSavedId ? savedClientId : ''),
+      clientSecret: envClientSecret || (canUseSavedSecret ? savedClientSecret : ''),
+      source: 'env'
+    };
+  }
+
+  return {
+    clientId: savedClientId,
+    clientSecret: savedClientSecret,
+    source: savedClientId || savedClientSecret ? 'session' : 'none'
+  };
+}
+
 const authMiddleware = createAuthMiddleware({
   accountManager,
-  googleClientId: () => sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
-  googleClientSecret: () => sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET || '',
+  googleClientId: () => getActiveGoogleOAuthClient().clientId,
+  googleClientSecret: () => getActiveGoogleOAuthClient().clientSecret,
   isMultiUserMode,
   adminToken: () => ADMIN_TOKEN
 });
@@ -1294,18 +1324,16 @@ const libraryConnection = createLibraryConnection({
   authMiddleware,
   isMultiUserMode,
   allowApiKey: SHARED_LIBRARY_ALLOW_API_KEY,
-  getOAuthClient: () => ({
-    clientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
-    clientSecret: sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET || ''
-  })
+  getOAuthClient: () => getActiveGoogleOAuthClient()
 });
 
 function getLibrarySourceStatus() {
   if (!isMultiUserMode()) {
-    const available = Boolean(sharedSession.accessToken || sharedSession.apiKey || (sharedSession.refreshToken && sharedSession.clientId && sharedSession.clientSecret));
+    const oauthClient = getActiveGoogleOAuthClient();
+    const available = Boolean(sharedSession.accessToken || sharedSession.apiKey || (sharedSession.refreshToken && oauthClient.clientId && oauthClient.clientSecret));
     return {
       available,
-      canRefresh: Boolean(sharedSession.refreshToken && sharedSession.clientId && sharedSession.clientSecret),
+      canRefresh: Boolean(sharedSession.refreshToken && oauthClient.clientId && oauthClient.clientSecret),
       kind: sharedSession.refreshToken ? 'owner-refresh-token' : (sharedSession.apiKey ? 'api-key' : 'none'),
       state: available ? 'ready' : 'not_configured',
       hasStoredToken: Boolean(sharedSession.refreshToken),
@@ -1656,8 +1684,7 @@ async function refreshAccessTokenWithGoogle() {
   if (tokenRefreshPromise) return tokenRefreshPromise;
 
   const refreshToken = sharedSession.refreshToken || process.env.GOOGLE_REFRESH_TOKEN;
-  const clientSecret = sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET;
-  const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID;
+  const { clientId, clientSecret } = getActiveGoogleOAuthClient();
 
   if (!refreshToken || !clientSecret || !clientId) {
     return null;
@@ -1990,8 +2017,8 @@ app.get('/api/network', requireHostAdmin, (req, res) => {
         sharedSession.accessToken ||
         sharedSession.apiKey ||
         ((sharedSession.refreshToken || process.env.GOOGLE_REFRESH_TOKEN) &&
-          (sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET) &&
-          (sharedSession.clientId || process.env.GOOGLE_CLIENT_ID))
+          getActiveGoogleOAuthClient().clientSecret &&
+          getActiveGoogleOAuthClient().clientId)
       ),
       targetFolderId: isMultiUserMode() ? getSharedLibraryFolderId() : sharedSession.targetFolderId,
       sessionUser: isMultiUserMode() ? (req.account?.email || null) : (sharedSession.userEmail || null),
@@ -2391,9 +2418,69 @@ function getGoogleRedirectUri(req) {
 }
 
 // 2.5. OAuth 2.0 Backend Authorization Code Flow
+function hasDriveReadScope(scopeValue) {
+  if (typeof scopeValue !== 'string' || !scopeValue.trim()) return true;
+  const scopes = scopeValue.trim().split(/\s+/);
+  return scopes.some((s) =>
+    s === 'https://www.googleapis.com/auth/drive.readonly' ||
+    s === 'https://www.googleapis.com/auth/drive'
+  );
+}
+
+function classifyOAuthTokenExchangeError(err) {
+  const status = err?.response?.status || null;
+  const rawError = err?.response?.data?.error;
+  const googleError = typeof rawError === 'string'
+    ? rawError
+    : (rawError && typeof rawError === 'object' ? String(rawError.status || rawError.code || '') : '');
+  const normalized = googleError.toLowerCase();
+  const description = String(
+    err?.response?.data?.error_description ||
+    (rawError && typeof rawError === 'object' ? rawError.message : '') ||
+    ''
+  ).toLowerCase();
+
+  if (
+    normalized === 'invalid_client' ||
+    normalized === 'unauthorized_client' ||
+    normalized === 'deleted_client' ||
+    normalized === 'disabled_client' ||
+    description.includes('oauth client was not found') ||
+    description.includes('oauth client was deleted')
+  ) {
+    return {
+      code: 'OAUTH_CLIENT_CONFIGURATION_ERROR',
+      message: 'Google rejected the server’s OAuth client configuration. Ask the owner to verify GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.'
+    };
+  }
+  if (normalized === 'redirect_uri_mismatch' || description.includes('redirect_uri_mismatch')) {
+    return {
+      code: 'OAUTH_REDIRECT_URI_MISMATCH',
+      message: 'Google rejected the OAuth redirect URL. Verify the authorized redirect URI matches this site.'
+    };
+  }
+  if (normalized === 'invalid_grant') {
+    return {
+      code: 'OAUTH_CODE_EXPIRED',
+      message: 'The Google sign-in authorization expired or was already used. Please try signing in again.'
+    };
+  }
+  if (!err?.response || status === 429 || status >= 500) {
+    return {
+      code: 'OAUTH_UPSTREAM_UNAVAILABLE',
+      message: 'Google’s sign-in service could not be reached right now. Please try again shortly.'
+    };
+  }
+  return {
+    code: 'TOKEN_EXCHANGE_FAILED',
+    message: 'Google sign-in failed during token exchange. Please try again.'
+  };
+}
+
 app.get('/api/auth/config', (req, res) => {
   const owner = getOwnerAccountForLibrary();
   const library = getLibrarySourceStatus();
+  const { clientId, clientSecret } = getActiveGoogleOAuthClient();
   res.setHeader('Cache-Control', 'no-store');
   res.json({
     app: 'errorrTube',
@@ -2408,8 +2495,8 @@ app.get('/api/auth/config', (req, res) => {
     libraryHasStoredToken: Boolean(library.hasStoredToken),
     libraryAction: library.action,
     libraryMessage: library.memberMessage,
-    googleClientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
-    googleOAuthConfigured: Boolean((sharedSession.clientId || process.env.GOOGLE_CLIENT_ID) && (sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET)),
+    googleClientId: clientId,
+    googleOAuthConfigured: Boolean(clientId && clientSecret),
     oauthRedirectConfigured: Boolean(getGoogleRedirectUri(req)),
     publicOrigin: PUBLIC_ORIGIN || null
   });
@@ -2421,8 +2508,7 @@ app.get('/api/auth/google', authStartLimiter, (req, res, next) => {
   }
   next();
 }, (req, res) => {
-  const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '';
-  const clientSecret = sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET || '';
+  const { clientId, clientSecret } = getActiveGoogleOAuthClient();
   const isJson = req.query.format === 'json';
   const clientType = req.query.client === 'android' ? 'android' : 'web';
   const appNonce = typeof req.query.app_nonce === 'string' ? req.query.app_nonce.trim().slice(0, 128) : '';
@@ -2543,10 +2629,11 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
     const errParam = encodeURIComponent(message || 'Google sign-in failed');
     const codeParam = encodeURIComponent(code);
     const nonceQuery = oauthState?.appNonce ? `&app_nonce=${encodeURIComponent(oauthState.appNonce)}` : '';
+    const purposeQuery = oauthState?.purpose === 'library' ? '&purpose=library' : '';
     if (isAndroidFlow) {
       return res.redirect(`errorrtube://auth/callback?error=${errParam}&code=${codeParam}${nonceQuery}`);
     }
-    return res.status(302).redirect(`/?auth=error&code=${codeParam}&message=${errParam}`);
+    return res.status(302).redirect(`/?auth=error&code=${codeParam}${purposeQuery}&message=${errParam}`);
   };
 
   // Google cancellation and consent errors include the original state. Route
@@ -2554,15 +2641,20 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
   if (authError) {
     if (hasState) oauthStates.delete(state);
     console.warn(`[OAuth 2.0] Authorization denied: ${authError} - ${error_description || ''}`);
-    const message = authError === 'access_denied'
+    const isCancelled = authError === 'access_denied';
+    const message = isCancelled
       ? 'Sign-in was cancelled'
       : (error_description || authError);
-    return redirectAuthError(message);
+    return redirectAuthError(message, isCancelled ? 'OAUTH_CANCELLED' : 'OAUTH_ERROR');
   }
 
   if (!hasState) {
     console.warn('[OAuth 2.0] CSRF State validation failed: missing or unrecognized state.');
-    return res.status(400).json({ error: 'CSRF validation failed: invalid state parameter' });
+    const accept = String(req.headers.accept || '').toLowerCase();
+    if (accept.includes('application/json') && !accept.includes('text/html')) {
+      return res.status(400).json({ code: 'OAUTH_STATE_INVALID', error: 'CSRF validation failed: invalid state parameter' });
+    }
+    return redirectAuthError('Sign-in state expired or was invalid. Please try signing in again.', 'OAUTH_STATE_INVALID');
   }
 
   oauthStates.delete(state);
@@ -2572,15 +2664,14 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
     return redirectAuthError('OAuth redirect URI changed during authorization. Start sign-in again from the registered host.');
   }
   if (stateAge > 10 * 60 * 1000) {
-    return redirectAuthError('OAuth state has expired. Please initiate login again.');
+    return redirectAuthError('OAuth state has expired. Please initiate login again.', 'OAUTH_STATE_INVALID');
   }
 
   if (!code) {
     return redirectAuthError('Missing authorization code in callback');
   }
 
-  const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '';
-  const clientSecret = sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET;
+  const { clientId, clientSecret } = getActiveGoogleOAuthClient();
   const redirectUri = callbackUri;
 
   try {
@@ -2639,7 +2730,32 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
       // may store or replace the shared Drive refresh token. A later ordinary
       // owner login, or a member login, must preserve the existing credential.
       const libraryGrant = Boolean(oauthState.libraryGrant);
-      const refreshTokenForAccount = libraryGrant ? (tokenData.refresh_token || null) : null;
+      const grantedDriveScope = hasDriveReadScope(tokenData.scope);
+
+      if (oauthState.purpose === 'library' && !grantedDriveScope) {
+        logWarn('[OAuth 2.0] Owner library reconnect did not grant Google Drive scope.');
+        return redirectAuthError(
+          'Google Drive read-only access was not granted. Approve the Google Drive permission when reconnecting.',
+          'DRIVE_PERMISSION_REQUIRED'
+        );
+      }
+
+      const existingOwner = getOwnerAccountForLibrary();
+      if (oauthState.purpose === 'library' && existingOwner) {
+        const matchesOwner = Boolean(
+          (existingOwner.googleSub && existingOwner.googleSub === userSub) ||
+          (existingOwner.email && normalizeAccountEmail(existingOwner.email) === userEmail)
+        );
+        if (!matchesOwner) {
+          logWarn(`[OAuth 2.0] Library reconnect attempted with non-owner Google account (${userEmail}).`);
+          return redirectAuthError(
+            'Sign in with the configured library owner Google account to reconnect Google Drive.',
+            'OWNER_ACCOUNT_MISMATCH'
+          );
+        }
+      }
+
+      const refreshTokenForAccount = (libraryGrant && grantedDriveScope) ? (tokenData.refresh_token || null) : null;
       let account;
       try {
         const registration = accountManager.registerAccount({
@@ -2686,7 +2802,7 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
       // A new owner library grant was stored by registerAccount inside its
       // lock. Clear any previous invalid_grant state so the refreshed token is
       // used immediately. A normal login with no new grant changes nothing.
-      if (account.role === 'owner' && libraryGrant && tokenData.refresh_token) {
+      if (account.role === 'owner' && libraryGrant && grantedDriveScope && tokenData.refresh_token) {
         libraryConnection.recordCredentialUpdated();
       }
 
@@ -2696,7 +2812,7 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
       // requests fail until it expired. Clearing the cache on a normal login
       // forces the next library request to renew a Drive-scoped token from the
       // preserved refresh token.
-      if (account.role === 'owner' && libraryGrant && tokenData.access_token) {
+      if (account.role === 'owner' && libraryGrant && grantedDriveScope && tokenData.access_token) {
         authMiddleware.setCachedAccessToken(account.id, tokenData.access_token, (tokenData.expires_in || 3600) * 1000);
       } else if (account.role === 'owner') {
         authMiddleware.clearCachedAccessToken(account.id);
@@ -2728,8 +2844,17 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
       }
 
       setSessionCookie(req, res, sessionRecord.rawToken);
+      if (oauthState.purpose === 'library' && account.role === 'owner' && !tokenData.refresh_token) {
+        const verifiedToken = await getLibraryAccessToken();
+        if (!verifiedToken) {
+          return redirectAuthError(
+            'Google did not return an offline Drive refresh token. Revoke prior app access in your Google Account permissions or try Reconnect owner Google Drive again.',
+            'DRIVE_REFRESH_TOKEN_MISSING'
+          );
+        }
+      }
       logInfo(`[OAuth 2.0] Multi-account sign-in success: ${account.email}`);
-      return res.redirect('/?auth=success');
+      return res.redirect(oauthState.purpose === 'library' ? '/?auth=success&purpose=library' : '/?auth=success');
     }
 
     // SINGLE-USER LEGACY HANDLER
@@ -2756,8 +2881,9 @@ app.get('/api/auth/google/callback', authCallbackLimiter, async (req, res) => {
     console.log(`[OAuth 2.0] Authorization complete for user: ${userEmail || 'authenticated user'}`);
     res.redirect('/?auth=success');
   } catch (exchangeErr) {
-    logError('[OAuth 2.0] Token exchange error:', exchangeErr.stack || exchangeErr.message);
-    return redirectAuthError(exchangeErr.message || 'Google sign-in failed during token exchange.', 'TOKEN_EXCHANGE_FAILED');
+    const classified = classifyOAuthTokenExchangeError(exchangeErr);
+    logWarn(`[OAuth 2.0] Token exchange failed: code=${classified.code} status=${exchangeErr?.response?.status || 'NETWORK_ERR'}`);
+    return redirectAuthError(classified.message, classified.code);
   }
 });
 
@@ -3170,16 +3296,36 @@ app.post('/api/auth/refresh', (req, res, next) => {
 // Revoking the shared Google Drive grant clears the owner's credentials, so it
 // stays owner/admin-only in multi-user mode.
 app.post('/api/auth/revoke', requireSharedLibraryAdmin, async (req, res) => {
-  const tokenToRevoke = sharedSession.refreshToken || sharedSession.accessToken;
-  if (tokenToRevoke) {
+  let tokenToRevoke = sharedSession.refreshToken || sharedSession.accessToken;
+  const owner = isMultiUserMode() ? getOwnerAccountForLibrary() : null;
+  if (owner) {
+    const inspected = accountManager.getDecryptedRefreshTokenDetailed(owner.id);
+    if (inspected?.token) {
+      tokenToRevoke = inspected.token;
+    } else {
+      const cached = authMiddleware.getCachedAccessToken(owner.id);
+      if (cached?.accessToken) tokenToRevoke = cached.accessToken;
+    }
+  }
+
+  const shouldRevokeUpstream = !process.env.GOOGLE_OAUTH_TOKEN_URL || Boolean(process.env.GOOGLE_OAUTH_REVOKE_URL);
+  const revokeEndpoint = process.env.GOOGLE_OAUTH_REVOKE_URL || 'https://oauth2.googleapis.com/revoke';
+  if (tokenToRevoke && shouldRevokeUpstream) {
     try {
-      await axios.post(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(tokenToRevoke)}`, null, {
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+      await axios.post(`${revokeEndpoint}?token=${encodeURIComponent(tokenToRevoke)}`, null, {
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        timeout: 5000
       });
       console.log('[OAuth 2.0] Token successfully revoked with Google');
     } catch (revokeErr) {
       console.warn('[OAuth 2.0] Upstream token revoke warning:', revokeErr.response?.data?.error || revokeErr.message);
     }
+  }
+
+  if (owner) {
+    accountManager.updateAccount(owner.id, { refreshToken: null });
+    authMiddleware.clearCachedAccessToken(owner.id);
+    libraryConnection.recordCredentialUpdated();
   }
 
   sharedSession.accessToken = '';
@@ -3243,7 +3389,7 @@ app.get('/api/session', async (req, res) => {
           tokenTimestamp: req.session.createdAt
         } : {}),
         updatedAt: req.account.updatedAt,
-        googleClientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
+        googleClientId: getActiveGoogleOAuthClient().clientId,
         watchHistory: userHistory
       });
     }
@@ -3278,14 +3424,14 @@ app.get('/api/session', async (req, res) => {
       accountId: null,
       deviceId: null,
       sessionId: null,
-      googleClientId: sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '',
+      googleClientId: getActiveGoogleOAuthClient().clientId,
       watchHistory: {}
     });
   }
 
+  const activeOAuth = getActiveGoogleOAuthClient();
   const authState = isAuthorizedDeviceOrLocal(req);
   if (!authState.authorized) {
-    const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '';
     return res.json({
       isAuthenticated: false,
       isMultiUser: false,
@@ -3302,15 +3448,15 @@ app.get('/api/session', async (req, res) => {
       userPicture: '',
       tokenTimestamp: null,
       updatedAt: sharedSession.updatedAt,
-      googleClientId: clientId,
+      googleClientId: activeOAuth.clientId,
       watchHistory: {}
     });
   }
 
   let activeToken = (sharedSession.accessToken && !expiredTokens.has(sharedSession.accessToken)) ? sharedSession.accessToken : '';
   const refreshToken = sharedSession.refreshToken || process.env.GOOGLE_REFRESH_TOKEN || '';
-  const clientSecret = sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET || '';
-  const clientId = sharedSession.clientId || process.env.GOOGLE_CLIENT_ID || '';
+  const clientSecret = activeOAuth.clientSecret;
+  const clientId = activeOAuth.clientId;
   const tokenAge = sharedSession.tokenTimestamp
     ? Date.now() - parseInt(sharedSession.tokenTimestamp, 10)
     : Infinity;
@@ -3443,11 +3589,12 @@ app.post('/api/session', (req, res, next) => {
   saveSession();
   console.log('Synced Google Drive session to disk. Mobile Wi-Fi ready:', sharedSession.userEmail || (sharedSession.apiKey ? 'Public API Key' : 'Active session'));
 
+  const activeOAuth = getActiveGoogleOAuthClient();
   res.json({
     success: true,
     message: 'Session synced with local server',
     watchHistory: syncedWatchHistory,
-    canRefreshOAuth: Boolean((sharedSession.clientId || process.env.GOOGLE_CLIENT_ID) && (sharedSession.clientSecret || process.env.GOOGLE_CLIENT_SECRET))
+    canRefreshOAuth: Boolean(activeOAuth.clientId && activeOAuth.clientSecret)
   });
 });
 
@@ -3876,6 +4023,7 @@ app.delete('/api/session', requireSharedLibraryAdmin, (req, res) => {
   sharedSession = {
     accessToken: '',
     refreshToken: '',
+    clientId: '',
     clientSecret: '',
     apiKey: process.env.GOOGLE_API_KEY || '',
     targetFolderId: DEFAULT_FOLDER_ID,
@@ -3956,6 +4104,7 @@ app.get('/api/drive/files', async (req, res) => {
         code: 'LIBRARY_SOURCE_UNAVAILABLE',
         error: 'Shared library source unavailable',
         sessionExpired: false,
+        libraryAvailable: Boolean(guidance.status?.available),
         message: guidance.message,
         libraryState: guidance.state,
         libraryAction: guidance.action,
@@ -4043,7 +4192,10 @@ app.get('/api/drive/files', async (req, res) => {
     const MAX_PAGES = isSinglePage ? 1 : 10;
     let useToken = Boolean(token);
 
-    try {
+    const fetchDriveFilesPages = async (authToken, allowApiKey = true) => {
+      const collected = [];
+      let nextToken = incomingPageToken;
+      let count = 0;
       do {
         const requestParams = {
           q,
@@ -4053,11 +4205,11 @@ app.get('/api/drive/files', async (req, res) => {
           supportsAllDrives: true,
           includeItemsFromAllDrives: true
         };
-        if (pageToken) requestParams.pageToken = pageToken;
-        if (apiKey) requestParams.key = apiKey;
+        if (nextToken) requestParams.pageToken = nextToken;
+        if (allowApiKey && apiKey) requestParams.key = apiKey;
 
         const requestHeaders = {};
-        if (useToken && token) requestHeaders.Authorization = `Bearer ${token}`;
+        if (authToken) requestHeaders.Authorization = `Bearer ${authToken}`;
 
         const driveRes = await axios.get(`${GOOGLE_DRIVE_API_BASE}/files`, {
           headers: requestHeaders,
@@ -4065,16 +4217,39 @@ app.get('/api/drive/files', async (req, res) => {
         });
 
         const pageFiles = driveRes.data.files || [];
-        allItems = allItems.concat(pageFiles);
-        pageToken = driveRes.data.nextPageToken || null;
-        pageCount++;
-      } while (pageToken && pageCount < MAX_PAGES);
+        collected.push(...pageFiles);
+        nextToken = driveRes.data.nextPageToken || null;
+        count++;
+      } while (nextToken && count < MAX_PAGES);
+      return { items: collected, nextToken, count };
+    };
+
+    try {
+      const result = await fetchDriveFilesPages(useToken && token ? token : null, true);
+      allItems = result.items;
+      pageToken = result.nextToken;
+      pageCount = result.count;
     } catch (reqErr) {
       const isAuthErr = reqErr.response?.status === 401 ||
         String(reqErr.response?.data?.error?.message || '').toLowerCase().includes('invalid authentication credentials') ||
         String(reqErr.response?.data?.error?.message || '').toLowerCase().includes('invalid_grant');
 
-      if (isAuthErr && useToken && apiKey) {
+      if (isAuthErr && useToken && isMultiUserMode()) {
+        if (rawToken) expiredTokens.add(rawToken);
+        if (token) expiredTokens.add(token);
+        invalidateLibraryToken();
+        const refreshedToken = await getLibraryAccessToken();
+        if (refreshedToken && refreshedToken !== token) {
+          token = refreshedToken;
+          rawToken = refreshedToken;
+          const retryResult = await fetchDriveFilesPages(refreshedToken, true);
+          allItems = retryResult.items;
+          pageToken = retryResult.nextToken;
+          pageCount = retryResult.count;
+        } else {
+          throw reqErr;
+        }
+      } else if (isAuthErr && useToken && apiKey && !isMultiUserMode()) {
         console.log('Google Drive files request failed with OAuth token (401), automatically retrying with Public API Key...');
         if (rawToken) expiredTokens.add(rawToken);
         if (token) expiredTokens.add(token);
@@ -4083,31 +4258,10 @@ app.get('/api/drive/files', async (req, res) => {
           saveSession();
         }
         useToken = false;
-        allItems = [];
-        pageToken = incomingPageToken;
-        pageCount = 0;
-
-        do {
-          const retryParams = {
-            q,
-            fields: 'nextPageToken, files(id, name, mimeType, size, createdTime, modifiedTime, thumbnailLink, videoMediaMetadata, iconLink, webViewLink, capabilities(canDownload), permissions(role, type))',
-            orderBy: 'folder, modifiedTime desc',
-            pageSize: isSinglePage ? requestedPageSize : 1000,
-            supportsAllDrives: true,
-            includeItemsFromAllDrives: true,
-            key: apiKey
-          };
-          if (pageToken) retryParams.pageToken = pageToken;
-
-          const retryRes = await axios.get(`${GOOGLE_DRIVE_API_BASE}/files`, {
-            params: retryParams
-          });
-
-          const pageFiles = retryRes.data.files || [];
-          allItems = allItems.concat(pageFiles);
-          pageToken = retryRes.data.nextPageToken || null;
-          pageCount++;
-        } while (pageToken && pageCount < MAX_PAGES);
+        const retryResult = await fetchDriveFilesPages(null, true);
+        allItems = retryResult.items;
+        pageToken = retryResult.nextToken;
+        pageCount = retryResult.count;
       } else {
         throw reqErr;
       }
@@ -4335,6 +4489,8 @@ app.get('/api/drive/files', async (req, res) => {
         // library connection; a transient failure remains temporary.
         invalidateLibraryToken();
         await getLibraryAccessToken();
+      } else {
+        await captureDriveErrorDetails(err);
       }
       const guidance = getLibraryGuidance(req);
       const driveRejectedToken = isExpired && guidance.state === 'ready';
@@ -4344,15 +4500,27 @@ app.get('/api/drive/files', async (req, res) => {
           ? 'Google Drive rejected the current access token. The server will renew it and retry automatically. No reconnection is needed unless this repeats.'
           : 'The shared library is temporarily unavailable. Please try again shortly.')
         : guidance.message;
-      return res.status(isExpired ? 503 : status).json({
-        code: isExpired ? 'LIBRARY_SOURCE_UNAVAILABLE' : 'DRIVE_LIST_FAILED',
-        error: isExpired ? 'Shared library source unavailable' : 'Failed to retrieve files from Google Drive',
+      if (isExpired) {
+        return res.status(503).json({
+          code: 'LIBRARY_SOURCE_UNAVAILABLE',
+          error: 'Shared library source unavailable',
+          sessionExpired: false,
+          libraryAvailable: false,
+          libraryState: state,
+          libraryAction: guidance.action,
+          libraryOwnerActionRequired: guidance.ownerActionRequired,
+          message
+        });
+      }
+      const mapped = mapDriveError(err, 'drive_files_list');
+      return res.status(mapped.status).json({
+        ...mapped.body,
+        code: mapped.body.code || 'DRIVE_LIST_FAILED',
         sessionExpired: false,
-        libraryAvailable: isExpired ? false : guidance.status.available,
-        libraryState: state,
+        libraryAvailable: Boolean(guidance.status.available),
+        libraryState: guidance.state,
         libraryAction: guidance.action,
-        libraryOwnerActionRequired: guidance.ownerActionRequired,
-        message: isExpired ? message : userMsg
+        libraryOwnerActionRequired: guidance.ownerActionRequired
       });
     }
 
@@ -4793,6 +4961,7 @@ app.get('/api/drive/folders', async (req, res) => {
       code: isMultiUserMode() ? 'LIBRARY_SOURCE_UNAVAILABLE' : 'UNAUTHORIZED',
       error: isMultiUserMode() ? 'Shared library source unavailable' : 'Not authenticated with Google Drive',
       ...(guidance ? {
+        libraryAvailable: Boolean(guidance.status?.available),
         message: guidance.message,
         libraryState: guidance.state,
         libraryAction: guidance.action,
@@ -4847,15 +5016,33 @@ app.get('/api/drive/folders', async (req, res) => {
     try {
       allFolders = await listAllFolders(requestHeaders, apiKey);
     } catch (driveErr) {
-      if (driveErr.response?.status !== 401 || !apiKey) throw driveErr;
+      const isAuthErr = driveErr.response?.status === 401 ||
+        String(driveErr.response?.data?.error?.message || '').toLowerCase().includes('invalid authentication credentials') ||
+        String(driveErr.response?.data?.error?.message || '').toLowerCase().includes('invalid_grant');
 
-      if (rawToken) expiredTokens.add(rawToken);
-      if (token) expiredTokens.add(token);
-      if (sharedSession.accessToken) {
-        sharedSession.accessToken = '';
-        saveSession();
+      if (isAuthErr && token && isMultiUserMode()) {
+        if (rawToken) expiredTokens.add(rawToken);
+        expiredTokens.add(token);
+        invalidateLibraryToken();
+        const refreshedToken = await getLibraryAccessToken();
+        if (refreshedToken && refreshedToken !== token) {
+          token = refreshedToken;
+          rawToken = refreshedToken;
+          allFolders = await listAllFolders({ Authorization: `Bearer ${refreshedToken}` }, apiKey);
+        } else {
+          throw driveErr;
+        }
+      } else if (!isMultiUserMode() && driveErr.response?.status === 401 && apiKey) {
+        if (rawToken) expiredTokens.add(rawToken);
+        if (token) expiredTokens.add(token);
+        if (sharedSession.accessToken) {
+          sharedSession.accessToken = '';
+          saveSession();
+        }
+        allFolders = await listAllFolders({}, apiKey);
+      } else {
+        throw driveErr;
       }
-      allFolders = await listAllFolders({}, apiKey);
     }
 
     for (const folder of allFolders) {
@@ -4871,6 +5058,38 @@ app.get('/api/drive/folders', async (req, res) => {
     }
     res.json({ folders: formattedFolders });
   } catch (err) {
+    if (isMultiUserMode()) {
+      const status = err.response?.status || 500;
+      const rawMsg = String(err.response?.data?.error?.message || err.message || '').toLowerCase();
+      const isExpired = status === 401 || rawMsg.includes('invalid authentication credentials') || rawMsg.includes('invalid_grant');
+      if (isExpired) {
+        if (rawToken) expiredTokens.add(rawToken);
+        if (token) expiredTokens.add(token);
+        invalidateLibraryToken();
+        await getLibraryAccessToken();
+        const guidance = getLibraryGuidance(req);
+        const driveRejectedToken = guidance.state === 'ready';
+        const state = driveRejectedToken ? 'temporary_unavailable' : guidance.state;
+        const message = driveRejectedToken
+          ? (req.account?.role === 'owner'
+            ? 'Google Drive rejected the current access token. The server will renew it and retry automatically. No reconnection is needed unless this repeats.'
+            : 'The shared library is temporarily unavailable. Please try again shortly.')
+          : guidance.message;
+        return res.status(503).json({
+          code: 'LIBRARY_SOURCE_UNAVAILABLE',
+          error: 'Shared library source unavailable',
+          sessionExpired: false,
+          libraryAvailable: false,
+          libraryState: state,
+          libraryAction: guidance.action,
+          libraryOwnerActionRequired: guidance.ownerActionRequired,
+          message
+        });
+      }
+      await captureDriveErrorDetails(err);
+      const mapped = mapDriveError(err, 'drive_folders_list');
+      return res.status(mapped.status).json(mapped.body);
+    }
     const status = err.response?.status || 500;
     res.status(status).json({
       error: 'Failed to retrieve folders from Google Drive',
@@ -6211,8 +6430,10 @@ function buildAudioFilters({ boost, audioDelay, keepInputStart = false }) {
   if (audioDelay !== 0) {
     const delayMs = Math.round(audioDelay * 1000);
     if (delayMs > 0) {
-      filters.push(`adelay=${delayMs}|${delayMs}`);
-    } else {
+      // `all=1` delays every channel uniformly (mono, stereo, 5.1/7.1) before
+      // downmixing so center dialogue stays aligned with L/R.
+      filters.push(`adelay=${delayMs}:all=1`);
+    } else if (delayMs < 0) {
       filters.push(`atrim=start=${Math.abs(audioDelay)}`);
       filters.push('asetpts=PTS-STARTPTS');
     }
@@ -6866,7 +7087,8 @@ app.head('/api/stream/:fileId', async (req, res) => {
   // capacity), not probe the original Drive source and return a misleading 206.
   const requestsConversion = req.query.convert === 'true' ||
     req.query.audioTrack !== undefined ||
-    req.query.transcodeVideo === 'true';
+    req.query.transcodeVideo === 'true' ||
+    getRequestedQualityHeight(req) > 0;
   if (requestsConversion) {
     return handleConvertedHead(req, res, fileId, 'convert');
   }
@@ -7775,11 +7997,20 @@ function validateProductionConfiguration() {
     return { problems, warnings };
   }
 
-  if (!(process.env.GOOGLE_CLIENT_ID || sharedSession.clientId)) {
+  const activeOAuth = getActiveGoogleOAuthClient();
+  if (!activeOAuth.clientId) {
     problems.push('GOOGLE_CLIENT_ID is required for multi-user Google sign-in.');
   }
-  if (!(process.env.GOOGLE_CLIENT_SECRET || sharedSession.clientSecret)) {
+  if (!activeOAuth.clientSecret) {
     problems.push('GOOGLE_CLIENT_SECRET is required for multi-user Google sign-in.');
+  }
+  const envClientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+  const savedClientId = String(sharedSession?.clientId || '').trim();
+  if (envClientId && savedClientId && envClientId !== savedClientId) {
+    warnings.push('server/data/session.json contains an older Google OAuth clientId; ignoring it in favor of GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET from environment configuration.');
+  }
+  if (envClientId && !String(process.env.GOOGLE_CLIENT_SECRET || '').trim() && String(sharedSession?.clientSecret || '').trim()) {
+    warnings.push('GOOGLE_CLIENT_ID is set in the environment without GOOGLE_CLIENT_SECRET; ignoring any legacy saved clientSecret in session.json so mismatched credentials cannot be paired.');
   }
 
   const configuredRedirect = (process.env.GOOGLE_REDIRECT_URI || '').trim();
@@ -7934,8 +8165,10 @@ module.exports = {
   getLocalIp,
   __test: {
     buildVideoEncoderArgs,
+    buildAudioFilters,
     buildProgressiveArgs,
     buildHlsSegmentArgs,
+    buildHlsManifest,
     levelForDimensions,
     getRequestedOutputBitrateKbps,
     getRequestedQualityHeight,
@@ -7949,6 +8182,8 @@ module.exports = {
     streamMediaWithUpstreamRecovery,
     recordUpstreamFailureForFile,
     getRecentUpstreamFailureForFile,
-    resolvePlaybackFailureFromUpstream
+    resolvePlaybackFailureFromUpstream,
+    getActiveGoogleOAuthClient,
+    classifyOAuthTokenExchangeError
   }
 };

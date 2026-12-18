@@ -277,5 +277,117 @@ check('progressive session preemption keys isolate sessions, players, warmups, a
   assert.ok(keyLegacy && keyLegacy.endsWith('|file1|*'), 'cookie-authenticated requests without pid still deduplicate per session+file');
 });
 
+check('buildAudioFilters encodes positive, negative, and zero audioDelay across all channels', () => {
+  const { buildAudioFilters } = __test;
+
+  const positive = buildAudioFilters({ boost: 1, audioDelay: 0.35, keepInputStart: false });
+  assert.strictEqual(positive[0], 'adelay=350:all=1');
+  assert.ok(positive.includes('aresample=async=1000:first_pts=0'));
+
+  const negative = buildAudioFilters({ boost: 1, audioDelay: -0.25, keepInputStart: false });
+  assert.strictEqual(negative[0], 'atrim=start=0.25');
+  assert.strictEqual(negative[1], 'asetpts=PTS-STARTPTS');
+  assert.ok(negative.includes('aresample=async=1000:first_pts=0'));
+
+  const zero = buildAudioFilters({ boost: 1, audioDelay: 0, keepInputStart: false });
+  assert.deepStrictEqual(zero, ['aresample=async=1000:first_pts=0']);
+
+  const streamCopySeek = buildAudioFilters({ boost: 2, audioDelay: 0.1, keepInputStart: true });
+  assert.deepStrictEqual(streamCopySeek, ['adelay=100:all=1', 'aresample=async=1000', 'volume=2']);
+});
+
+check('buildProgressiveArgs preserves audioTrack, audioDelay, and seek A/V sync mode', () => {
+  const { buildProgressiveArgs } = __test;
+
+  const seekCopyArgs = buildProgressiveArgs({
+    fileId: 'file-audio',
+    token: 'tok',
+    accountId: 'acc1',
+    audioTrack: 2,
+    ss: 120,
+    boost: 1,
+    audioDelay: 0.4,
+    shouldTranscodeVideo: false,
+    isHevc: false,
+    encoder: 'libx264'
+  });
+  const mapAudioIdx = seekCopyArgs.indexOf('0:a:2?');
+  assert.ok(mapAudioIdx > 0 && seekCopyArgs[mapAudioIdx - 1] === '-map');
+  assert.ok(seekCopyArgs.includes('-noaccurate_seek'), 'stream-copied seek keeps pre-keyframe alignment');
+  const afCopyIdx = seekCopyArgs.indexOf('-af');
+  assert.ok(afCopyIdx >= 0 && seekCopyArgs[afCopyIdx + 1].includes('adelay=400:all=1'));
+  assert.ok(!seekCopyArgs[afCopyIdx + 1].includes('first_pts=0'), 'stream-copy seek keeps input audio PTS start');
+
+  const seekTranscodeArgs = buildProgressiveArgs({
+    fileId: 'file-audio',
+    token: 'tok',
+    accountId: 'acc1',
+    audioTrack: 1,
+    ss: 120,
+    boost: 1,
+    audioDelay: -0.2,
+    shouldTranscodeVideo: true,
+    isHevc: false,
+    encoder: 'libx264',
+    width: 1920,
+    height: 1080
+  });
+  assert.ok(seekTranscodeArgs.includes('0:a:1?'));
+  assert.ok(!seekTranscodeArgs.includes('-noaccurate_seek'), 'transcoded seek uses accurate frame trimming');
+  const afTranscodeIdx = seekTranscodeArgs.indexOf('-af');
+  assert.ok(afTranscodeIdx >= 0 && seekTranscodeArgs[afTranscodeIdx + 1].includes('atrim=start=0.2,asetpts=PTS-STARTPTS,aresample=async=1000:first_pts=0'));
+});
+
+check('buildHlsManifest and buildHlsSegmentArgs propagate audioTrack and audioDelay without dropping delay', () => {
+  const { buildHlsManifest, buildHlsSegmentArgs } = __test;
+
+  const manifestPositive = buildHlsManifest({
+    duration: 25,
+    ss: 10,
+    audioTrack: 3,
+    transcodeVideo: true,
+    boost: 1,
+    audioDelay: -0.5,
+    isWarmup: false,
+    qualityHeight: 720
+  });
+  assert.ok(manifestPositive.includes('audioTrack=3'));
+  assert.ok(manifestPositive.includes('audioDelay=-0.5'));
+  assert.ok(manifestPositive.includes('quality=720'));
+
+  const manifestZero = buildHlsManifest({
+    duration: 25,
+    ss: 0,
+    audioTrack: 0,
+    transcodeVideo: false,
+    boost: 1,
+    audioDelay: 0,
+    isWarmup: true
+  });
+  assert.ok(manifestZero.includes('audioTrack=0'));
+  assert.ok(!manifestZero.includes('audioDelay='));
+  assert.ok(manifestZero.includes('isWarmup=true'));
+
+  const segArgs = buildHlsSegmentArgs({
+    fileId: 'file-hls',
+    token: 'tok',
+    accountId: 'acc1',
+    audioTrack: 2,
+    start: 10,
+    duration: 4,
+    tsOffset: 10,
+    boost: 1,
+    audioDelay: 0.25,
+    encoder: 'libx264',
+    width: 1280,
+    height: 720
+  });
+  assert.ok(segArgs.includes('0:a:2?'));
+  const offsetIdx = segArgs.indexOf('-output_ts_offset');
+  assert.strictEqual(segArgs[offsetIdx + 1], '10');
+  const segAfIdx = segArgs.indexOf('-af');
+  assert.ok(segAfIdx >= 0 && segAfIdx + 1 < segArgs.length && segArgs[segAfIdx + 1].includes('adelay=250:all=1'));
+});
+
 console.log(`\n${passed} bitrate/encoder checks passed.`);
 process.exit(process.exitCode || 0);

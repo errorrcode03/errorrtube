@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, Play, Calendar, Tag, Folder, Eye, Pencil,
-  AlertTriangle, RefreshCw, Film
+  AlertTriangle, RefreshCw, Film, LogIn
 } from 'lucide-react';
 import { formatDuration, formatDate, getServerUrl } from '../utils/helpers';
 import { formatViewCount } from '../utils/viewCountHelpers';
@@ -37,7 +37,7 @@ function WatchSkeleton() {
   );
 }
 
-export default function WatchPage({ fileId, isOwner = false, onPlay, onBack, onSelectRelated }) {
+export default function WatchPage({ fileId, isOwner = false, onPlay, onBack, onSelectRelated, onSignIn }) {
   const [status, setStatus] = useState('loading');
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
@@ -98,6 +98,7 @@ export default function WatchPage({ fileId, isOwner = false, onPlay, onBack, onS
   if (status === 'loading') return <WatchSkeleton />;
 
   if (status === 'error' || !catalog || !video) {
+    const authRequired = error?.status === 401;
     const unavailable = error?.status === 403 || error?.status === 404;
     return (
       <section data-tv-scope="watch" className="max-w-2xl mx-auto px-4 py-16 sm:py-24 text-center">
@@ -105,17 +106,25 @@ export default function WatchPage({ fileId, isOwner = false, onPlay, onBack, onS
           <AlertTriangle className="w-7 h-7" aria-hidden="true" />
         </div>
         <h1 className="text-xl sm:text-2xl font-bold text-rf-ink">
-          {unavailable ? 'This video is not available' : 'Could not load this video'}
+          {authRequired ? 'Sign in required' : unavailable ? 'This video is not available' : 'Could not load this video'}
         </h1>
         <p className="mt-2 text-sm text-rf-muted leading-relaxed">
-          {unavailable
-            ? 'It may be unlisted, still a draft, removed from the library, or outside your library access.'
-            : (error?.message || 'The catalog could not be reached. Check your connection and try again.')}
+          {authRequired
+            ? 'Your browser session is not signed in. Sign in with Google to load this video and access the shared library.'
+            : unavailable
+              ? 'It may be unlisted, still a draft, removed from the library, or outside your library access.'
+              : (error?.message || 'The catalog could not be reached. Check your connection and try again.')}
         </p>
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-          <button type="button" onClick={load} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-sm font-semibold cursor-pointer">
-            <RefreshCw className="w-4 h-4" aria-hidden="true" /> Retry
-          </button>
+          {authRequired && typeof onSignIn === 'function' ? (
+            <button type="button" onClick={onSignIn} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-sm font-semibold cursor-pointer">
+              <LogIn className="w-4 h-4" aria-hidden="true" /> Sign in with Google
+            </button>
+          ) : (
+            <button type="button" onClick={load} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink text-sm font-semibold cursor-pointer">
+              <RefreshCw className="w-4 h-4" aria-hidden="true" /> Retry
+            </button>
+          )}
           <button type="button" onClick={onBack} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-ink text-sm font-medium cursor-pointer">
             <ArrowLeft className="w-4 h-4" aria-hidden="true" /> Back to library
           </button>

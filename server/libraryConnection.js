@@ -124,9 +124,24 @@ function createLibraryConnection({
 
   function getClientConfig() {
     const client = getOAuthClient() || {};
+    const envClientId = envValue('GOOGLE_CLIENT_ID');
+    const envClientSecret = envValue('GOOGLE_CLIENT_SECRET');
+    const providedId = typeof client.clientId === 'string' ? client.clientId.trim() : '';
+    const providedSecret = typeof client.clientSecret === 'string' ? client.clientSecret.trim() : '';
+
+    // Environment credentials take precedence over legacy saved values, and a
+    // secret from a different saved client ID is never paired with envClientId.
+    if (envClientId || envClientSecret) {
+      const sameClient = Boolean(envClientId && providedId && providedId === envClientId);
+      return {
+        clientId: envClientId || providedId,
+        clientSecret: envClientSecret || (sameClient || !envClientId ? providedSecret : '')
+      };
+    }
+
     return {
-      clientId: client.clientId || envValue('GOOGLE_CLIENT_ID'),
-      clientSecret: client.clientSecret || envValue('GOOGLE_CLIENT_SECRET')
+      clientId: providedId,
+      clientSecret: providedSecret
     };
   }
 
@@ -233,6 +248,16 @@ function createLibraryConnection({
           ownerId,
           state: LIBRARY_STATES.CREDENTIAL_UNREADABLE,
           reason: inspection.reason
+        });
+      }
+      const hasClientConfig = Boolean(client.clientId && client.clientSecret);
+      if (!hasClientConfig) {
+        return buildStatus({
+          kind: 'owner-account-refresh-token',
+          hasStoredToken: true,
+          ownerId,
+          state: LIBRARY_STATES.CONFIGURATION_ERROR,
+          reason: 'missing_client_config'
         });
       }
       return buildStatus({

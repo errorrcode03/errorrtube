@@ -39,6 +39,11 @@ function classifyRefreshFailure(err) {
     ? rawError
     : (rawError && typeof rawError === 'object' ? String(rawError.status || rawError.code || '') : '');
   const normalized = googleError.toLowerCase();
+  const description = String(
+    err?.response?.data?.error_description ||
+    (rawError && typeof rawError === 'object' ? rawError.message : '') ||
+    ''
+  ).toLowerCase();
 
   // A confirmed invalid_grant means Google has revoked or expired the grant.
   // Anything without a response (DNS, timeout, socket reset), a 429, or a 5xx
@@ -46,7 +51,14 @@ function classifyRefreshFailure(err) {
   if (normalized === 'invalid_grant') {
     return { reason: 'invalid_grant', permanent: true, status };
   }
-  if (normalized === 'invalid_client' || normalized === 'unauthorized_client') {
+  if (
+    normalized === 'invalid_client' ||
+    normalized === 'unauthorized_client' ||
+    normalized === 'deleted_client' ||
+    normalized === 'disabled_client' ||
+    description.includes('oauth client was not found') ||
+    description.includes('oauth client was deleted')
+  ) {
     return { reason: 'client_configuration', permanent: true, status };
   }
   if (!err?.response) {

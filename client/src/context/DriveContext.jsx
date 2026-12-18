@@ -1,9 +1,16 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
 import axios from 'axios';
 import { getServerUrl, mergeWatchHistories } from '../utils/helpers';
+import { LIBRARY_SORT_OPTIONS, sortItemsByOrder } from '../utils/librarySort';
 import safeStorage from '../utils/storage';
 import { buildGoogleAuthUrl, getInviteCodeFromSearch, normalizeInviteCode } from '../utils/oauth';
 import { startNativeSignIn } from '../utils/nativeAuth';
+import { clearAudioLanguagePreference, clearSessionMediaInfo } from '../utils/audioPreference';
+import {
+  formatOAuthCallbackError,
+  parseAuthCallbackSearch,
+  shouldLoadAuthenticatedLibrary
+} from '../utils/authStatus';
 
 import {
   subscribeItemWatch,
@@ -73,7 +80,7 @@ export function useVideoViewCount(fileId) {
 const DEFAULT_TARGET_FOLDER_ID = import.meta.env?.VITE_DEFAULT_FOLDER_ID || '1LaLvx8sKAm22UoN8olnXTRECa_GFR40Z';
 const DEFAULT_GOOGLE_CLIENT_ID = import.meta.env?.VITE_GOOGLE_CLIENT_ID || '';
 const DEFAULT_API_KEY = import.meta.env?.VITE_GOOGLE_API_KEY || '';
-const ACCOUNT_PREFERENCE_SORTS = ['date-desc', 'date-asc', 'name-asc', 'name-desc'];
+const ACCOUNT_PREFERENCE_SORTS = LIBRARY_SORT_OPTIONS;
 
 function getAccountPreferencesStorageKey(accountId) {
   return `errorrtube_preferences_${accountId}`;
@@ -145,6 +152,12 @@ export function DriveProvider({ children }) {
   const [inviteCode, setInviteCodeState] = useState(initialInviteCode);
   const [authConfig, setAuthConfig] = useState(null);
   const [authExpired, setAuthExpired] = useState(false);
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const [sessionError, setSessionError] = useState(null);
+  const [authError, setAuthError] = useState(null);
+  const clearAuthError = useCallback(() => setAuthError(null), []);
+  const userRef = useRef(user);
+  useEffect(() => { userRef.current = user; }, [user]);
   const [libraryAvailable, setLibraryAvailable] = useState(true);
   const [libraryState, setLibraryState] = useState('unknown');
   const [libraryMessage, setLibraryMessage] = useState('');
@@ -173,6 +186,7 @@ export function DriveProvider({ children }) {
   }, [applyLibraryStatus]);
 
   const reconnectLibrary = useCallback(() => {
+    setAuthError(null);
     const url = buildGoogleAuthUrl(getServerUrl(), { purpose: 'library' });
     window.location.assign(url);
   }, []);
@@ -216,10 +230,11 @@ export function DriveProvider({ children }) {
   const [viewCounts, setViewCounts] = useState({});
   const viewCountsRef = useRef({});
 
-  // Sort by filter preference: 'date-desc' (newest upload) | 'date-asc' (oldest upload) | 'name-asc' (A-Z) | 'name-desc' (Z-A)
+  // Sort/filter preference: 'date-desc' | 'date-asc' | 'name-asc' | 'name-desc' |
+  // 'unwatched-asc' (Unwatched, oldest upload first) | 'unwatched-desc' (Unwatched, newest upload first)
   const [sortBy, setSortByState] = useState(() => {
     const val = initialAccountPreferences?.sortBy || safeStorage.getItem('errorrtube_sort', 'date-desc');
-    return ['date-desc', 'date-asc', 'name-asc', 'name-desc'].includes(val) ? val : 'date-desc';
+    return LIBRARY_SORT_OPTIONS.includes(val) ? val : 'date-desc';
   });
 
   const setSortBy = (val) => {
@@ -227,24 +242,11 @@ export function DriveProvider({ children }) {
     setSortByState(val);
   };
 
+  // Pure, shared ordering (see utils/librarySort.js). Unwatched sorts only
+  // reorder here; the unwatched filtering itself happens on the video list in
+  // VideoGrid using the current account's own watch history.
   const sortItems = useCallback((items, sortOrder = sortBy) => {
-    return [...(items || [])].sort((a, b) => {
-      if (sortOrder === 'name-asc') {
-        return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
-      }
-      if (sortOrder === 'name-desc') {
-        return (b.name || '').localeCompare(a.name || '', undefined, { numeric: true, sensitivity: 'base' });
-      }
-      if (sortOrder === 'date-asc') {
-        const timeA = new Date(a.createdTime || a.modifiedTime || 0).getTime();
-        const timeB = new Date(b.createdTime || b.modifiedTime || 0).getTime();
-        return timeA - timeB;
-      }
-      // Default: 'date-desc' (Upload date newest first)
-      const timeA = new Date(a.createdTime || a.modifiedTime || 0).getTime();
-      const timeB = new Date(b.createdTime || b.modifiedTime || 0).getTime();
-      return timeB - timeA;
-    });
+    return sortItemsByOrder(items, sortOrder);
   }, [sortBy]);
 
   const sortedFiles = useMemo(() => sortItems(files, sortBy), [files, sortBy, sortItems]);
@@ -679,6 +681,7 @@ export function DriveProvider({ children }) {
     try {
       const sessionRes = await axios.get(`${getServerUrl()}/api/session`, { withCredentials: true });
       const data = sessionRes.data;
+      setSessionError(null);
 
       if (typeof data.isMultiUser === 'boolean') {
         setIsMultiUser(data.isMultiUser);
@@ -688,8 +691,15 @@ export function DriveProvider({ children }) {
       if (data.isMultiUser) {
         setIsMultiUser(true);
         setUserRole(data.role || '');
+        if (data.googleClientId) {
+          setGoogleClientId(data.googleClientId);
+        }
         if (data.isAuthenticated) {
-          const previousAccountId = user?.id || '';
+          const previousAccountId = userRef.current?.id || '';
+          if (previousAccountId && data.accountId && previousAccountId !== data.accountId) {
+            clearAudioLanguagePreference();
+            clearSessionMediaInfo();
+          }
           const syncedUser = {
             id: data.accountId,
             email: data.userEmail,
@@ -726,11 +736,20 @@ export function DriveProvider({ children }) {
           }
           setIsSessionExpired(false);
           setError(null);
-          return { success: true, user: data.userEmail, isPaired: true };
+          return {
+            success: true,
+            user: data.userEmail,
+            isPaired: true,
+            libraryAvailable: Boolean(data.libraryAvailable),
+            libraryState: data.libraryState || 'unknown',
+            libraryMessage: data.libraryMessage || ''
+          };
         } else {
           // Multi-user sign-out/session revocation must not leave another
           // account's library, history, or favorites visible in this app.
-          const hadAccountScopedIdentity = Boolean(user?.id);
+          clearAudioLanguagePreference();
+          clearSessionMediaInfo();
+          const hadAccountScopedIdentity = Boolean(userRef.current?.id);
           setUser(null);
           setUserRole('');
           setToken('');
@@ -774,7 +793,13 @@ export function DriveProvider({ children }) {
           setPairingState('idle');
           setAuthExpired(false);
           applyLibraryStatus(data);
-          return { success: false, isMultiUser: true };
+          return {
+            success: false,
+            isMultiUser: true,
+            libraryAvailable: Boolean(data.libraryAvailable),
+            libraryState: data.libraryState || 'unknown',
+            libraryMessage: data.libraryMessage || ''
+          };
         }
       }
 
@@ -786,8 +811,9 @@ export function DriveProvider({ children }) {
       if (data.isPaired || data.isLocalhost || data.isAuthenticated || data.hasToken || data.hasOAuth || data.hasApiKey) {
         console.log('Auto-synced session from local server');
         setServerOAuthSession(Boolean(data.hasOAuth));
-        if (data.googleClientId && !googleClientId) {
+        if (data.googleClientId) {
           setGoogleClientId(data.googleClientId);
+          safeStorage.setItem('drivestream_client_id', data.googleClientId);
         }
         // API keys remain host-side and are never returned to remote clients.
         if (data.targetFolderId) {
@@ -819,6 +845,8 @@ export function DriveProvider({ children }) {
       } else {
         setServerOAuthSession(false);
         if (!isLocalhost && !data.isPaired) {
+          clearAudioLanguagePreference();
+          clearSessionMediaInfo();
           setIsPaired(false);
           setPairingState('unpaired');
           setIsSessionExpired(false);
@@ -839,6 +867,10 @@ export function DriveProvider({ children }) {
       }
     } catch (err) {
       console.warn('Could not sync with host server:', err.message);
+      if (isMultiUser || isProductionDomain) {
+        setSessionError('Could not verify your session with the server. Check your connection and try again.');
+        return { success: false, sessionError: true };
+      }
       if (!isLocalhost && !pairingInProgressRef.current && !isMultiUser && !isProductionDomain) {
         const needsPairing = err.response?.status === 401 && err.response?.data?.code === 'DEVICE_PAIRING_REQUIRED';
         if (needsPairing) {
@@ -855,9 +887,11 @@ export function DriveProvider({ children }) {
           message: `Cannot reach PC server at ${getServerUrl()}. Make sure your phone and PC are connected to the same Wi-Fi router or Tailscale VPN.`
         };
       }
+    } finally {
+      setSessionChecked(true);
     }
     return { success: false };
-  }, [googleClientId, isLocalhost, user?.id, applyAccountPreferences, setInviteCode, applyLibraryStatus]);
+  }, [isLocalhost, isMultiUser, isProductionDomain, applyAccountPreferences, setInviteCode, applyLibraryStatus]);
 
   // Automatic one-time QR pair code claim on mobile (legacy single-user only).
   useEffect(() => {
@@ -1104,12 +1138,33 @@ export function DriveProvider({ children }) {
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [isMultiUser, isLocalhost, user, token, refreshTokenSilently]);
 
+  const handleSessionExpired = useCallback(async (hadUser = false) => {
+    setAuthExpired(Boolean(hadUser));
+    setFiles([]);
+    setFolders([]);
+    setNextPageToken(null);
+    setHasMore(false);
+    setError(hadUser ? 'Your session has expired or was revoked. Sign in again to continue.' : null);
+    await syncWithHost(false);
+  }, [syncWithHost]);
+
   // Fetch files and folders with silent auto-recovery & request cancellation
   const loadContent = useCallback(async function fetchContent(bypassAutoRefresh = false) {
     // Abort previous in-flight request to avoid race conditions
     if (inFlightAbortRef.current) {
       try { inFlightAbortRef.current.abort(); } catch {}
     }
+
+    if (!shouldLoadAuthenticatedLibrary({ isMultiUser, sessionChecked, user })) {
+      setFiles([]);
+      setFolders([]);
+      setNextPageToken(null);
+      setHasMore(false);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
     const abortController = new AbortController();
     inFlightAbortRef.current = abortController;
 
@@ -1148,6 +1203,7 @@ export function DriveProvider({ children }) {
       const filesRes = await axios.get(`${serverUrl}/api/drive/files`, {
         headers,
         params,
+        withCredentials: true,
         signal: abortController.signal
       });
 
@@ -1213,21 +1269,16 @@ export function DriveProvider({ children }) {
       const isExpired = (err.response?.status === 401 && !isPairingRequired) || err.response?.data?.sessionExpired;
 
       if (isMultiUser && isAuthRequired) {
-        const hadSignedInUser = Boolean(user?.id);
-        setAuthExpired(hadSignedInUser);
-        setFiles([]);
-        setFolders([]);
-        setError(hadSignedInUser ? 'Your session has expired or was revoked. Sign in again to continue.' : null);
-        await syncWithHost(false);
+        await handleSessionExpired(Boolean(userRef.current?.id));
         return;
       }
 
-      if (isMultiUser && responseCode === 'LIBRARY_SOURCE_UNAVAILABLE') {
+      if (isMultiUser && (responseCode === 'LIBRARY_SOURCE_UNAVAILABLE' || err.response?.data?.libraryState)) {
         setFiles([]);
         setFolders([]);
         setNextPageToken(null);
         setHasMore(false);
-        setLibraryAvailable(false);
+        setLibraryAvailable(Boolean(err.response?.data?.libraryAvailable));
         if (err.response?.data?.libraryState) setLibraryState(err.response.data.libraryState);
         if (err.response?.data?.libraryMessage || err.response?.data?.message) {
           setLibraryMessage(err.response.data.libraryMessage || err.response.data.message);
@@ -1292,11 +1343,12 @@ export function DriveProvider({ children }) {
         setLoading(false);
       }
     }
-  }, [token, apiKey, currentFolder?.id, targetFolderId, debouncedSearchQuery, isLocalhost, isPaired, isMultiUser, user, refreshTokenSilently, syncWithHost]);
+  }, [token, apiKey, currentFolder?.id, targetFolderId, debouncedSearchQuery, isLocalhost, isPaired, isMultiUser, sessionChecked, user, refreshTokenSilently, syncWithHost, handleSessionExpired]);
 
   // Incremental loading for large libraries
   const loadMoreContent = useCallback(async () => {
     if (loadingMore || !nextPageToken || loading) return;
+    if (!shouldLoadAuthenticatedLibrary({ isMultiUser, sessionChecked, user })) return;
 
     setLoadingMore(true);
     const serverUrl = getServerUrl();
@@ -1315,7 +1367,8 @@ export function DriveProvider({ children }) {
     try {
       const res = await axios.get(`${serverUrl}/api/drive/files`, {
         headers,
-        params
+        params,
+        withCredentials: true
       });
 
       const newFiles = res.data?.files || [];
@@ -1337,11 +1390,20 @@ export function DriveProvider({ children }) {
       setHasMore(Boolean(res.data?.hasMore));
     } catch (err) {
       console.warn('Failed to load more Google Drive content:', err.message);
+      const responseCode = err.response?.data?.code;
+      if (isMultiUser && err.response?.status === 401 && responseCode !== 'DEVICE_PAIRING_REQUIRED') {
+        await handleSessionExpired(Boolean(userRef.current?.id));
+        return;
+      }
+      if (isMultiUser && (responseCode === 'LIBRARY_SOURCE_UNAVAILABLE' || err.response?.data?.libraryState)) {
+        applyLibraryStatus(err.response.data);
+        setError(err.response?.data?.message || 'The shared library is temporarily unavailable.');
+      }
       showToast('Could not load additional items: ' + (err.response?.data?.message || err.message), 'error');
     } finally {
       setLoadingMore(false);
     }
-  }, [loadingMore, nextPageToken, loading, currentFolder?.id, targetFolderId, token, isLocalhost, isMultiUser, debouncedSearchQuery, apiKey, showToast]);
+  }, [loadingMore, nextPageToken, loading, currentFolder?.id, targetFolderId, token, isLocalhost, isMultiUser, sessionChecked, user, debouncedSearchQuery, apiKey, showToast, handleSessionExpired, applyLibraryStatus]);
 
   useEffect(() => {
     loadContent();
@@ -1384,54 +1446,51 @@ export function DriveProvider({ children }) {
 
   // Handle the return from Google's server-side authorization-code flow.
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const authResult = params.get('auth');
-    if (!authResult) return;
+    const parsed = parseAuthCallbackSearch(window.location.search);
+    if (!parsed.hasAuth) return;
 
-    const authMessage = params.get('message');
-    const authCode = params.get('code');
-    params.delete('auth');
-    params.delete('message');
-    params.delete('code');
-    const cleanSearch = params.toString() ? `?${params.toString()}` : '';
-    window.history.replaceState({}, document.title, `${window.location.pathname}${cleanSearch}${window.location.hash}`);
+    window.history.replaceState({}, document.title, `${window.location.pathname}${parsed.cleanSearch}${window.location.hash}`);
 
-    if (authResult === 'success') {
+    if (parsed.authResult === 'success') {
       setToken('');
       safeStorage.removeItem('drivestream_token');
       safeStorage.removeItem('drivestream_token_time');
       setInviteCode('');
+      setAuthError(null);
       syncWithHost(false).then((result) => {
         if (result.success) {
           setServerOAuthSession(true);
           setIsSessionExpired(false);
           setAuthExpired(false);
           setError(null);
-          showToast('Signed in. Loading the shared library…', 'success');
-          loadContent();
+          if (parsed.authPurpose === 'library') {
+            if (result.libraryAvailable) {
+              showToast('Owner Google Drive library reconnected.', 'success');
+            } else {
+              const libraryErr = result.libraryMessage || 'Google account verified, but the shared Google Drive connection is still unavailable.';
+              setAuthError(libraryErr);
+              showToast(libraryErr, 'error');
+            }
+          } else {
+            showToast(result.libraryAvailable ? 'Signed in. Loading the shared library…' : 'Signed in to errorrTube.', result.libraryAvailable ? 'success' : 'info');
+          }
         } else {
-          showToast('Google sign-in completed, but your errorrTube session could not be loaded. Try again.', 'error');
+          const msg = result.sessionError
+            ? 'Google sign-in completed, but verifying your server session failed. Check your connection and retry.'
+            : 'Google sign-in completed, but your browser did not receive an active session cookie. Verify HTTPS/cookie settings and try again.';
+          setAuthError(msg);
+          showToast(msg, 'error');
         }
       });
     } else {
-      const friendly = authCode === 'INVITE_EXPIRED'
-        ? 'This invitation expired. Ask the owner for a new invite link.'
-        : authCode === 'INVITE_EXHAUSTED'
-          ? 'This invitation has already been used. Ask the owner for a new invite link.'
-          : authCode === 'INVITE_EMAIL_MISMATCH'
-            ? 'This invitation is restricted to a different Google account.'
-            : authCode === 'INVITE_INVALID_OR_REVOKED'
-              ? 'This invitation is invalid or was revoked. Ask the owner for a new invite link.'
-              : authCode === 'OWNER_BOOTSTRAP_REQUIRED'
-                ? 'The server owner has not completed first-time setup yet.'
-                : authCode === 'ACCOUNT_DISABLED'
-                  ? 'This errorrTube account has been disabled by the owner.'
-                  : null;
-      const message = friendly || authMessage || 'Google sign-in failed. Please try again.';
-      setError(message);
+      const message = formatOAuthCallbackError(parsed.authCode, parsed.authMessage, {
+        isSignedIn: Boolean(userRef.current),
+        authPurpose: parsed.authPurpose
+      });
+      setAuthError(message);
       showToast(message, 'error');
     }
-  }, [loadContent, setInviteCode, showToast, syncWithHost]);
+  }, [setInviteCode, showToast, syncWithHost]);
 
   // Google OAuth Login Handler
   const handleGoogleLogin = async (inviteOverride = '') => {
@@ -1449,14 +1508,31 @@ export function DriveProvider({ children }) {
     // Multi-user mode always uses the server-side authorization-code flow with
     // a Google-hosted consent screen. No Google token is handled by this page.
     if (isMultiUser) {
+      setAuthError(null);
       setError(null);
       try {
-        await axios.get(`${getServerUrl()}/api/auth/config`, { withCredentials: true, timeout: 6000 });
+        const configRes = await axios.get(`${getServerUrl()}/api/auth/config`, { withCredentials: true, timeout: 6000 });
+        if (configRes.data && typeof configRes.data === 'object') {
+          setAuthConfig(configRes.data);
+          applyLibraryStatus(configRes.data);
+          if (configRes.data.googleOAuthConfigured === false) {
+            const msg = 'Google sign-in is not configured on this server (missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET).';
+            setAuthError(msg);
+            showToast(msg, 'error');
+            return;
+          }
+          if (configRes.data.oauthRedirectConfigured === false) {
+            const msg = 'Server Google OAuth redirect URI configuration does not match the active origin.';
+            setAuthError(msg);
+            showToast(msg, 'error');
+            return;
+          }
+        }
       } catch (err) {
         const message = err.response?.status >= 500
           ? 'The errorrTube server cannot start Google sign-in right now. Try again shortly.'
           : 'Could not reach the errorrTube server. Check your connection and try again.';
-        setError(message);
+        setAuthError(message);
         showToast(message, 'error');
         return;
       }
@@ -1576,6 +1652,8 @@ export function DriveProvider({ children }) {
 
   // Unpair device from host PC
   const unpairDevice = async () => {
+    clearAudioLanguagePreference();
+    clearSessionMediaInfo();
     try {
       await axios.post(`${getServerUrl()}/api/pair/unpair`, {}, { withCredentials: true });
     } catch (e) {
@@ -1589,6 +1667,8 @@ export function DriveProvider({ children }) {
 
   // Disconnect Google Account (clears OAuth session while preserving Public API Key mode)
   const disconnectGoogleAccount = async () => {
+    clearAudioLanguagePreference();
+    clearSessionMediaInfo();
     if (isMultiUser) {
       return logout();
     }
@@ -1618,6 +1698,8 @@ export function DriveProvider({ children }) {
 
   // Logout (clears session and cookie)
   const logout = async () => {
+    clearAudioLanguagePreference();
+    clearSessionMediaInfo();
     if (isMultiUser && user?.id && preferencesReadyAccountRef.current === user.id && preferencesDirtyRef.current) {
       if (preferenceSaveTimerRef.current) {
         clearTimeout(preferenceSaveTimerRef.current);
@@ -1662,6 +1744,8 @@ export function DriveProvider({ children }) {
     setFolderStack([{ id: DEFAULT_TARGET_FOLDER_ID, name: 'Shared Video Folder' }]);
     setIsSessionExpired(false);
     setAuthExpired(false);
+    setSessionError(null);
+    setAuthError(null);
     setError(null);
     setIsHistoryOpen(false);
     setRecentHistory([]);
@@ -2088,6 +2172,11 @@ export function DriveProvider({ children }) {
     setInviteCode,
     authConfig,
     authExpired,
+    sessionChecked,
+    sessionError,
+    authError,
+    clearAuthError,
+    handleSessionExpired,
     libraryAvailable,
     libraryState,
     libraryMessage,
@@ -2160,6 +2249,7 @@ export function DriveProvider({ children }) {
     googleClientId, updateClientId, handleGoogleLogin, refreshTokenSilently, setManualAccessToken, syncWithHost, isLocalhost,
     deviceToken, isPaired, pairingState, unpairDevice, logout, disconnectGoogleAccount, isMultiUser, userRole,
     activeSessions, deviceSummary, fetchDevices, fetchAccountSessions, revokeDevice, revokeOtherDevices, inviteCode, authConfig, authExpired,
+    sessionChecked, sessionError, authError, clearAuthError, handleSessionExpired,
     libraryAvailable, libraryState, libraryMessage, libraryOwnerActionRequired, libraryAction,
     reconnectLibrary, refreshLibraryStatus,
     invites, fetchInvites, createInvite, revokeInvite, accounts, fetchAccounts, setAccountStatus,

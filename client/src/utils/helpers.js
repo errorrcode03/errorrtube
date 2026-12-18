@@ -1,5 +1,11 @@
+import { normalizeAudioDelay } from './audioDelay.js';
+import { isDirectTrackId } from './audioLanguage.js';
+
 // Dynamic server URL based on current host (supports both localhost on PC and LAN IP on mobile)
 export function getServerUrl() {
+  // Optional chain: outside Vite (plain node --test runs) import.meta.env is
+  // undefined, and the dev-origin shortcut is irrelevant there anyway.
+  if (import.meta.env?.DEV) return window.location.origin;
   if (typeof window !== 'undefined' && window.location) {
     // Production (including HTTPS tunnel hosts) serves the app and API from
     // the same origin. Keep Vite's separate dev-server routing for local dev.
@@ -223,11 +229,16 @@ export function buildStreamUrl(videoObj, options = {}) {
     track = 'direct',
     ss = 0,
     boostVal = 1,
+    // Audio/video offset in SECONDS; positive delays the audio, negative
+    // advances it. Normalized here so every caller (quality change, track
+    // switch, recovery retry, handoff) serializes the same value once.
     delayVal = 0,
     transcodeVid = false,
     isWarmup = false,
     playerId = ''
   } = options;
+  const audioDelay = normalizeAudioDelay(delayVal);
+  const requestedTrack = typeof track === 'string' ? track.trim() : track;
 
   const q = [];
   if (videoObj.name) q.push(`name=${encodeURIComponent(videoObj.name)}`);
@@ -242,10 +253,15 @@ export function buildStreamUrl(videoObj, options = {}) {
     q.push(`dur=${Math.round(rawDur * 100) / 100}`);
   }
 
-  const needsConversion = !(track === 'direct' && !transcodeVid && boostVal <= 1 && delayVal === 0);
+  // A direct passthrough is only possible for the original audio with no
+  // offset; anything else needs the converter.
+  const needsConversion = requestedTrack !== 'direct' || transcodeVid || boostVal > 1 || audioDelay !== 0;
   if (needsConversion) {
     q.push('convert=true');
-    q.push(`audioTrack=${track === 'direct' ? '0' : track}`);
+    // The server maps this id with `-map 0:a:<n>`; a missing or malformed
+    // track id must never turn into audioTrack=NaN, which silently plays track
+    // 0 (the original language) after a language switch.
+    q.push(`audioTrack=${requestedTrack === 'direct' ? '0' : (Number.isInteger(Number(requestedTrack)) && Number(requestedTrack) >= 0 ? String(Number(requestedTrack)) : '0')}`);
     if (transcodeVid) {
       q.push('transcodeVideo=true');
     }
@@ -255,8 +271,8 @@ export function buildStreamUrl(videoObj, options = {}) {
     if (boostVal > 1) {
       q.push(`boost=${boostVal}`);
     }
-    if (delayVal !== 0) {
-      q.push(`audioDelay=${delayVal}`);
+    if (audioDelay !== 0) {
+      q.push(`audioDelay=${audioDelay}`);
     }
     // An explicit quality tier (manual Quality selection) becomes the output
     // ceiling and must reach HLS manifests and segment requests as well; Auto
@@ -287,6 +303,11 @@ export function buildStreamUrl(videoObj, options = {}) {
  * Computes the single consistent initial playback plan used by both initial
  * render and mount effects so the player never starts one request and aborts it
  * immediately with a duplicate load.
+ *
+ * `options.preferredTrackId` is the audio track chosen from the session's
+ * preferred language (or the file's original track). A numeric track id is a
+ * converted stream, which is only possible when the source is convertible;
+ * otherwise the plan stays on the direct passthrough.
  */
 export function resolveInitialStreamPlan(targetVideo, historyMap, playerId = '', options = {}) {
   const rawMetaDur = targetVideo?.videoMediaMetadata?.durationMillis
@@ -301,19 +322,42 @@ export function resolveInitialStreamPlan(targetVideo, historyMap, playerId = '',
   // forces the converted path until the user returns to Auto.
   const qualityHeight = Number(options.qualityHeight) > 0 ? Math.round(Number(options.qualityHeight)) : 0;
   const wantsQuality = qualityHeight > 0;
-  const directPossible = canDirectStream(targetVideo) && !wantsQuality;
   const transcodeNeeded = needsVideoTranscode(targetVideo) || wantsQuality;
-  const initialTrack = directPossible ? 'direct' : '0';
+  const directPossible = canDirectStream(targetVideo) && !wantsQuality && !transcodeNeeded;
+  const audioDelay = normalizeAudioDelay(options.audioDelay);
+  const preferredTrack = options.preferredTrackId;
+  const hasPreferredTrack = preferredTrack != null && !isDirectTrackId(preferredTrack);
+
+  // Direct passthrough plays the file's original first track. Keep it when
+  // that track already satisfies the session preference and no conversion
+  // (container, codec, quality tier, or A/V delay) is required; otherwise
+  // request the converted stream for the resolved track index.
+  let initialTrack;
+  if (hasPreferredTrack) {
+    if (options.preferredIsOriginalTrack && directPossible && audioDelay === 0) {
+      initialTrack = 'direct';
+    } else {
+      initialTrack = String(preferredTrack);
+    }
+  } else {
+    initialTrack = (directPossible && audioDelay === 0) ? 'direct' : '0';
+  }
+
+  const converted = initialTrack !== 'direct' || !directPossible || transcodeNeeded || audioDelay !== 0;
+  const isWarmup = Boolean(options.isWarmup);
   const url = buildStreamUrl(targetVideo, {
     track: initialTrack,
-    ss: !directPossible ? initialResumeTime : 0,
+    ss: converted ? initialResumeTime : 0,
     boostVal: 1,
-    delayVal: 0,
+    // Direct playback cannot carry an offset and the server only applies it to
+    // a converted stream, so only that path serializes it.
+    delayVal: converted ? audioDelay : 0,
     transcodeVid: transcodeNeeded,
+    isWarmup,
     playerId,
     maxBitrateKbps: options.qualityKbps || null,
     qualityHeight
   });
-  return { metaDur, initialResumeTime, directPossible, transcodeNeeded, initialTrack, url, qualityHeight };
+  return { metaDur, initialResumeTime, directPossible, transcodeNeeded, initialTrack, converted, url, qualityHeight, audioDelay };
 }
 

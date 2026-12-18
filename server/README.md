@@ -50,8 +50,10 @@ Set `OPENAI_API_KEY` (server-side only) to enable background 1920x1080 WebP thum
 
 Create a **Web application** OAuth client in Google Cloud Console:
 
-- Authorized JavaScript origin: `https://errorrtube.in`
-- Authorized redirect URI: `https://errorrtube.in/api/auth/google/callback`
+- Exact authorized JavaScript origin: `https://errorrtube.in`
+- Exact authorized redirect URI: `https://errorrtube.in/api/auth/google/callback`
+- User sign-in (`openid email profile`, app session cookie) and the owner’s shared Google Drive connection (`Library Source` / `GOOGLE_REFRESH_TOKEN`) are separate flows.
+- `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `server/.env` always take precedence over older OAuth values saved in `DATA_DIR/session.json`. If you restore or replace an OAuth client, update both matching env vars and restart the server; if Google rejects the old grant, reconnect owner Google Drive in **Settings → Library Source**.
 
 **Publishing Status:**
 - If the OAuth consent screen is in **Testing**, Google restricts sign-ins exclusively to emails listed in **Test users** on the Google Cloud Console.

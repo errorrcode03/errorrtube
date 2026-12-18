@@ -25,6 +25,24 @@ import {
   STALLED_ERROR_CODE
 } from '../tv/stallRecovery';
 import { getServerUrl, formatDuration, canDirectStream, needsVideoTranscode, buildStreamUrl, buildVideoThumbnailUrl, resolveInitialStreamPlan } from '../utils/helpers';
+import { createSourceSwitchCoordinator } from '../utils/sourceSwitch';
+import { normalizeAudioDelay, stepAudioDelay, describeAudioDelay, MAX_AUDIO_DELAY_SECONDS, AUDIO_DELAY_STEP_SECONDS } from '../utils/audioDelay';
+import {
+  buildAudioTrackList,
+  describeActiveAudioBadge,
+  describeAudioTrackLanguage,
+  describeLanguageForLog,
+  planPreferenceApplication,
+  resolvePreferredAudioTrack,
+  resolveTrackId
+} from '../utils/audioLanguage';
+import {
+  clearAudioLanguagePreference,
+  getAudioLanguagePreference,
+  getSessionMediaInfo,
+  setAudioLanguagePreference,
+  setSessionMediaInfo
+} from '../utils/audioPreference';
 import { formatViewCount, formatExactViewCount, isViewQualified } from '../utils/viewCountHelpers';
 import {
   DOUBLE_TAP_WINDOW_MS,
@@ -66,6 +84,30 @@ import {
   Settings2
 } from 'lucide-react';
 
+function buildInitialPlaybackPlan(
+  targetVideo,
+  historyMap,
+  playerId,
+  qualityLabel,
+  preference,
+  cachedMediaInfo = null,
+  audioDelay = 0
+) {
+  const effectiveMediaInfo = cachedMediaInfo || targetVideo?.mediaInfo || null;
+  const tracks = Array.isArray(effectiveMediaInfo?.audioTracks) ? effectiveMediaInfo.audioTracks : null;
+  const preferredPlan = resolvePreferredAudioTrack(tracks, preference);
+  const effectiveVideo = effectiveMediaInfo ? { ...targetVideo, mediaInfo: effectiveMediaInfo } : targetVideo;
+  const qualityLevel = qualityLevelForLabel(qualityLabel);
+  const plan = resolveInitialStreamPlan(effectiveVideo, historyMap, playerId, {
+    qualityHeight: qualityLevel?.maxHeight || 0,
+    qualityKbps: qualityLevel?.maxBitrateKbps || null,
+    preferredTrackId: preferredPlan.matched ? preferredPlan.trackId : null,
+    preferredIsOriginalTrack: Boolean(preferredPlan.matched && preferredPlan.isOriginalTrack),
+    audioDelay
+  });
+  return { plan, preferredPlan, effectiveMediaInfo, tracks };
+}
+
 export default function VideoPlayer({ video, onClose }) {
   const {
     clearExpiredToken,
@@ -79,6 +121,7 @@ export default function VideoPlayer({ video, onClose }) {
     isPlayerMinimized,
     setIsPlayerMinimized,
     isMultiUser,
+    user,
     recordView,
     viewCounts
   } = useDrive();
@@ -138,15 +181,54 @@ export default function VideoPlayer({ video, onClose }) {
     ? effectiveFiles[currentIndex + 1]
     : (effectiveFiles && effectiveFiles.length > 1 && currentIndex === effectiveFiles.length - 1 ? effectiveFiles[0] : null);
 
+  // Delivery quality (Auto by default). The tier becomes the request's output
+  // ceiling for converted streams, so it changes delivered bytes, not a label.
+  const [selectedQuality, setSelectedQuality] = useState(() => resolveInitialQuality(undefined, user?.id));
+  const selectedQualityRef = useRef(selectedQuality);
+  useEffect(() => { selectedQualityRef.current = selectedQuality; }, [selectedQuality]);
+  const qualityTargetKbps = qualityLevelForLabel(selectedQuality)?.maxBitrateKbps || null;
+
+  // The viewer's preferred audio language for this app/website session. It is
+  // kept in module memory only (see utils/audioPreference.js), so it follows
+  // every handoff – manual next, autoplay, playlist/folder navigation – and is
+  // gone when the tab/WebView session ends.
+  const [preferredAudioLanguage, setPreferredAudioLanguage] = useState(() => getAudioLanguagePreference());
+  const preferredAudioLanguageRef = useRef(preferredAudioLanguage);
+  preferredAudioLanguageRef.current = preferredAudioLanguage;
+
+  const mediaInfoCacheRef = useRef(new Map());
+  const mediaInfoRequestsRef = useRef(new Map());
+  const initialSetupRef = useRef(null);
+  if (!initialSetupRef.current) {
+    const cachedInfo = getSessionMediaInfo(video.id) || video.mediaInfo || null;
+    if (cachedInfo?.videoCodec && cachedInfo.videoCodec !== 'unknown') {
+      mediaInfoCacheRef.current.set(video.id, cachedInfo);
+    }
+    initialSetupRef.current = buildInitialPlaybackPlan(
+      video,
+      watchHistory,
+      playbackSessionIdRef.current,
+      selectedQuality,
+      preferredAudioLanguage,
+      cachedInfo,
+      0
+    );
+  }
+
   const [isPlaying, setIsPlaying] = useState(false);
   // Playback position lives in a ref + throttled clock instead of React state.
   // `timeupdate` fires ~4x/second; routing it through state re-rendered every
   // button, menu and video element in the player. Only the small components that
   // display the position subscribe to the clock now.
-  const resumeTimeRef = useRef(
-    watchHistory?.[video.id]?.currentTime > 5 ? watchHistory[video.id].currentTime : 0
-  );
+  const resumeTimeRef = useRef(initialSetupRef.current.plan.initialResumeTime);
   const currentTimeRef = useRef(resumeTimeRef.current);
+  const pendingInitialResumeRef = useRef(
+    !initialSetupRef.current.plan.converted && initialSetupRef.current.plan.initialResumeTime > 0
+      ? initialSetupRef.current.plan.initialResumeTime
+      : 0
+  );
+  const convertedLoadPendingRef = useRef(initialSetupRef.current.plan.converted);
+  const isFirstVideoMountRef = useRef(true);
   const playbackClockRef = useRef(null);
   if (!playbackClockRef.current) {
     playbackClockRef.current = createPlaybackClock({ intervalMs: 100 });
@@ -154,10 +236,7 @@ export default function VideoPlayer({ video, onClose }) {
   const playbackClock = playbackClockRef.current;
   const getCurrentTime = useCallback(() => currentTimeRef.current, []);
   const transcodeCapacityRef = useRef(null);
-  const [duration, setDuration] = useState(() => {
-    const rawDur = video.videoMediaMetadata?.durationMillis ? parseInt(video.videoMediaMetadata.durationMillis, 10) / 1000 : 0;
-    return Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
-  });
+  const [duration, setDuration] = useState(() => initialSetupRef.current.plan.metaDur);
   const isSeekingRef = useRef(false);
   const diagnosticsRef = useRef(null);
   if (!diagnosticsRef.current) {
@@ -203,7 +282,9 @@ export default function VideoPlayer({ video, onClose }) {
   const [capacityRetryCountdown, setCapacityRetryCountdown] = useState(null);
   const capacityAutoRetryRef = useRef(0);
   const [rippleSide, setRippleSide] = useState(null);
-  const hasAutoResumedRef = useRef(false);
+  const hasAutoResumedRef = useRef(
+    Boolean(initialSetupRef.current.plan.converted && initialSetupRef.current.plan.initialResumeTime > 0)
+  );
   const bufferingTimerRef = useRef(null);
   const stallRecoveryTimerRef = useRef(null);
   // One bounded stall episode at a time. Internal recovery seeks must not
@@ -245,23 +326,56 @@ export default function VideoPlayer({ video, onClose }) {
   const [subtitleTracks, setSubtitleTracks] = useState([]);
   const [subtitleOffset, setSubtitleOffset] = useState(0);
   const [subtitleSize, setSubtitleSize] = useState('medium');
-  const [audioTracks, setAudioTracks] = useState([]);
+  const [audioTracks, setAudioTracks] = useState(() => (
+    initialSetupRef.current.tracks?.length
+      ? buildAudioTrackList(initialSetupRef.current.tracks, { includeDirect: true })
+      : []
+  ));
+  // Audio/video offset in seconds (positive delays audio, negative advances
+  // it). Applied server-side on converted streams only, and carried through
+  // every deliberate source replacement so a track/quality change never loses
+  // or re-applies it.
+  const [audioDelay, setAudioDelay] = useState(0);
+  const audioDelayRef = useRef(audioDelay);
+  audioDelayRef.current = audioDelay;
+  // Bumped when a discovery is answered from cache, so a cached result is
+  // still re-evaluated for the current video and preference.
+  const [audioDiscoveryEpoch, setAudioDiscoveryEpoch] = useState(0);
 
-  // Intelligently default to 'direct' for MP4/WebM to eliminate FFmpeg buffering!
-  const [selectedAudioTrack, setSelectedAudioTrack] = useState(() => {
-    // A saved manual quality needs a converted stream from the first frame.
-    return canDirectStream(video) && resolveInitialQuality() === QUALITY_AUTO ? 'direct' : '0';
-  });
+  const invalidateMismatchedWarmup = useCallback(() => {
+    const standbyEl = getStandbyElement();
+    if (standbyEl) {
+      standbyEl.pause();
+      standbyEl.removeAttribute('src');
+      standbyEl.load();
+    }
+    warmupStateRef.current = null;
+    warmupAttemptedForRef.current = null;
+    setWarmupStreamUrl('');
+  }, [getStandbyElement]);
+
+  /**
+   * Remember the audio language the viewer picked for the rest of this
+   * app/website session. Only language identity is stored (never a track
+   * index), so the next video can resolve the same language at its own index.
+   */
+  const rememberAudioLanguage = useCallback((track, trackId, label = null) => {
+    if (!track || trackId === 'direct') return getAudioLanguagePreference();
+    const { trackIndex = null, ...languageIdentity } = describeAudioTrackLanguage(track, 0);
+    const stored = setAudioLanguagePreference(languageIdentity, { videoId: video.id, trackId, trackIndex });
+    preferredAudioLanguageRef.current = stored;
+    setPreferredAudioLanguage(stored);
+    invalidateMismatchedWarmup();
+    console.log(`[Audio] Preferred language for this session: ${label || languageIdentity.display || languageIdentity.code}`);
+    return stored;
+  }, [video.id, invalidateMismatchedWarmup]);
+
+  const [selectedAudioTrack, setSelectedAudioTrack] = useState(() => initialSetupRef.current.plan.initialTrack);
   const activeAudioTrackRef = useRef(selectedAudioTrack);
   const manualAudioSelectionRef = useRef(null);
-  const mediaInfoCacheRef = useRef(new Map());
-  const mediaInfoRequestsRef = useRef(new Map());
-  const [audioSeekOffset, setAudioSeekOffset] = useState(() => {
-    const directPossible = canDirectStream(video) && resolveInitialQuality() === QUALITY_AUTO;
-    const resumeProgress = watchHistory?.[video.id];
-    const initialResumeTime = (resumeProgress && resumeProgress.currentTime > 5) ? resumeProgress.currentTime : 0;
-    return !directPossible ? initialResumeTime : 0;
-  });
+  const [audioSeekOffset, setAudioSeekOffset] = useState(() => (
+    initialSetupRef.current.plan.converted ? initialSetupRef.current.plan.initialResumeTime : 0
+  ));
   const [rotation, setRotation] = useState(0); // 0, 90, 180, 270 degrees
   const [videoFit, setVideoFit] = useState(() => {
     try {
@@ -282,14 +396,8 @@ export default function VideoPlayer({ video, onClose }) {
   const [rotationToast, setRotationToast] = useState(null);
   const rotationToastTimeout = useRef(null);
   const [forceVideoTranscode, setForceVideoTranscode] = useState(false);
-  const [detectedVideoTranscode, setDetectedVideoTranscode] = useState(() => needsVideoTranscode(video));
+  const [detectedVideoTranscode, setDetectedVideoTranscode] = useState(() => initialSetupRef.current.plan.transcodeNeeded);
 
-  // Delivery quality (Auto by default). The tier becomes the request's output
-  // ceiling for converted streams, so it changes delivered bytes, not a label.
-  const [selectedQuality, setSelectedQuality] = useState(() => resolveInitialQuality());
-  const selectedQualityRef = useRef(selectedQuality);
-  useEffect(() => { selectedQualityRef.current = selectedQuality; }, [selectedQuality]);
-  const qualityTargetKbps = qualityLevelForLabel(selectedQuality)?.maxBitrateKbps || null;
   // The compatibility toggle and codec detection are separate from a manual
   // tier: a tier needs an encode too, but must not light up that toggle.
   const isVideoTranscodeActive = forceVideoTranscode || detectedVideoTranscode;
@@ -297,18 +405,25 @@ export default function VideoPlayer({ video, onClose }) {
   // Distinct from the imported `needsVideoTranscode` helper: this is the
   // current playback state, not a property of the video being opened.
   const isVideoConversionRequired = isVideoTranscodeActive || isQualityTranscodeActive;
-  const isStreamConverted = selectedAudioTrack !== 'direct' || isVideoConversionRequired;
+  // The delivered stream mode: 'direct' is a byte-range passthrough of the
+  // file, any numeric id is a converted stream of that audio track or offset.
+  const isStreamConverted = selectedAudioTrack !== 'direct' || isVideoConversionRequired || normalizeAudioDelay(audioDelay) !== 0;
+  const isStreamConvertedRef = useRef(isStreamConverted);
+  isStreamConvertedRef.current = isStreamConverted;
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const qualityMenuRef = useRef(null);
   const qualityMenuOpenRef = useRef(false);
   useEffect(() => { qualityMenuOpenRef.current = showQualityMenu; }, [showQualityMenu]);
-  // Set while a quality switch reloads the source, so the new stream's
-  // loadedmetadata restores the position instead of resuming watch history.
-  const pendingQualitySwitchRef = useRef(null);
+  // Set while a quality/track/boost switch reloads the source, so the new
+  // stream's loadedmetadata restores the position instead of resuming watch
+  // history. The coordinator (see utils/sourceSwitch.js) makes the newest
+  // user selection win: a delayed earlier switch that finishes later cannot
+  // replace the newer source or apply its stale position/play state.
+  const sourceSwitchRef = useRef(createSourceSwitchCoordinator());
   // Height the current stream actually delivers, for "Auto (720p)".
   const [autoQualityHint, setAutoQualityHint] = useState(null);
   // What the server probed for this file (resolution, ceilings, tiers).
-  const [mediaInfoSnapshot, setMediaInfoSnapshot] = useState(null);
+  const [mediaInfoSnapshot, setMediaInfoSnapshot] = useState(() => initialSetupRef.current.effectiveMediaInfo);
   const effectiveMediaInfo = mediaInfoSnapshot || video.mediaInfo || null;
   const qualityMenu = useMemo(() => buildQualityOptions({
     canConvert: isStreamConverted,
@@ -335,8 +450,8 @@ export default function VideoPlayer({ video, onClose }) {
     if (!target) return null;
     const raw = Number(target.currentTime);
     if (!Number.isFinite(raw)) return null;
-    return isStreamConverted ? (audioSeekOffsetRef.current + raw) : raw;
-  }, [isStreamConverted, getActiveElement]);
+    return isStreamConvertedRef.current ? (audioSeekOffsetRef.current + raw) : raw;
+  }, [getActiveElement]);
 
   // A stall recovery only counts as successful once the playhead actually
   // moved. `play`/`playing`/`progress` fire for streams that buffer and die
@@ -684,7 +799,13 @@ export default function VideoPlayer({ video, onClose }) {
     setAutoplayMutedNotice(false);
   }, [volume, getActiveElement]);
 
-  const buildStreamUrlForCurrent = useCallback((track = selectedAudioTrack, ss = audioSeekOffset, boostVal = audioBoost, delayVal = 0, transcodeVid = isVideoConversionRequired) => {
+  const buildStreamUrlForCurrent = useCallback((
+    track = activeAudioTrackRef.current,
+    ss = audioSeekOffsetRef.current,
+    boostVal = audioBoost,
+    delayVal = audioDelayRef.current,
+    transcodeVid = isVideoConversionRequired
+  ) => {
     return buildStreamUrl(video, {
       track,
       ss,
@@ -696,15 +817,145 @@ export default function VideoPlayer({ video, onClose }) {
       maxBitrateKbps: qualityTargetKbps,
       qualityHeight: qualityLevelForLabel(selectedQuality)?.maxHeight || 0
     });
-  }, [video, selectedAudioTrack, audioSeekOffset, audioBoost, isVideoConversionRequired, qualityTargetKbps, selectedQuality]);
+  }, [video, audioBoost, isVideoConversionRequired, qualityTargetKbps, selectedQuality]);
 
-  const [currentStreamUrl, setCurrentStreamUrl] = useState(() => {
-    const initialQuality = qualityLevelForLabel(selectedQuality);
-    return resolveInitialStreamPlan(video, watchHistory, playbackSessionIdRef.current, {
-      qualityHeight: initialQuality?.maxHeight || 0,
-      qualityKbps: initialQuality?.maxBitrateKbps || null
-    }).url;
-  });
+  const [currentStreamUrl, setCurrentStreamUrl] = useState(() => initialSetupRef.current.plan.url);
+
+  /**
+   * Single coordinated source replacement for every deliberate switch
+   * (quality tier, audio track/language, audio boost).
+   *
+   * Contract:
+   * - Captures the video identity, the effective playback position (including
+   *   the converted-stream timeline offset) and the play/pause state BEFORE
+   *   touching anything, then restores all of them once the new source's
+   *   metadata is ready (see handleLoadedMetadata's pending-switch branch).
+   * - Bumps the switch generation and records the pending entry, so the newest
+   *   user selection always wins: an earlier switch that finishes later cannot
+   *   replace this source or apply its stale position/state.
+   * - Rapid successive calls are safe: each call synchronously reassigns
+   *   `activeEl.src`, which aborts the previous media request, and only the
+   *   last pending entry survives for loadedmetadata.
+   * - Avoids a source reload entirely when the setting can be applied in place
+   *   (callers keep using attachAudioBoost for direct-stream boosts).
+   */
+  const performSourceSwitch = useCallback(({
+    kind,
+    track,
+    boostVal,
+    delayVal = 0,
+    transcodeVid,
+    maxBitrateKbps = null,
+    qualityHeight = 0,
+    converted
+  }) => {
+    const activeEl = getActiveElement();
+    // If an earlier switch's source has not loaded yet (its pending entry is
+    // still outstanding), that switch's captured position is the authoritative
+    // one: the element is still playing the pre-switch source, so its raw
+    // position belongs to an outdated timeline. This is what keeps rapid
+    // successive selections from compounding offsets into a wrong position.
+    const outstandingSwitch = sourceSwitchRef.current.pending;
+    let position;
+    let wasPlaying;
+    if (outstandingSwitch) {
+      position = outstandingSwitch.position;
+      // The element reports `paused: true` as soon as its source is replaced
+      // (and the new resource loads), so its live state no longer represents
+      // the viewer's intent. Carry the pre-switch play/pause state forward
+      // from the outstanding entry; otherwise a rapid second selection would
+      // silently convert a playing viewer into a paused one.
+      wasPlaying = outstandingSwitch.shouldPlay;
+    } else if (pendingInitialResumeRef.current > 0) {
+      // Initial direct playback has not applied its resume seek on
+      // loadedmetadata yet; keep the resume target instead of overwriting it
+      // with element.currentTime === 0.
+      position = pendingInitialResumeRef.current;
+      pendingInitialResumeRef.current = 0;
+      hasAutoResumedRef.current = true;
+      wasPlaying = activeEl ? !activeEl.paused : isPlaying;
+    } else if (convertedLoadPendingRef.current) {
+      position = Math.max(0, Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : (audioSeekOffsetRef.current || 0));
+      wasPlaying = activeEl ? !activeEl.paused : isPlaying;
+    } else {
+      const effectivePosition = getEffectivePosition();
+      position = Math.max(0, Number.isFinite(effectivePosition) ? effectivePosition : (getCurrentTime() || 0));
+      wasPlaying = activeEl ? !activeEl.paused : isPlaying;
+    }
+
+    // A deliberate switch is a fresh playback episode, and any in-flight
+    // recovery belongs to the replaced source.
+    cancelStallRecovery({ reason: kind, keepSpinner: true });
+    pendingStreamRecoveryRef.current = null;
+    directStreamRecoveryAttemptsRef.current = 0;
+    directRecoveryBaselineRef.current = null;
+    diagnosticsRef.current?.recordSeekStart();
+
+    const wasConvertedBefore = isStreamConvertedRef.current;
+    sourceSwitchRef.current.begin({ kind, position, shouldPlay: wasPlaying, converted });
+    setAutoQualityHint(null);
+
+    const plan = planQualitySwitch({
+      buildUrl: ({ converted: planConverted, ss, maxBitrateKbps: planKbps, qualityHeight: planHeight }) => buildStreamUrl(video, {
+        track,
+        ss: planConverted ? ss : 0,
+        // The server-side volume filter only exists on the converted path.
+        // A direct passthrough must keep boost=1 (client WebAudio gain handles
+        // it), otherwise buildStreamUrl would silently force a conversion.
+        boostVal: planConverted ? boostVal : 1,
+        delayVal: planConverted ? normalizeAudioDelay(delayVal) : 0,
+        transcodeVid,
+        playerId: playbackSessionIdRef.current,
+        maxBitrateKbps: planKbps,
+        qualityHeight: planHeight || 0
+      }),
+      position,
+      playing: wasPlaying,
+      converted,
+      wasConverted: wasConvertedBefore,
+      targetKbps: maxBitrateKbps,
+      qualityHeight,
+      isHls: currentStreamUrl.includes('/hls.m3u8')
+    });
+    const url = plan.url;
+
+    // Converted requests carry their own start offset; the element then starts
+    // at 0 and the full-video clock adds the offset back. Sync refs immediately
+    // so rapid actions and DOM events see consistent coordinates.
+    isStreamConvertedRef.current = Boolean(converted);
+    audioSeekOffsetRef.current = plan.seekOffset;
+    convertedLoadPendingRef.current = Boolean(converted);
+    setAudioSeekOffset(plan.seekOffset);
+    currentTimeRef.current = position;
+    playbackClock.setExact(position);
+    setCurrentStreamUrl(url);
+
+    if (!activeEl) return;
+    setIsLoading(true);
+    activeEl.src = url;
+    if (!converted) {
+      // Direct passthrough keeps the full timeline, so the position is applied
+      // locally once metadata arrives (handleLoadedMetadata).
+      isSeekingRef.current = true;
+    }
+    activeEl.load();
+    if (plan.shouldPlay) {
+      safePlay(activeEl);
+    } else {
+      activeEl.pause();
+      setIsPlaying(false);
+    }
+  }, [
+    getActiveElement,
+    getEffectivePosition,
+    getCurrentTime,
+    isPlaying,
+    cancelStallRecovery,
+    video,
+    currentStreamUrl,
+    playbackClock,
+    safePlay
+  ]);
 
   // Track stream mode in playback telemetry and mark source load start
   useEffect(() => {
@@ -719,8 +970,10 @@ export default function VideoPlayer({ video, onClose }) {
 
   const fetchMediaInfo = useCallback(async (targetVideo) => {
     if (!targetVideo?.id) return null;
-    if (mediaInfoCacheRef.current.has(targetVideo.id)) {
-      return mediaInfoCacheRef.current.get(targetVideo.id);
+    const localCached = mediaInfoCacheRef.current.get(targetVideo.id) || getSessionMediaInfo(targetVideo.id);
+    if (localCached) {
+      mediaInfoCacheRef.current.set(targetVideo.id, localCached);
+      return localCached;
     }
     const pendingRequest = mediaInfoRequestsRef.current.get(targetVideo.id);
     if (pendingRequest) return pendingRequest;
@@ -734,6 +987,7 @@ export default function VideoPlayer({ video, onClose }) {
         const data = await response.json();
         if (data?.videoCodec && data.videoCodec !== 'unknown') {
           mediaInfoCacheRef.current.set(targetVideo.id, data);
+          setSessionMediaInfo(targetVideo.id, data);
         }
         return data;
       } finally {
@@ -767,37 +1021,76 @@ export default function VideoPlayer({ video, onClose }) {
     setCapacityRetryCountdown(null);
     capacityAutoRetryRef.current = 0;
     setAutoplayMutedNotice(false);
+    // A new video invalidates every pending switch entry and any in-flight
+    // switch bookkeeping from the previous video.
+    sourceSwitchRef.current.invalidate();
+
+    let setup;
+    if (isFirstVideoMountRef.current) {
+      isFirstVideoMountRef.current = false;
+      setup = initialSetupRef.current;
+    } else {
+      // Per-video playback tweaks reset when switching videos in-place while the
+      // session audio-language preference persists.
+      audioDelayRef.current = 0;
+      setAudioDelay(0);
+      setForceVideoTranscode(false);
+      setAudioBoost(1);
+      const cachedInfo = getSessionMediaInfo(video.id) || mediaInfoCacheRef.current.get(video.id) || video.mediaInfo || null;
+      if (cachedInfo?.videoCodec && cachedInfo.videoCodec !== 'unknown') {
+        mediaInfoCacheRef.current.set(video.id, cachedInfo);
+      }
+      setup = buildInitialPlaybackPlan(
+        video,
+        watchHistoryRef.current,
+        playbackSessionIdRef.current,
+        selectedQualityRef.current,
+        preferredAudioLanguageRef.current,
+        cachedInfo,
+        0
+      );
+    }
 
     const {
       metaDur,
       initialResumeTime,
-      directPossible,
       transcodeNeeded,
       initialTrack,
+      converted: initialConverted,
       url: newStreamUrl
-    } = resolveInitialStreamPlan(video, watchHistoryRef.current, playbackSessionIdRef.current, {
-      qualityHeight: qualityLevelForLabel(selectedQualityRef.current)?.maxHeight || 0,
-      qualityKbps: qualityLevelForLabel(selectedQualityRef.current)?.maxBitrateKbps || null
-    });
+    } = setup.plan;
     setDuration(metaDur);
 
     setDetectedVideoTranscode(transcodeNeeded);
-    setAudioTracks([]);
-    setMediaInfoSnapshot(video.mediaInfo || mediaInfoCacheRef.current.get(video.id) || null);
+    setAudioTracks(
+      setup.tracks?.length
+        ? buildAudioTrackList(setup.tracks, { includeDirect: true })
+        : []
+    );
+    setMediaInfoSnapshot(setup.effectiveMediaInfo);
     setAutoQualityHint(null);
     activeAudioTrackRef.current = initialTrack;
+    isStreamConvertedRef.current = initialConverted;
+    convertedLoadPendingRef.current = initialConverted;
+    // A manual choice from the previous video must not suppress the session
+    // language preference on this one.
     manualAudioSelectionRef.current = null;
     setSelectedAudioTrack(initialTrack);
 
     if (initialResumeTime > 0) {
-      hasAutoResumedRef.current = true;
+      hasAutoResumedRef.current = Boolean(initialConverted);
+      pendingInitialResumeRef.current = initialConverted ? 0 : initialResumeTime;
       currentTimeRef.current = initialResumeTime;
       playbackClock.setExact(initialResumeTime);
-      setAudioSeekOffset(!directPossible ? initialResumeTime : 0);
+      const nextOffset = initialConverted ? initialResumeTime : 0;
+      audioSeekOffsetRef.current = nextOffset;
+      setAudioSeekOffset(nextOffset);
     } else {
       hasAutoResumedRef.current = false;
+      pendingInitialResumeRef.current = 0;
       currentTimeRef.current = 0;
       playbackClock.setExact(0);
+      audioSeekOffsetRef.current = 0;
       setAudioSeekOffset(0);
     }
 
@@ -843,14 +1136,79 @@ export default function VideoPlayer({ video, onClose }) {
     fetchMediaInfo(nextVideo).catch(() => {});
   }, [nextVideo, fetchMediaInfo]);
 
-  // Fetch real detected multi-audio tracks from backend
+  // Re-resolve this video's audio language whenever discovery answers for it.
+  // Applies, in order: the viewer's session language (preferred), otherwise the
+  // file's original track for a source that cannot be played directly, which is
+  // the existing converter fallback. A result that arrives after playback has
+  // started, or after the viewer made a choice of their own, never restarts a
+  // stream; see planPreferenceApplication for the safety gates.
+  useEffect(() => {
+    const data = mediaInfoCacheRef.current.get(video.id)
+      || getSessionMediaInfo(video.id)
+      || mediaInfoSnapshot
+      || video.mediaInfo;
+    if (!data || typeof data !== 'object') return;
+
+    const probedTracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
+    if (probedTracks.length > 0) {
+      setAudioTracks(buildAudioTrackList(probedTracks, { includeDirect: true }));
+    }
+
+    const preference = preferredAudioLanguageRef.current;
+
+    // Respect an in-flight switch, an explicit choice on this video, ended
+    // playback, or active recovery.
+    if (sourceSwitchRef.current.pending) return;
+    if (manualAudioSelectionRef.current?.videoId === video.id) return;
+    if (hasEndedTriggeredRef.current || autoPlayCountdown !== null || stallRecoveryTimerRef.current || isStallRecoveryPending(stallRecoveryRef.current)) return;
+
+    const hasReliableProbe = Boolean(data.videoCodec && data.videoCodec !== 'unknown');
+    const canDirect = data.needsVideoTranscode
+      ? false
+      : (hasReliableProbe && typeof data.canDirectStream === 'boolean'
+        ? data.canDirectStream
+        : canDirectStream(video.name));
+
+    const resolution = resolvePreferredAudioTrack(probedTracks, preference);
+    if (probedTracks.length > 0 && preference && resolution.matched && resolution.track) {
+      const decision = planPreferenceApplication({
+        tracks: probedTracks,
+        preference,
+        currentTrackId: activeAudioTrackRef.current,
+        manualSelection: manualAudioSelectionRef.current?.videoId === video.id ? manualAudioSelectionRef.current : null,
+        videoEnded: hasEndedTriggeredRef.current,
+        autoplayPending: autoPlayCountdown !== null,
+        switchPending: Boolean(sourceSwitchRef.current.pending),
+        recovering: Boolean(stallRecoveryTimerRef.current) || isStallRecoveryPending(stallRecoveryRef.current)
+      });
+      if (decision.apply) {
+        console.log(`[Audio] Applying this session's preferred language: ${describeLanguageForLog(probedTracks, decision.targetTrackId)}`);
+        switchAudioTrack(decision.targetTrackId, { reason: 'preference-discovered' });
+        return;
+      }
+      if (decision.reason === 'already-active' || (decision.reason === 'direct-is-preferred' && canDirect)) return;
+    }
+
+    // Existing behavior for a source that cannot be played directly: move off
+    // the byte-range passthrough onto the converter.
+    if (!canDirect && activeAudioTrackRef.current === 'direct') {
+      switchAudioTrack(resolution.trackId || '0', { reason: 'conversion-required' });
+    }
+  }, [video.id, video.name, audioDiscoveryEpoch, mediaInfoSnapshot, audioBoost, autoPlayCountdown]);
+
+  // Discover this video's real multi-audio tracks from the backend. Runs once
+  // per video and is idempotent: a cached probe is re-served through
+  // `audioDiscoveryEpoch` instead of a second network request, and a failed
+  // probe leaves the preference intact for the next video.
   useEffect(() => {
     let isCancelled = false;
     const fetchAudio = async () => {
       try {
         const data = await fetchMediaInfo(video);
-        if (isCancelled) return;
-        if (data && typeof data === 'object') setMediaInfoSnapshot(data);
+        if (isCancelled || !data) return;
+        setAudioDiscoveryEpoch((epoch) => epoch + 1);
+        if (typeof data !== 'object') return;
+        setMediaInfoSnapshot(data);
 
         if (Number.isFinite(data.duration) && data.duration > 0) {
           setDuration((prev) => {
@@ -865,68 +1223,15 @@ export default function VideoPlayer({ video, onClose }) {
         if (data.needsVideoTranscode !== undefined) {
           setDetectedVideoTranscode(data.needsVideoTranscode);
         }
-        const probedAudioTracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
-        if (probedAudioTracks.length > 0) {
-          const list = probedAudioTracks.map((t, index) => {
-            const trackIndex = Number.isInteger(t.trackIndex) ? t.trackIndex : index;
-            return {
-              id: trackIndex.toString(),
-              trackIndex,
-              label: t.label || `Track ${trackIndex + 1}`,
-              lang: t.lang || 'und',
-              isConverter: true
-            };
-          });
-          list.push({
-            id: 'direct',
-            trackIndex: null,
-            label: 'Direct Stream (Original Unmodified Stream)',
-            lang: 'orig',
-            isConverter: false
-          });
-          setAudioTracks(list);
-        }
-
-        const hasReliableProbe = Boolean(data.videoCodec && data.videoCodec !== 'unknown');
-        const canDirect = data.needsVideoTranscode
-          ? false
-          : (hasReliableProbe && typeof data.canDirectStream === 'boolean'
-            ? data.canDirectStream
-            : canDirectStream(video.name));
-        if (!canDirect && activeAudioTrackRef.current === 'direct' && manualAudioSelectionRef.current?.videoId !== video.id) {
-          const converterTrack = probedAudioTracks[0]?.trackIndex?.toString() || '0';
-          const activeEl = getActiveElement();
-          const resumeAt = Number.isFinite(activeEl?.currentTime) ? activeEl.currentTime : 0;
-          const transcodeVideo = data.needsVideoTranscode === true || needsVideoTranscode(video.name);
-          const streamUrl = buildStreamUrl(video, {
-            track: converterTrack,
-            ss: resumeAt,
-            boostVal: audioBoost,
-            delayVal: 0,
-            transcodeVid: transcodeVideo,
-            playerId: playbackSessionIdRef.current
-          });
-
-          activeAudioTrackRef.current = converterTrack;
-          setSelectedAudioTrack(converterTrack);
-          setAudioSeekOffset(resumeAt);
-          setIsLoading(true);
-          setCurrentStreamUrl(streamUrl);
-          if (activeEl) {
-            activeEl.pause();
-            activeEl.src = streamUrl;
-            activeEl.currentTime = 0;
-            activeEl.load();
-            safePlay(activeEl);
-          }
-        }
       } catch (err) {
+        // A failed discovery must not clear the session language: the next
+        // video may answer and get it applied there.
         console.warn('Could not fetch audio tracks:', err);
       }
     };
     fetchAudio();
     return () => { isCancelled = true; };
-  }, [video, audioBoost, fetchMediaInfo, safePlay, getActiveElement]);
+  }, [video.id, fetchMediaInfo]);
 
   useEffect(() => {
     const queryString = '';
@@ -1102,21 +1407,35 @@ export default function VideoPlayer({ video, onClose }) {
     const mediaInfo = await fetchMediaInfo(targetNextVideo).catch(() => null);
     if (warmupStateRef.current?.videoId !== targetNextVideo.id || !autoPlayNext) return;
 
-    const transcodeNeeded = needsVideoTranscode(targetNextVideo) || mediaInfo?.needsVideoTranscode === true;
-    const hasReliableProbe = Boolean(mediaInfo?.videoCodec && mediaInfo.videoCodec !== 'unknown');
-    const directPossible = canDirectStream(targetNextVideo) && !transcodeNeeded &&
-      !(hasReliableProbe && mediaInfo?.canDirectStream === false);
-    const initialTrack = directPossible ? 'direct' : '0';
+    // Build the exact initial plan for the next video using the session
+    // language preference (and fresh audioDelay=0 for the next video).
+    const effectiveNextVideo = mediaInfo ? { ...targetNextVideo, mediaInfo } : targetNextVideo;
+    const {
+      plan: warmupPlan
+    } = buildInitialPlaybackPlan(
+      effectiveNextVideo,
+      watchHistoryRef.current,
+      playbackSessionIdRef.current,
+      selectedQualityRef.current,
+      preferredAudioLanguageRef.current,
+      mediaInfo,
+      0
+    );
+    const initialTrack = warmupPlan.initialTrack;
+    const initialResumeTime = warmupPlan.initialResumeTime;
+    const isConverted = warmupPlan.converted;
 
-    const resumeProgress = watchHistoryRef.current?.[targetNextVideo.id];
-    const rawMetaDur = targetNextVideo.videoMediaMetadata?.durationMillis
-      ? parseInt(targetNextVideo.videoMediaMetadata.durationMillis, 10) / 1000
-      : 0;
-    const initialResumeTime = (resumeProgress && resumeProgress.currentTime > 5 && (!rawMetaDur || resumeProgress.currentTime < rawMetaDur - 10))
-      ? resumeProgress.currentTime
-      : 0;
-
-    const isConverted = !directPossible || transcodeNeeded;
+    // Re-build with isWarmup so converted warmup does not preempt active playback
+    // via `pid` and notifies server capacity tracking.
+    const preferredResolution = resolvePreferredAudioTrack(mediaInfo?.audioTracks, preferredAudioLanguageRef.current);
+    const warmupUrl = resolveInitialStreamPlan(effectiveNextVideo, watchHistoryRef.current, playbackSessionIdRef.current, {
+      qualityHeight: warmupPlan.qualityHeight,
+      qualityKbps: qualityLevelForLabel(selectedQualityRef.current)?.maxBitrateKbps || null,
+      preferredTrackId: preferredResolution.matched ? preferredResolution.trackId : null,
+      preferredIsOriginalTrack: Boolean(preferredResolution.matched && preferredResolution.isOriginalTrack),
+      audioDelay: 0,
+      isWarmup: isConverted
+    }).url;
 
     // Concurrency coordination: check server capacity before launching background transcode
     if (isConverted) {
@@ -1134,14 +1453,7 @@ export default function VideoPlayer({ video, onClose }) {
     }
     if (warmupStateRef.current?.videoId !== targetNextVideo.id || !autoPlayNext) return;
 
-    const nextUrl = buildStreamUrl(targetNextVideo, {
-      track: initialTrack,
-      ss: isConverted ? initialResumeTime : 0,
-      boostVal: 1,
-      delayVal: 0,
-      transcodeVid: transcodeNeeded,
-      isWarmup: isConverted
-    });
+    const nextUrl = warmupUrl;
 
     const now = performance.now();
     warmupStateRef.current = {
@@ -1167,7 +1479,7 @@ export default function VideoPlayer({ video, onClose }) {
       standbyEl.load();
     }
     console.log(`[Warmup] Started next-video preload for "${targetNextVideo.name}" (${isConverted ? 'converted remux' : 'direct range'})`);
-  }, [autoPlayNext, getStandbyElement, fetchMediaInfo, getActiveElement]);
+  }, [autoPlayNext, getStandbyElement, fetchMediaInfo, getActiveElement, playbackSessionIdRef]);
 
   useEffect(() => {
     if (autoPlayNext) return;
@@ -1190,6 +1502,7 @@ export default function VideoPlayer({ video, onClose }) {
     if (!targetVideo || !targetVideo.id) return;
     if (autoPlayCountdownRef.current) clearInterval(autoPlayCountdownRef.current);
     setAutoPlayCountdown(null);
+    sourceSwitchRef.current.invalidate();
     // The outgoing video's stall watchdog must not touch the incoming one.
     cancelStallRecovery({ reason: 'handoff', keepSpinner: true });
     pendingStreamRecoveryRef.current = null;
@@ -1330,9 +1643,11 @@ export default function VideoPlayer({ video, onClose }) {
       // recovery as a user seek and suppress further stall handling.
       isSeekingRef.current = false;
     } else {
+      pendingInitialResumeRef.current = 0;
+      hasAutoResumedRef.current = true;
       // Converted streams reload the source and restart at 0; there is no
       // timeline seek to wait for, so the flag must not stay stuck on.
-      isSeekingRef.current = !isStreamConverted;
+      isSeekingRef.current = !isStreamConvertedRef.current;
       diagnosticsRef.current?.recordSeekStart();
       pendingStreamRecoveryRef.current = null;
       // A user-initiated seek is a clear new playback action.
@@ -1351,7 +1666,7 @@ export default function VideoPlayer({ video, onClose }) {
       attempts.set(activeEl, (attempts.get(activeEl) || 0) + 1);
     }
 
-    if (!isStreamConverted) {
+    if (!isStreamConvertedRef.current) {
       if (activeEl) {
         let inBuffer = false;
         try {
@@ -1370,84 +1685,133 @@ export default function VideoPlayer({ video, onClose }) {
     } else {
       setIsLoading(true);
       const roundedTime = Math.max(0, Math.round(clampedTime * 100) / 100);
+      audioSeekOffsetRef.current = roundedTime;
+      convertedLoadPendingRef.current = true;
       setAudioSeekOffset(roundedTime);
-      const newUrl = buildStreamUrlForCurrent(selectedAudioTrack, roundedTime, audioBoost);
+      const newUrl = buildStreamUrlForCurrent(activeAudioTrackRef.current, roundedTime, audioBoost, audioDelayRef.current);
       setCurrentStreamUrl(newUrl);
+      // This seek replaces the source itself: any pending switch entry now
+      // belongs to an older load and must not be applied to this one.
+      sourceSwitchRef.current.invalidate();
       if (activeEl) {
         // A truly fresh media request: the previous response may be dead or
         // hung, so re-open the stream instead of nudging the playhead.
         activeEl.src = newUrl;
         activeEl.currentTime = 0;
+        activeEl.load();
         safePlay(activeEl);
       }
     }
-  }, [duration, selectedAudioTrack, isStreamConverted, audioBoost, buildStreamUrlForCurrent, safePlay, getActiveElement, playbackClock, cancelStallRecovery]);
+  }, [duration, audioBoost, buildStreamUrlForCurrent, safePlay, getActiveElement, playbackClock, cancelStallRecovery]);
 
   const performSeek = useCallback((targetTime) => {
     applySeek(targetTime, { internal: false });
   }, [applySeek]);
 
-  const switchAudioTrack = (trackId) => {
-    const current = getCurrentTime();
+  /**
+   * Switch the delivered audio track.
+   *
+   * - A numeric track picked by the viewer IS a language choice: it is
+   *   remembered for the rest of this app/website session and applied to every
+   *   later video that carries an equivalent track.
+   * - A switch the app makes on its own (`reason: 'conversion-required'`,
+   *   `'preference-discovered'`, `'direct-recovery'`) is not a new choice and
+   *   must not overwrite (or create) the preference.
+   * - `manualAudioSelectionRef` marks the selection as deliberate so a late
+   *   track discovery cannot generate a duplicate restart for the same video.
+   * - The coordinated source switch keeps the position, play/pause state, the
+   *   converter boost and the audio delay, and lets only the newest selection
+   *   win.
+   */
+  const switchAudioTrack = (trackId, { reason = 'user-selection' } = {}) => {
+    const targetId = String(trackId);
+    if (reason === 'user-selection' && targetId === String(activeAudioTrackRef.current)) {
+      if (targetId === 'direct') {
+        clearAudioLanguagePreference();
+        preferredAudioLanguageRef.current = null;
+        setPreferredAudioLanguage(null);
+        invalidateMismatchedWarmup();
+      } else {
+        const rawMatch = (effectiveMediaInfo?.audioTracks || []).find((trk, idx) => resolveTrackId(trk, idx) === targetId);
+        const uiMatch = audioTracks.find((trk) => trk.id === targetId && trk.id !== 'direct');
+        const chosen = rawMatch || uiMatch;
+        if (chosen) rememberAudioLanguage(chosen, targetId, uiMatch?.label || chosen.label);
+      }
+      return;
+    }
+
     pendingStreamRecoveryRef.current = null;
-    // Switching tracks deliberately replaces the source: new playback episode.
-    cancelStallRecovery({ reason: 'track-switch', keepSpinner: true });
-    activeAudioTrackRef.current = trackId;
-    manualAudioSelectionRef.current = { videoId: video.id, trackId };
-    setSelectedAudioTrack(trackId);
-    const activeEl = getActiveElement();
+    activeAudioTrackRef.current = targetId;
+    manualAudioSelectionRef.current = { videoId: video.id, trackId: targetId, reason };
+    setSelectedAudioTrack(targetId);
+
+    if (reason === 'user-selection') {
+      if (targetId === 'direct') {
+        clearAudioLanguagePreference();
+        preferredAudioLanguageRef.current = null;
+        setPreferredAudioLanguage(null);
+        invalidateMismatchedWarmup();
+      } else {
+        const rawMatch = (effectiveMediaInfo?.audioTracks || []).find((trk, idx) => resolveTrackId(trk, idx) === targetId);
+        const uiMatch = audioTracks.find((trk) => trk.id === targetId && trk.id !== 'direct');
+        const chosen = rawMatch || uiMatch;
+        if (chosen) rememberAudioLanguage(chosen, targetId, uiMatch?.label || chosen.label);
+      }
+    }
 
     // The original stream is exactly the source quality. A manual tier
     // cannot describe it, so choosing the direct track returns to Auto.
-    const nextQuality = trackId === 'direct' && qualityTargetKbps !== null
+    const nextQuality = targetId === 'direct' && qualityTargetKbps !== null
       ? QUALITY_AUTO
       : selectedQuality;
     if (nextQuality !== selectedQuality) {
       selectedQualityRef.current = nextQuality;
       setSelectedQuality(nextQuality);
-      storeQuality(nextQuality);
+      storeQuality(nextQuality, undefined, user?.id);
     }
     const nextKbps = qualityLevelForLabel(nextQuality)?.maxBitrateKbps || null;
     const nextHeight = qualityLevelForLabel(nextQuality)?.maxHeight || 0;
     const nextTranscode = forceVideoTranscode || detectedVideoTranscode || nextKbps !== null;
-    const converted = trackId !== 'direct' || nextTranscode;
+    const delaySeconds = normalizeAudioDelay(audioDelayRef.current);
+    const converted = targetId !== 'direct' || nextTranscode || delaySeconds !== 0;
 
-    if (!converted) {
-      setAudioSeekOffset(0);
-      const newUrl = buildStreamUrl(video, {
-        track: 'direct',
-        ss: 0,
-        boostVal: 1,
-        delayVal: 0,
-        transcodeVid: false,
-        playerId: playbackSessionIdRef.current
-      });
-      setCurrentStreamUrl(newUrl);
-      if (activeEl) {
-        activeEl.src = newUrl;
-        activeEl.currentTime = current;
-        safePlay(activeEl);
-      }
-    } else {
-      setAudioSeekOffset(current);
-      const newUrl = buildStreamUrl(video, {
-        track: trackId,
-        ss: current,
-        boostVal: audioBoost,
-        delayVal: 0,
-        transcodeVid: nextTranscode,
-        playerId: playbackSessionIdRef.current,
-        maxBitrateKbps: nextKbps,
-        qualityHeight: nextHeight
-      });
-      setCurrentStreamUrl(newUrl);
-      if (activeEl) {
-        activeEl.src = newUrl;
-        activeEl.currentTime = 0;
-        safePlay(activeEl);
-      }
-    }
+    // One coordinated reload: preserves identity, position (including the
+    // converted-timeline offset), play/pause state, boost, A/V offset,
+    // subtitles, mute, volume and playback rate, and makes the newest
+    // selection win.
+    performSourceSwitch({
+      kind: reason === 'user-selection' ? 'audio-track' : `audio-track:${reason}`,
+      track: targetId,
+      boostVal: audioBoost,
+      delayVal: delaySeconds,
+      transcodeVid: nextTranscode,
+      maxBitrateKbps: nextKbps,
+      qualityHeight: nextHeight,
+      converted
+    });
   };
+
+  const applyAudioDelay = useCallback((nextValue) => {
+    const normalized = normalizeAudioDelay(nextValue);
+    if (normalized === audioDelayRef.current) return;
+    audioDelayRef.current = normalized;
+    setAudioDelay(normalized);
+
+    const track = activeAudioTrackRef.current;
+    const nextTranscode = forceVideoTranscode || detectedVideoTranscode || qualityTargetKbps !== null;
+    const converted = track !== 'direct' || nextTranscode || normalized !== 0;
+
+    performSourceSwitch({
+      kind: 'audio-delay',
+      track,
+      boostVal: audioBoost,
+      delayVal: normalized,
+      transcodeVid: nextTranscode,
+      maxBitrateKbps: qualityTargetKbps,
+      qualityHeight: qualityLevelForLabel(selectedQualityRef.current)?.maxHeight || 0,
+      converted
+    });
+  }, [audioBoost, detectedVideoTranscode, forceVideoTranscode, performSourceSwitch, qualityTargetKbps]);
 
   const handleRetryPlayback = useCallback(() => {
     setPlaybackError(null);
@@ -1459,18 +1823,30 @@ export default function VideoPlayer({ video, onClose }) {
     directStreamRecoveryAttemptsRef.current = 0;
     directRecoveryBaselineRef.current = null;
     hasRetriedTokenRef.current = false;
-    const initialTrack = selectedAudioTrack === 'direct' && isVideoTranscodeActive
+    // The retry replaces the source itself; a pending switch entry from an
+    // older load must not be applied to the retry source.
+    sourceSwitchRef.current.invalidate();
+    const currentTrack = activeAudioTrackRef.current;
+    const delaySeconds = normalizeAudioDelay(audioDelayRef.current);
+    const initialTrack = currentTrack === 'direct' && (isVideoTranscodeActive || delaySeconds !== 0)
       ? '0'
-      : selectedAudioTrack;
-    const needsConversion = initialTrack !== 'direct' || isVideoConversionRequired;
+      : currentTrack;
+    const needsConversion = initialTrack !== 'direct' || isVideoConversionRequired || delaySeconds !== 0;
+    const resumePos = Math.max(0, getCurrentTime() || 0);
     activeAudioTrackRef.current = initialTrack;
+    isStreamConvertedRef.current = needsConversion;
+    convertedLoadPendingRef.current = needsConversion;
+    audioSeekOffsetRef.current = needsConversion ? resumePos : 0;
     setSelectedAudioTrack(initialTrack);
-    setAudioSeekOffset(needsConversion ? getCurrentTime() : 0);
+    setAudioSeekOffset(needsConversion ? resumePos : 0);
+    if (!needsConversion && resumePos > 0) {
+      pendingStreamRecoveryRef.current = { videoId: video.id, position: resumePos };
+    }
     const url = buildStreamUrlForCurrent(
       initialTrack,
-      needsConversion ? getCurrentTime() : 0,
+      needsConversion ? resumePos : 0,
       audioBoost,
-      0,
+      delaySeconds,
       isVideoConversionRequired
     );
     setCurrentStreamUrl(url);
@@ -1480,7 +1856,7 @@ export default function VideoPlayer({ video, onClose }) {
       activeEl.load();
       safePlay(activeEl);
     }
-  }, [buildStreamUrlForCurrent, getCurrentTime, audioBoost, isVideoConversionRequired, isVideoTranscodeActive, selectedAudioTrack, safePlay, getActiveElement, cancelStallRecovery]);
+  }, [buildStreamUrlForCurrent, getCurrentTime, audioBoost, isVideoConversionRequired, isVideoTranscodeActive, safePlay, getActiveElement, cancelStallRecovery, video.id]);
 
   // A capacity rejection is transient. Retry once automatically after the
   // server's Retry-After delay, then leave the manual Retry button available.
@@ -1517,12 +1893,18 @@ export default function VideoPlayer({ video, onClose }) {
     setIsLoading(true);
     pendingStreamRecoveryRef.current = null;
     cancelStallRecovery({ reason: 'force-transcode', keepSpinner: true });
+    sourceSwitchRef.current.invalidate();
     setForceVideoTranscode(true);
-    const fallbackTrack = selectedAudioTrack === 'direct' ? '0' : selectedAudioTrack;
+    const currentTrack = activeAudioTrackRef.current;
+    const fallbackTrack = currentTrack === 'direct' ? '0' : currentTrack;
+    const resumePos = Math.max(0, getCurrentTime() || 0);
     activeAudioTrackRef.current = fallbackTrack;
+    isStreamConvertedRef.current = true;
+    convertedLoadPendingRef.current = true;
+    audioSeekOffsetRef.current = resumePos;
     setSelectedAudioTrack(fallbackTrack);
-    setAudioSeekOffset(getCurrentTime());
-    const url = buildStreamUrlForCurrent(fallbackTrack, getCurrentTime(), audioBoost, 0, true);
+    setAudioSeekOffset(resumePos);
+    const url = buildStreamUrlForCurrent(fallbackTrack, resumePos, audioBoost, audioDelayRef.current, true);
     setCurrentStreamUrl(url);
     const activeEl = getActiveElement();
     if (activeEl) {
@@ -1530,13 +1912,14 @@ export default function VideoPlayer({ video, onClose }) {
       activeEl.load();
       safePlay(activeEl);
     }
-  }, [buildStreamUrlForCurrent, getCurrentTime, audioBoost, selectedAudioTrack, safePlay, getActiveElement, cancelStallRecovery]);
+  }, [buildStreamUrlForCurrent, getCurrentTime, audioBoost, safePlay, getActiveElement, cancelStallRecovery]);
 
   const handleVideoError = async (e) => {
     console.warn('Video element reported error event:', e);
     pendingStreamRecoveryRef.current = null;
-    // A failed quality reload must not hijack the next source's metadata.
-    pendingQualitySwitchRef.current = null;
+    // A failed quality reload must not hijack the next source's metadata. The
+    // generation bump also invalidates it for any recovery source loaded here.
+    sourceSwitchRef.current.invalidate();
     setShowQualityMenu(false);
     const activeEl = getActiveElement();
     if (activeEl?.error) {
@@ -1727,17 +2110,24 @@ export default function VideoPlayer({ video, onClose }) {
       return;
     }
 
-    if (selectedAudioTrack === 'direct') {
+    if (activeAudioTrackRef.current === 'direct' && !isStreamConvertedRef.current) {
       console.log('Direct stream error encountered, auto-recovering with universal audio converter...');
-      switchAudioTrack('0');
+      switchAudioTrack('0', { reason: 'direct-recovery' });
       return;
     }
 
     if (!forceVideoTranscode) {
       console.log('Video decode issue detected, enabling hardware video transcoder fallback...');
       setForceVideoTranscode(true);
-      const curr = getCurrentTime();
-      const newUrl = buildStreamUrlForCurrent(selectedAudioTrack, curr, audioBoost, 0, true);
+      const curr = Math.max(0, getCurrentTime() || 0);
+      const currentTrack = activeAudioTrackRef.current === 'direct' ? '0' : activeAudioTrackRef.current;
+      activeAudioTrackRef.current = currentTrack;
+      isStreamConvertedRef.current = true;
+      convertedLoadPendingRef.current = true;
+      audioSeekOffsetRef.current = curr;
+      setSelectedAudioTrack(currentTrack);
+      setAudioSeekOffset(curr);
+      const newUrl = buildStreamUrlForCurrent(currentTrack, curr, audioBoost, audioDelayRef.current, true);
       setCurrentStreamUrl(newUrl);
       if (activeEl) {
         activeEl.src = newUrl;
@@ -1832,17 +2222,26 @@ export default function VideoPlayer({ video, onClose }) {
     const activeEl = getActiveElement();
     if (!activeEl) return;
 
-    if (isStreamConverted) {
-      const curr = getCurrentTime();
-      setAudioSeekOffset(curr);
-      // Replacing the source for a new boost is a deliberate fresh attempt.
-      cancelStallRecovery({ reason: 'audio-boost', keepSpinner: true });
-      const newUrl = buildStreamUrlForCurrent(selectedAudioTrack, curr, boostMultiplier);
-      setCurrentStreamUrl(newUrl);
-      activeEl.src = newUrl;
-      activeEl.currentTime = 0;
-      activeEl.play().catch(() => {});
+    if (isStreamConvertedRef.current) {
+      // Converted streams are amplified server-side (volume filter), so a new
+      // boost value needs a new converted request. Route it through the
+      // coordinated switch so position, play/pause state and generation
+      // ordering are preserved and a stale reload can never win.
+      performSourceSwitch({
+        kind: 'audio-boost',
+        track: activeAudioTrackRef.current,
+        boostVal: boostMultiplier,
+        // The boost reload is a converted request anyway: keep the A/V offset
+        // instead of silently returning audio to 0s.
+        delayVal: audioDelayRef.current,
+        transcodeVid: isVideoConversionRequired,
+        maxBitrateKbps: qualityTargetKbps,
+        qualityHeight: qualityLevelForLabel(selectedQuality)?.maxHeight || 0,
+        converted: true
+      });
     } else {
+      // Direct passthrough: boost is applied in place via WebAudio. No source
+      // reload, no playback interruption.
       attachAudioBoost(activeEl, boostMultiplier);
     }
   };
@@ -1944,6 +2343,7 @@ export default function VideoPlayer({ video, onClose }) {
     const activeEl = e?.currentTarget || getActiveElement();
     if (!activeEl) return;
     lastMediaProgressAtRef.current = Date.now();
+    convertedLoadPendingRef.current = false;
 
     const rawMetaDur = video.videoMediaMetadata?.durationMillis
       ? parseInt(video.videoMediaMetadata.durationMillis, 10) / 1000
@@ -1951,7 +2351,7 @@ export default function VideoPlayer({ video, onClose }) {
     const metaDur = (Number.isFinite(rawMetaDur) && rawMetaDur > 0) ? rawMetaDur : null;
 
     const rawVideoDur = activeEl.duration;
-    const isConvertedStream = selectedAudioTrack !== 'direct' || isVideoConversionRequired;
+    const isConvertedStream = isStreamConvertedRef.current;
     if (isConvertedStream) {
       // A converted source reload is not a pending timeline seek.
       isSeekingRef.current = false;
@@ -1959,9 +2359,11 @@ export default function VideoPlayer({ video, onClose }) {
     // HLS playlists start at the requested seek offset, so their media duration
     // is only the remaining part of the video. Add the offset back when Drive
     // metadata did not provide the full duration.
-    const isHlsStream = currentStreamUrl.includes('/hls.m3u8');
+    const activeSrc = activeEl.currentSrc || activeEl.src || currentStreamUrl;
+    const isHlsStream = activeSrc.includes('/hls.m3u8');
+    const offsetForDur = audioSeekOffsetRef.current;
     const fullRawVideoDur = (isHlsStream && Number.isFinite(rawVideoDur))
-      ? rawVideoDur + audioSeekOffset
+      ? rawVideoDur + offsetForDur
       : rawVideoDur;
     const isValidMediaDur = Number.isFinite(fullRawVideoDur) && fullRawVideoDur > 0 &&
       (!isConvertedStream || isHlsStream || fullRawVideoDur > 10);
@@ -1977,6 +2379,15 @@ export default function VideoPlayer({ video, onClose }) {
     }
     clearBufferingUnlessRecovering();
 
+    // If playback already reached the end (e.g. autoplay countdown is up),
+    // never let a late metadata event resume the outgoing video.
+    if (hasEndedTriggeredRef.current) {
+      sourceSwitchRef.current.invalidate();
+      activeEl.pause();
+      setIsPlaying(false);
+      return;
+    }
+
     // Explicitly unmute to guarantee audio plays
     activeEl.muted = isMuted;
     activeEl.volume = isMuted ? 0 : volume;
@@ -1988,8 +2399,9 @@ export default function VideoPlayer({ video, onClose }) {
     }
 
     const pendingRecovery = pendingStreamRecoveryRef.current;
-    if (pendingRecovery?.videoId === video.id && !isStreamConverted) {
+    if (pendingRecovery?.videoId === video.id && !isStreamConvertedRef.current) {
       pendingStreamRecoveryRef.current = null;
+      pendingInitialResumeRef.current = 0;
       hasAutoResumedRef.current = true;
       const recoveryPosition = Math.min(
         Math.max(0, pendingRecovery.position),
@@ -2000,21 +2412,32 @@ export default function VideoPlayer({ video, onClose }) {
       return;
     }
 
-    const qualitySwitch = pendingQualitySwitchRef.current;
-    if (qualitySwitch) {
-      // This load is the quality switch itself: never fall through to a
-      // watch-history resume, reuse the position the user was watching.
-      pendingQualitySwitchRef.current = null;
+    const pendingSwitch = sourceSwitchRef.current.consume();
+    if (pendingSwitch) {
+      // This load is the deliberate switch itself (the coordinator returned it
+      // only because its generation is still the newest): never fall through
+      // to a watch-history resume, reuse the position the user was watching
+      // and restore the exact pre-switch play/pause state.
       hasAutoResumedRef.current = true;
-      const maxSeekable = Number.isFinite(rawVideoDur) && rawVideoDur > 0 ? rawVideoDur - 0.2 : qualitySwitch.position;
-      const resumeAt = Math.max(0, Math.min(qualitySwitch.position, maxSeekable));
+      pendingInitialResumeRef.current = 0;
+      let resumeAt = pendingSwitch.position;
+      if (!pendingSwitch.converted) {
+        const maxSeekable = Number.isFinite(rawVideoDur) && rawVideoDur > 0 ? rawVideoDur - 0.2 : pendingSwitch.position;
+        resumeAt = Math.max(0, Math.min(pendingSwitch.position, maxSeekable));
+      } else if (totalDur > 0.2) {
+        resumeAt = Math.max(0, Math.min(pendingSwitch.position, totalDur - 0.2));
+      } else {
+        resumeAt = Math.max(0, pendingSwitch.position);
+      }
       currentTimeRef.current = resumeAt;
       playbackClock.setExact(resumeAt);
-      if (!isConvertedStream) {
+      // Converted sources start at 0 with their offset in audioSeekOffset; a
+      // direct source keeps the full timeline and needs a local seek.
+      if (!pendingSwitch.converted) {
         isSeekingRef.current = false;
         try { activeEl.currentTime = resumeAt; } catch {}
       }
-      if (qualitySwitch.shouldPlay) {
+      if (pendingSwitch.shouldPlay) {
         safePlay(activeEl);
       } else {
         activeEl.pause();
@@ -2023,14 +2446,24 @@ export default function VideoPlayer({ video, onClose }) {
       return;
     }
 
+    if (pendingInitialResumeRef.current > 0 && !isStreamConvertedRef.current) {
+      const targetResume = pendingInitialResumeRef.current;
+      pendingInitialResumeRef.current = 0;
+      hasAutoResumedRef.current = true;
+      const maxSeekable = Number.isFinite(rawVideoDur) && rawVideoDur > 0 ? rawVideoDur - 0.2 : targetResume;
+      activeEl.currentTime = Math.max(0, Math.min(targetResume, maxSeekable));
+      safePlay(activeEl);
+      return;
+    }
+
     if (!hasAutoResumedRef.current && previousProgress && previousProgress.currentTime > 5 && totalDur > 0 && previousProgress.currentTime < totalDur - 10) {
       hasAutoResumedRef.current = true;
-      if (!isStreamConverted) {
+      if (!isStreamConvertedRef.current) {
         activeEl.currentTime = previousProgress.currentTime;
+        safePlay(activeEl);
       } else {
         performSeek(previousProgress.currentTime);
       }
-      safePlay(activeEl);
     } else {
       safePlay(activeEl);
     }
@@ -2053,9 +2486,9 @@ export default function VideoPlayer({ video, onClose }) {
       if (!currentBuffEnd && activeEl.buffered.length > 0) {
         currentBuffEnd = activeEl.buffered.end(activeEl.buffered.length - 1);
       }
-      playbackClock.publishBuffer(isStreamConverted ? (audioSeekOffset + currentBuffEnd) : currentBuffEnd);
+      playbackClock.publishBuffer(isStreamConvertedRef.current ? (audioSeekOffsetRef.current + currentBuffEnd) : currentBuffEnd);
     } catch {}
-  }, [isStreamConverted, audioSeekOffset, getActiveElement, playbackClock]);
+  }, [getActiveElement, playbackClock]);
 
   // One watchdog sweep: verify the stream really is advancing, then either
   // reconnect with a fresh media request (bounded per stall episode) or
@@ -2208,6 +2641,9 @@ export default function VideoPlayer({ video, onClose }) {
         streamRetryNonceRef.current += 1;
         retryUrl.searchParams.set('_streamRetry', String(streamRetryNonceRef.current));
         pendingStreamRecoveryRef.current = { videoId: video.id, position: recoveryTime };
+        // The recovery source must not inherit a pending switch entry from an
+        // older load.
+        sourceSwitchRef.current.invalidate();
         const freshUrl = retryUrl.toString();
         setCurrentStreamUrl(freshUrl);
         currentEl.src = freshUrl;
@@ -2259,9 +2695,10 @@ export default function VideoPlayer({ video, onClose }) {
 
     diagnosticsRef.current?.recordWaiting(activeEl);
 
+    const switchOrLoadPending = Boolean(sourceSwitchRef.current.pending) || convertedLoadPendingRef.current;
     const rawCurr = activeEl.currentTime;
-    const effectiveCurr = isStreamConverted ? (audioSeekOffsetRef.current + rawCurr) : rawCurr;
-    if (duration > 0 && effectiveCurr >= duration - 2.5) {
+    const effectiveCurr = isStreamConvertedRef.current ? (audioSeekOffsetRef.current + rawCurr) : rawCurr;
+    if (!switchOrLoadPending && activeEl.readyState >= 1 && duration > 0 && effectiveCurr >= duration - 2.5) {
       // Buffer exhausted at EOF of stream -> video reached end!
       triggerVideoEnded();
       return;
@@ -2292,13 +2729,14 @@ export default function VideoPlayer({ video, onClose }) {
       const delay = isTv ? Math.max(5000, stallRecoveryDelayMs(recovery.attempts)) : stallRecoveryDelayMs(recovery.attempts);
       armStallWatchdog(delay, { stalledAt, rechecks: 0, startedAt: Date.now(), graceRechecks: 0 });
     }
-  }, [isStreamConverted, duration, triggerVideoEnded, clearBuffering, cancelStallRecovery, getActiveElement, getEffectivePosition, armStallWatchdog, video.id, isTv]);
+  }, [duration, triggerVideoEnded, clearBuffering, cancelStallRecovery, getActiveElement, getEffectivePosition, armStallWatchdog, video.id, isTv]);
 
   const handleTimeUpdate = () => {
     const activeEl = getActiveElement();
     if (!activeEl) return;
+    if (sourceSwitchRef.current.pending || convertedLoadPendingRef.current) return;
     const rawCurr = activeEl.currentTime;
-    const effectiveCurr = isStreamConverted ? (audioSeekOffset + rawCurr) : rawCurr;
+    const effectiveCurr = isStreamConvertedRef.current ? (audioSeekOffsetRef.current + rawCurr) : rawCurr;
     currentTimeRef.current = effectiveCurr;
     // Throttled display update: only timeline/label/subtitle subscribers render.
     playbackClock.publish(effectiveCurr);
@@ -2346,7 +2784,7 @@ export default function VideoPlayer({ video, onClose }) {
     }
 
     if (duration > 0) {
-      const isConvertedStream = isStreamConverted;
+      const isConvertedStream = isStreamConvertedRef.current;
       if (!isConvertedStream || duration > 10) {
         // Keep progress tracking off the hot playback render path:
         // Update at sensible intervals (~5s) or near the watched boundary (within 15s of end)
@@ -2369,16 +2807,17 @@ export default function VideoPlayer({ video, onClose }) {
     const isConvertedStream = isStreamConverted;
     if (isConvertedStream && duration <= 10) return;
     const interval = setInterval(() => {
+      if (sourceSwitchRef.current.pending || convertedLoadPendingRef.current) return;
       const watchdogEl = getActiveElement();
-      if (!watchdogEl) return;
+      if (!watchdogEl || watchdogEl.paused || watchdogEl.readyState < 1) return;
       const rawCurr = watchdogEl.currentTime;
-      const effectiveCurr = isStreamConverted ? (audioSeekOffset + rawCurr) : rawCurr;
+      const effectiveCurr = isStreamConvertedRef.current ? (audioSeekOffsetRef.current + rawCurr) : rawCurr;
       if (effectiveCurr >= duration - 1.2) {
         triggerVideoEnded();
       }
     }, 500);
     return () => clearInterval(interval);
-  }, [isPlaying, duration, isStreamConverted, audioSeekOffset, triggerVideoEnded]);
+  }, [isPlaying, duration, isStreamConverted, triggerVideoEnded, getActiveElement]);
 
   const togglePlay = useCallback(() => {
     const activeEl = getActiveElement();
@@ -2415,76 +2854,35 @@ export default function VideoPlayer({ video, onClose }) {
     if (nextQuality === selectedQualityRef.current) return;
     const { maxBitrateKbps: requestedKbps, maxHeight: requestedHeight } = option;
 
-    const activeEl = getActiveElement();
-    const playing = activeEl ? !activeEl.paused : isPlaying;
-    const effectivePosition = getEffectivePosition();
-    const position = Math.max(0, Number.isFinite(effectivePosition) ? effectivePosition : getCurrentTime());
     // Keep the user's audio choice: a direct track stays 'direct' (the
     // original audio), while the video side is re-encoded for the tier.
-    const track = selectedAudioTrack;
+    const track = activeAudioTrackRef.current;
     // A tier always needs a video encode. Auto only transcodes for an
     // incompatible codec, so a tier chosen earlier must not keep it alive.
     const nextVideoTranscode = isAuto ? isVideoTranscodeActive : true;
-    const converted = track !== 'direct' || nextVideoTranscode;
-
-    // A new source load is a deliberate fresh attempt, not a stall.
-    cancelStallRecovery({ reason: 'quality-change', keepSpinner: true });
-    pendingStreamRecoveryRef.current = null;
-    diagnosticsRef.current?.recordSeekStart();
-    pendingQualitySwitchRef.current = { quality: nextQuality, position, shouldPlay: playing };
+    const delaySeconds = normalizeAudioDelay(audioDelayRef.current);
+    const converted = track !== 'direct' || nextVideoTranscode || delaySeconds !== 0;
 
     selectedQualityRef.current = nextQuality;
     setSelectedQuality(nextQuality);
-    storeQuality(nextQuality);
-    setAutoQualityHint(null);
+    storeQuality(nextQuality, undefined, user?.id);
     activeAudioTrackRef.current = track;
     setSelectedAudioTrack(track);
 
-    const hls = currentStreamUrl.includes('/hls.m3u8');
-    const plan = planQualitySwitch({
-      buildUrl: ({ converted: planConverted, ss, maxBitrateKbps, qualityHeight }) => buildStreamUrl(video, {
-        track,
-        ss: planConverted ? ss : 0,
-        boostVal: audioBoost,
-        delayVal: 0,
-        transcodeVid: nextVideoTranscode,
-        playerId: playbackSessionIdRef.current,
-        maxBitrateKbps,
-        qualityHeight
-      }),
-      position,
-      playing,
-      converted,
-      wasConverted: isStreamConverted,
-      targetKbps: requestedKbps,
-      qualityHeight: requestedHeight,
-      isHls: hls
+    // One coordinated reload: preserves identity, position (including the
+    // converted-timeline offset), play/pause state, audio track, language,
+    // boost, A/V offset, subtitles, mute/volume and playback rate, and lets
+    // only the newest selection win.
+    performSourceSwitch({
+      kind: 'quality-change',
+      track,
+      boostVal: audioBoost,
+      delayVal: delaySeconds,
+      transcodeVid: nextVideoTranscode,
+      maxBitrateKbps: requestedKbps,
+      qualityHeight: requestedHeight || 0,
+      converted
     });
-    const url = plan.url;
-    // Converted requests carry their own start offset; the element then
-    // starts at 0 and the full-video clock adds the offset back.
-    setAudioSeekOffset(plan.seekOffset);
-    currentTimeRef.current = position;
-    playbackClock.setExact(position);
-    setCurrentStreamUrl(url);
-
-    if (!activeEl) return;
-    setIsLoading(true);
-    activeEl.src = url;
-    if (!converted) {
-      // Direct passthrough needs the timeline offset applied locally.
-      isSeekingRef.current = true;
-      try {
-        activeEl.currentTime = position;
-      } catch {}
-    }
-    activeEl.load();
-    if (playing) {
-      safePlay(activeEl);
-    } else {
-      activeEl.pause();
-      setIsPlaying(false);
-    }
   };
 
   const seekRelative = useCallback((deltaSeconds, side) => {
@@ -2853,10 +3251,11 @@ export default function VideoPlayer({ video, onClose }) {
   const handleClose = useCallback(() => {
     const closingEl = getActiveElement();
     if (closingEl && duration > 0) {
-      const isConvertedStream = isStreamConverted;
+      const isConvertedStream = isStreamConvertedRef.current;
       if (!isConvertedStream || duration > 10) {
-        const rawCurr = closingEl.currentTime;
-        const effectiveCurr = isStreamConverted ? (audioSeekOffset + rawCurr) : rawCurr;
+        const effectiveCurr = (sourceSwitchRef.current.pending || convertedLoadPendingRef.current || pendingInitialResumeRef.current > 0)
+          ? currentTimeRef.current
+          : (isConvertedStream ? (audioSeekOffsetRef.current + closingEl.currentTime) : closingEl.currentTime);
         if (effectiveCurr > 0) {
           updateWatchHistory(video.id, effectiveCurr, duration, true);
         }
@@ -2870,7 +3269,7 @@ export default function VideoPlayer({ video, onClose }) {
     } else {
       onClose();
     }
-  }, [onClose, isFullscreen, exitFullscreen, duration, isStreamConverted, audioSeekOffset, updateWatchHistory, video.id, getActiveElement]);
+  }, [onClose, isFullscreen, exitFullscreen, duration, updateWatchHistory, video.id, getActiveElement]);
 
   /**
    * Player remote contract: Back closes menus first, then exits fullscreen,
@@ -3171,6 +3570,7 @@ export default function VideoPlayer({ video, onClose }) {
     };
     const markPaused = () => {
       if (el !== getActiveElement()) return;
+      if (sourceSwitchRef.current.pending?.shouldPlay) return;
       setIsPlaying(false);
     };
     el.addEventListener('play', markPlaying);
@@ -3194,6 +3594,16 @@ export default function VideoPlayer({ video, onClose }) {
   // Shows the server-generated 1920x1080 thumbnail (when available) until the
   // first video frame renders. The same proxy handles pending/fallback states.
   const posterUrl = buildVideoThumbnailUrl(video);
+
+  const activeAudioBadge = describeActiveAudioBadge({
+    selectedTrackId: selectedAudioTrack,
+    audioTracks,
+    isConverted: isStreamConverted,
+    preferredLanguage: preferredAudioLanguage
+  });
+  const formattedAudioDelay = audioDelay === 0
+    ? '0.0s'
+    : `${audioDelay > 0 ? '+' : ''}${audioDelay.toFixed(1)}s`;
 
   const renderVideoSlot = (slotKey, slotRef) => {
     const isActive = activeSlot === slotKey;
@@ -3231,8 +3641,8 @@ export default function VideoPlayer({ video, onClose }) {
             if (el && el.readyState >= 2) {
               clearBufferingUnlessRecovering();
             }
-            if (el && duration > 0) {
-              const effectiveCurr = isStreamConverted ? (audioSeekOffset + el.currentTime) : el.currentTime;
+            if (el && duration > 0 && !sourceSwitchRef.current.pending && !convertedLoadPendingRef.current) {
+              const effectiveCurr = isStreamConvertedRef.current ? (audioSeekOffsetRef.current + el.currentTime) : el.currentTime;
               lastHistoryReportTimeRef.current = effectiveCurr;
               updateWatchHistory(video.id, effectiveCurr, duration, true);
             }
@@ -3241,7 +3651,7 @@ export default function VideoPlayer({ video, onClose }) {
             // A converted source reload restarts the media timeline at 0; it is
             // not a timeline seek. Flagging it here would make handleWaiting
             // treat the pending load as a user seek and suppress stall recovery.
-            if (!isStreamConverted) {
+            if (!isStreamConvertedRef.current) {
               isSeekingRef.current = true;
             }
             diagnosticsRef.current?.recordSeekStart();
@@ -3286,6 +3696,7 @@ export default function VideoPlayer({ video, onClose }) {
           }}
           onPause={(e) => {
             if (e.target !== getActiveElement()) return;
+            if (sourceSwitchRef.current.pending) return;
             diagnosticsRef.current?.recordPause();
             lastPlayTimestampRef.current = null;
             setIsPlaying(false);
@@ -3293,8 +3704,8 @@ export default function VideoPlayer({ video, onClose }) {
             // An intentional pause ends the uninterrupted stall episode.
             cancelStallRecovery({ reason: 'paused' });
             const el = slotRef.current;
-            if (el && duration > 0) {
-              const effectiveCurr = isStreamConverted ? (audioSeekOffset + el.currentTime) : el.currentTime;
+            if (el && duration > 0 && !convertedLoadPendingRef.current && pendingInitialResumeRef.current === 0) {
+              const effectiveCurr = isStreamConvertedRef.current ? (audioSeekOffsetRef.current + el.currentTime) : el.currentTime;
               lastHistoryReportTimeRef.current = effectiveCurr;
               updateWatchHistory(video.id, effectiveCurr, duration, true);
             }
@@ -3648,7 +4059,7 @@ export default function VideoPlayer({ video, onClose }) {
 
       {/* Subtitle & Audio Menu Modal in Matte Dark */}
       {showSubMenu && (
-        <div ref={subMenuRef} data-tv-scope="player-menu" className="player-menu-safe absolute w-[340px] max-w-[calc(100vw-2rem)] bg-rf-surface border border-rf-line rounded-2xl p-4 z-40">
+        <div ref={subMenuRef} data-tv-scope="player-menu" className="player-menu-safe absolute w-[340px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-5rem)] overflow-y-auto bg-rf-surface border border-rf-line rounded-2xl p-4 z-40">
           <div className="flex items-center justify-between border-b border-rf-line pb-2.5 mb-3">
             <div className="flex items-center gap-2">
               <Languages className="w-4 h-4 text-rf-accent" />
@@ -3811,22 +4222,22 @@ export default function VideoPlayer({ video, onClose }) {
                 <button
                   type="button"
                   onClick={() => {
-                    pendingStreamRecoveryRef.current = null;
-                    cancelStallRecovery({ reason: 'transcode-toggle', keepSpinner: true });
                     const nextVal = !isVideoTranscodeActive;
                     setForceVideoTranscode(nextVal);
-                    const current = getCurrentTime();
                     const nextVideoTranscode = nextVal || detectedVideoTranscode;
-                    const nextStreamConverted = selectedAudioTrack !== 'direct' || nextVideoTranscode;
-                    setAudioSeekOffset(nextStreamConverted ? current : 0);
-                    const newUrl = buildStreamUrlForCurrent(selectedAudioTrack, current, audioBoost, 0, nextVideoTranscode);
-                    setCurrentStreamUrl(newUrl);
-                    const activeEl = getActiveElement();
-                    if (activeEl) {
-                      activeEl.src = newUrl;
-                      activeEl.currentTime = nextStreamConverted ? 0 : current;
-                      activeEl.play().catch(() => {});
-                    }
+                    const currentTrack = activeAudioTrackRef.current;
+                    const delaySeconds = normalizeAudioDelay(audioDelayRef.current);
+                    const nextStreamConverted = currentTrack !== 'direct' || nextVideoTranscode || delaySeconds !== 0;
+                    performSourceSwitch({
+                      kind: 'transcode-toggle',
+                      track: currentTrack,
+                      boostVal: audioBoost,
+                      delayVal: delaySeconds,
+                      transcodeVid: nextVideoTranscode,
+                      maxBitrateKbps: qualityTargetKbps,
+                      qualityHeight: qualityLevelForLabel(selectedQualityRef.current)?.maxHeight || 0,
+                      converted: nextStreamConverted
+                    });
                   }}
                   className={`w-10 h-5 flex items-center rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ml-3 ${
                     isVideoTranscodeActive ? 'bg-rf-accent/10' : 'bg-rf-raised'
@@ -3852,9 +4263,36 @@ export default function VideoPlayer({ video, onClose }) {
               </div>
 
               <div className="space-y-1">
-                <span className="text-[10px] font-bold text-rf-muted/80 uppercase tracking-wider">
-                  Select Audio Track ({audioTracks.length || 2})
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold text-rf-muted/80 uppercase tracking-wider">
+                    Select Audio Track ({audioTracks.length || 2})
+                  </span>
+                  {preferredAudioLanguage?.display && (
+                    <span className="inline-flex items-center gap-1.5 text-[10px] text-rf-muted truncate">
+                      <span>
+                        Session: <strong className="text-rf-ink">{preferredAudioLanguage.display}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearAudioLanguagePreference();
+                          preferredAudioLanguageRef.current = null;
+                          setPreferredAudioLanguage(null);
+                          invalidateMismatchedWarmup();
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-rf-page hover:bg-rf-raised border border-rf-line text-[9px] font-semibold text-rf-muted hover:text-rf-ink cursor-pointer"
+                        title="Clear preferred audio language for this session"
+                      >
+                        Reset
+                      </button>
+                    </span>
+                  )}
+                </div>
+                {preferredAudioLanguage?.display && activeAudioBadge.isFallback && (
+                  <p className="text-[10px] text-amber-300/90 leading-snug pb-1">
+                    {preferredAudioLanguage.display} is unavailable in this video; using fallback track. Your session preference is kept for later videos.
+                  </p>
+                )}
                 {(audioTracks.length > 0 ? audioTracks : [
                   { id: 'direct', label: 'Direct Stream (Original Stream - Native Passthrough)' },
                   { id: '0', label: 'Track 1 (Universal Stereo AAC Converter)' }
@@ -3902,6 +4340,67 @@ export default function VideoPlayer({ video, onClose }) {
                 </div>
                 <p className="text-[10px] text-rf-muted/80 leading-tight">
                   Boosts quiet video volume on phone speakers or laptop headphones.
+                </p>
+              </div>
+
+              <div className="pt-2 border-t border-rf-line space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-rf-muted">
+                  <span className="font-semibold">Audio Sync Offset:</span>
+                  <span className="font-mono font-bold text-rf-accent">{describeAudioDelay(audioDelay)}</span>
+                </div>
+                <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => applyAudioDelay(stepAudioDelay(audioDelayRef.current, -1, 0.5))}
+                    disabled={audioDelay <= -MAX_AUDIO_DELAY_SECONDS}
+                    className="px-2 py-1 rounded-lg bg-rf-surface hover:bg-rf-raised disabled:opacity-40 text-rf-ink border border-rf-line cursor-pointer"
+                    title="Advance audio by 0.5 seconds"
+                  >
+                    -0.5s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyAudioDelay(stepAudioDelay(audioDelayRef.current, -1, AUDIO_DELAY_STEP_SECONDS))}
+                    disabled={audioDelay <= -MAX_AUDIO_DELAY_SECONDS}
+                    className="px-2 py-1 rounded-lg bg-rf-surface hover:bg-rf-raised disabled:opacity-40 text-rf-ink border border-rf-line cursor-pointer"
+                    title="Advance audio by 0.1 seconds"
+                  >
+                    -0.1s
+                  </button>
+                  <span className="font-mono text-rf-ink font-bold min-w-[46px] text-center">
+                    {formattedAudioDelay}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => applyAudioDelay(stepAudioDelay(audioDelayRef.current, 1, AUDIO_DELAY_STEP_SECONDS))}
+                    disabled={audioDelay >= MAX_AUDIO_DELAY_SECONDS}
+                    className="px-2 py-1 rounded-lg bg-rf-surface hover:bg-rf-raised disabled:opacity-40 text-rf-ink border border-rf-line cursor-pointer"
+                    title="Delay audio by 0.1 seconds"
+                  >
+                    +0.1s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyAudioDelay(stepAudioDelay(audioDelayRef.current, 1, 0.5))}
+                    disabled={audioDelay >= MAX_AUDIO_DELAY_SECONDS}
+                    className="px-2 py-1 rounded-lg bg-rf-surface hover:bg-rf-raised disabled:opacity-40 text-rf-ink border border-rf-line cursor-pointer"
+                    title="Delay audio by 0.5 seconds"
+                  >
+                    +0.5s
+                  </button>
+                  {audioDelay !== 0 && (
+                    <button
+                      type="button"
+                      onClick={() => applyAudioDelay(0)}
+                      className="px-2 py-1 rounded-lg bg-rf-accent/15 hover:bg-rf-accent/25 text-rf-accent border border-rf-accent/30 font-semibold cursor-pointer"
+                      title="Reset audio delay to 0s"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                <p className="text-[10px] text-rf-muted/80 leading-tight">
+                  Positive delays audio (heard later); negative advances audio (heard earlier). Applies on converted playback.
                 </p>
               </div>
             </div>
@@ -3959,8 +4458,13 @@ export default function VideoPlayer({ video, onClose }) {
                 <span className="text-rf-muted/60">•</span>
                 <span className="text-emerald-400 font-bold bg-[#102012] px-1.5 py-0.5 rounded border border-[#1d3d22] text-[10px] flex items-center gap-1">
                   <Volume2 className="w-3 h-3 text-emerald-400" />
-                  {selectedAudioTrack === 'direct' ? 'Direct Audio' : 'Stereo Audio Active'}
+                  <span>{activeAudioBadge.text}</span>
                 </span>
+                {audioDelay !== 0 && (
+                  <span className="text-amber-300 font-bold bg-[#1f1709] px-1.5 py-0.5 rounded border border-amber-500/30 text-[10px]">
+                    Sync {formattedAudioDelay}
+                  </span>
+                )}
                 {activeSubtitleTrack !== 'off' && (
                   <span className="text-rf-accent font-bold bg-[#1a0f0f] px-1.5 py-0.5 rounded border border-rf-accent/30 text-[10px]">
                     CC Active

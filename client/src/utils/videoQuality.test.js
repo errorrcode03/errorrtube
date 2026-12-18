@@ -9,6 +9,7 @@ import {
   formatSourceQuality,
   isQualityAvailable,
   planQualitySwitch,
+  playbackQualityStorageKey,
   qualityButtonLabel,
   resolveInitialQuality,
   sourceTopLevelLabel,
@@ -46,6 +47,26 @@ test('the stored quality is written back as a plain tier label', () => {
   assert.equal(written['errorrtube.playbackQuality'], '480p');
   storeQuality(QUALITY_AUTO, { setItem: (key, value) => { written[key] = value; } });
   assert.equal(written['errorrtube.playbackQuality'], QUALITY_AUTO);
+});
+
+test('multi-user quality defaults are account-scoped and never leak between accounts', () => {
+  const map = new Map();
+  const storage = {
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value))
+  };
+  assert.equal(playbackQualityStorageKey(''), 'errorrtube.playbackQuality');
+  assert.equal(playbackQualityStorageKey('account-a'), 'errorrtube.playbackQuality:account-a');
+  storeQuality('1080p', storage, 'account-a');
+  storeQuality('480p', storage, 'account-b');
+  assert.equal(resolveInitialQuality(storage, 'account-a'), '1080p');
+  assert.equal(resolveInitialQuality(storage, 'account-b'), '480p');
+  // A different account has no stored choice: the player falls back to Auto
+  // instead of inheriting either account's value.
+  assert.equal(resolveInitialQuality(storage, 'account-c'), QUALITY_AUTO);
+  // Single-user/anonymous playback keeps the legacy global key.
+  storeQuality('720p', storage);
+  assert.equal(resolveInitialQuality(storage), '720p');
 });
 
 test('manual tiers never exceed the source resolution', () => {

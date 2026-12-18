@@ -129,6 +129,7 @@ export const safeStorage = {
       'drivestream_api_key',
       'errorrtube_autoplay',
       'errorrtube_sort',
+      'errorrtube.playbackQuality',
       'errorrtube_admin_token',
       'drivestream_pwa_dismissed',
       'errorrtube_storage_version'
@@ -141,7 +142,9 @@ export const safeStorage = {
         const keysToRemove = [];
         for (let i = 0; i < window.localStorage.length; i++) {
           const k = window.localStorage.key(i);
-          if (k && (k.startsWith('errorrtube_') || k.startsWith('drivestream_'))) {
+          // Both the underscore namespace (errorrtube_*) and the dotted one the
+          // player uses (errorrtube.playbackQuality[:accountId]) are app data.
+          if (k && (k.startsWith('errorrtube_') || k.startsWith('errorrtube.') || k.startsWith('drivestream_'))) {
             keysToRemove.push(k);
           }
         }
@@ -180,11 +183,17 @@ export const safeStorage = {
         this.setJSON('drivestream_history', {});
       }
 
-      // 4. Sort must be one of allowed sort options
+      // 4. Sort must be one of the allowed library sort options. Shared with
+      // utils/librarySort.js (LIBRARY_SORT_OPTIONS); string literals are used
+      // because this module must stay dependency-free.
       const sort = this.getItem('errorrtube_sort', null);
-      if (sort && !['date-desc', 'date-asc', 'name-asc', 'name-desc'].includes(sort)) {
+      if (sort && !['date-desc', 'date-asc', 'name-asc', 'name-desc', 'unwatched-asc', 'unwatched-desc'].includes(sort)) {
         this.setItem('errorrtube_sort', 'date-desc');
       }
+
+      // 4b. The unwatched orders were released with the Configuration page;
+      // a persisted legacy 'date-*' value is still valid, only genuinely
+      // unknown values are repaired above.
 
       // 5. Mark storage version
       this.setItem('errorrtube_storage_version', '2');

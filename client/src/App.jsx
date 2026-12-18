@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { DriveProvider, useDrive } from './context/DriveContext';
 import { TvProvider } from './tv/TvProvider';
 import Navbar from './components/Navbar';
@@ -6,6 +6,7 @@ import VideoGrid from './components/VideoGrid';
 import VideoPlayer from './components/VideoPlayer';
 import WatchPage from './components/WatchPage';
 import DiscoveryHome from './components/DiscoveryHome';
+import ConfigurationPage from './components/ConfigurationPage';
 import CatalogSearch from './components/CatalogSearch';
 import ErrorBoundary from './components/ErrorBoundary';
 import MobileQRModal from './components/MobileQRModal';
@@ -16,6 +17,7 @@ import AndroidDownloadModal from './components/AndroidDownloadModal';
 import ToastContainer from './components/Toast';
 import logoImg from './assets/logo.png';
 import { getServerUrl } from './utils/helpers';
+import { isConfigurationHash, resolvePrimaryView } from './utils/configuration';
 import { parseWatchPath, buildWatchPath } from './utils/watchRoute';
 import { catalogItemToVideo } from './utils/catalogApi';
 import { Wifi, ShieldCheck, Film, Smartphone } from 'lucide-react';
@@ -51,7 +53,12 @@ function AppContent() {
  searchQuery,
  setSearchQuery,
  folderStack,
- userRole
+ userRole,
+ sessionChecked,
+ user,
+ libraryAvailable,
+ handleSessionExpired,
+ handleGoogleLogin
 } = useDrive();
 
 // While the full-screen player owns the screen, the library behind it must not
@@ -63,6 +70,37 @@ const overlayOwnsScreen = playerOwnsScreen || isHistoryOpen;
  const isCatalogOwner = !isMultiUser || userRole === 'owner';
  const atLibraryRoot = folderStack.length <= 1;
 const [watchRouteId, setWatchRouteId] = useState(() => bootstrapWatchRoute());
+// Dedicated Configuration page. Hash-routed like the #settings modal so a
+// refresh or a shared link restores the page and browser Back returns to the
+// library.
+const [configurationOpen, setConfigurationOpen] = useState(() => isConfigurationHash(window.location.hash));
+// The Configuration page is a top-level destination, so it wins over search
+// and watch routes while open; closing it reveals the previous surface.
+const primaryView = resolvePrimaryView({ configurationOpen, watchRouteId, searchQuery });
+// Whether this session pushed a history entry for the page; a direct hit on
+// #configuration has no entry behind it, so closing must not history.back() off-site.
+const configurationEntryPushedRef = useRef(false);
+
+const openConfiguration = useCallback(() => {
+ if (!isConfigurationHash(window.location.hash)) {
+  window.history.pushState({ errorrTubeConfiguration: true }, '', '#configuration');
+  configurationEntryPushedRef.current = true;
+ }
+ setConfigurationOpen(true);
+ window.scrollTo({ top: 0, behavior: 'auto' });
+}, []);
+
+const closeConfiguration = useCallback(() => {
+ if (configurationEntryPushedRef.current && window.location.hash === '#configuration') {
+  window.history.back(); // popstate listener flips the state.
+  return;
+ }
+ if (isConfigurationHash(window.location.hash)) {
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+ }
+ configurationEntryPushedRef.current = false;
+ setConfigurationOpen(false);
+}, []);
 
 const openVideo = useCallback((video) => {
  if (!video || !video.id) return;
@@ -101,9 +139,13 @@ useEffect(() => {
  const onPopState = () => {
   const nextId = parseWatchPath(window.location.pathname);
   setWatchRouteId(nextId);
-  if (!nextId) {
+  setConfigurationOpen(isConfigurationHash(window.location.hash));
+  if (!nextId && !isConfigurationHash(window.location.hash) && window.location.hash !== '#settings') {
    setActiveVideo(null);
    setIsPlayerMinimized(false);
+  }
+  if (!isConfigurationHash(window.location.hash)) {
+   configurationEntryPushedRef.current = false;
   }
  };
  window.addEventListener('popstate', onPopState);
@@ -119,22 +161,28 @@ useEffect(() => {
     >
       <div inert={overlayOwnsScreen ? true : undefined} className="flex min-h-screen flex-col">
         {/* Primary Cinema Top Navigation */}
-        <Navbar />
+        <Navbar
+          configurationOpen={configurationOpen}
+          onToggleConfiguration={() => (configurationOpen ? closeConfiguration() : openConfiguration())}
+        />
 
         {/* Main Library Browsing Area */}
         <main
           id="main-content"
           className={`flex-1 transition-all duration-300 ${activeVideo && isPlayerMinimized ? 'pb-24 sm:pb-28' : ''}`}
         >
-{watchRouteId ? (
+{primaryView === 'configuration' ? (
+ <ConfigurationPage onBack={closeConfiguration} />
+) : primaryView === 'watch' ? (
  <WatchPage
  fileId={watchRouteId}
  isOwner={isCatalogOwner}
  onPlay={openVideo}
  onBack={goHome}
  onSelectRelated={openRelated}
+ onSignIn={() => handleGoogleLogin('')}
  />
-) : searchQuery.trim() ? (
+ ) : primaryView === 'search' ? (
  <CatalogSearch
  query={searchQuery}
  onPlayVideo={openVideo}
@@ -143,9 +191,16 @@ useEffect(() => {
  />
  ) : (
  <>
- {atLibraryRoot && (
+ {atLibraryRoot && (!isMultiUser || (sessionChecked && user)) && (
  <div className="max-w-[1920px] mx-auto px-3.5 sm:px-6 lg:px-8 pt-5 sm:pt-8">
- <DiscoveryHome onPlayVideo={openVideo} />
+ <DiscoveryHome
+  onPlayVideo={openVideo}
+  isMultiUser={isMultiUser}
+  sessionChecked={sessionChecked}
+  user={user}
+  libraryAvailable={libraryAvailable}
+  onAuthExpired={handleSessionExpired}
+ />
  </div>
  )}
  <VideoGrid onPlayVideo={openVideo} />

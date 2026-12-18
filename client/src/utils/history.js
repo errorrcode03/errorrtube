@@ -111,6 +111,22 @@ export function getWatchProgressPercent(record) {
   return Math.max(0, Math.min(100, Math.round(progress)));
 }
 
+/**
+ * The app-wide definition of "watched" for badges, the Continue tab and the
+ * Unwatched library sorts: explicitly marked watched, at least 90% progress,
+ * or within the final 15 seconds of the video. Always evaluate the CURRENT
+ * account's own record — another account's history must never mark a video
+ * watched for this user.
+ */
+export function isVideoWatched(record) {
+  if (!record || typeof record !== 'object') return false;
+  return Boolean(
+    record.watched ||
+    record.progress >= 90 ||
+    (record.duration > 0 && record.currentTime >= record.duration - 15)
+  );
+}
+
 export function getWatchProgressLabel(record) {
   const percent = getWatchProgressPercent(record);
   if (percent >= 100) return 'Watched';

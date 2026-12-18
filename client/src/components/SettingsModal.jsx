@@ -18,6 +18,7 @@ import {
   Copy,
   Download,
   User,
+  LogIn,
   LogOut,
   Clock,
   Mail,
@@ -106,7 +107,7 @@ export default function SettingsModal() {
   // Keep members on an account-safe tab and never show owner-only settings.
   useEffect(() => {
     if (!isMultiUser) return;
-    const ownerTabs = new Set(['folder', 'oauth', 'apikey', 'network', 'security', 'admin']);
+    const ownerTabs = new Set(['folder', 'oauth', 'catalog', 'apikey', 'network', 'security', 'admin']);
     if (userRole !== 'owner' && ownerTabs.has(activeTab)) {
       setActiveTab('account');
     }
@@ -525,15 +526,30 @@ export default function SettingsModal() {
                       ? 'Connect below. The server will store the offline refresh token and renew Google access in the background.'
                       : 'Google access tokens expire after about one hour. Enter your OAuth Client ID and Client Secret below, save, then connect to give the server an offline refresh token.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={isMultiUser ? handleLibraryReconnect : handleGoogleLogin}
-                  disabled={!isMultiUser && !serverOAuthReady}
-                  className="mt-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 enabled:hover:bg-emerald-500 disabled:bg-rf-raised disabled:text-rf-muted/80 text-rf-ink font-bold text-xs transition-colors shadow-md text-center"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  {isMultiUser ? 'Reconnect owner Google Drive' : (serverOAuthReady ? 'Connect with automatic renewal' : 'Save credentials below to enable')}
-                </button>
+                <div className="flex items-center gap-2 mt-1">
+                  <button
+                    type="button"
+                    onClick={isMultiUser ? handleLibraryReconnect : handleGoogleLogin}
+                    disabled={isMultiUser ? (libraryState === 'configuration_error' || !serverOAuthReady) : !serverOAuthReady}
+                    className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 enabled:hover:bg-emerald-500 disabled:bg-rf-raised disabled:text-rf-muted/80 text-rf-ink font-bold text-xs transition-colors shadow-md text-center"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {isMultiUser
+                      ? (libraryState === 'configuration_error' || !serverOAuthReady ? 'Fix server OAuth configuration first' : 'Reconnect owner Google Drive')
+                      : (serverOAuthReady ? 'Connect with automatic renewal' : 'Save credentials below to enable')}
+                  </button>
+                  {isMultiUser && (
+                    <button
+                      type="button"
+                      onClick={() => refreshLibraryStatus()}
+                      title="Refresh shared library connection status"
+                      aria-label="Refresh shared library connection status"
+                      className="p-2 rounded-lg bg-rf-surface hover:bg-rf-raised border border-rf-line text-rf-muted hover:text-rf-ink transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               {isMultiUser && (
@@ -544,6 +560,11 @@ export default function SettingsModal() {
                   {libraryGuidance && (
                     <div className="mt-1.5">
                       {libraryGuidance}
+                    </div>
+                  )}
+                  {canReconnectLibrary && libraryState === 'configuration_error' && (
+                    <div className="mt-1.5">
+                      Check <code className="text-rf-ink">GOOGLE_CLIENT_ID</code> and <code className="text-rf-ink">GOOGLE_CLIENT_SECRET</code> in <code className="text-rf-ink">server/.env</code> (and confirm an older value in <code className="text-rf-ink">server/data/session.json</code> does not mismatch), then restart the server before reconnecting.
                     </div>
                   )}
                   {canReconnectLibrary && libraryAction === 'restore_or_reconnect' && (
@@ -804,7 +825,27 @@ export default function SettingsModal() {
           )}
 
           {/* TAB: Account */}
-          {activeTab === 'account' && isMultiUser && (
+          {activeTab === 'account' && isMultiUser && !user && (
+            <div className="bg-rf-page border border-rf-line rounded-xl p-5 text-center space-y-3 text-xs">
+              <div className="font-bold text-sm text-rf-ink">Not signed in</div>
+              <p className="text-rf-muted leading-relaxed">
+                Sign in with your Google account to create an app session on this device. User login is separate from the owner’s shared Google Drive connection.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  handleClose();
+                  handleGoogleLogin('');
+                }}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink font-bold transition-colors cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign in with Google</span>
+              </button>
+            </div>
+          )}
+
+          {activeTab === 'account' && isMultiUser && user && (
             <div className="space-y-4 text-xs">
               <div className="bg-rf-surface border border-rf-line rounded-xl p-4 flex items-center gap-3">
                 {user?.picture ? (
@@ -932,7 +973,27 @@ export default function SettingsModal() {
           )}
 
           {/* TAB: Devices */}
-          {activeTab === 'devices' && (
+          {activeTab === 'devices' && isMultiUser && !user && (
+            <div className="bg-rf-page border border-rf-line rounded-xl p-5 text-center space-y-3 text-xs">
+              <div className="font-bold text-sm text-rf-ink">Sign in to view device sessions</div>
+              <p className="text-rf-muted leading-relaxed">
+                Device sessions are available once your browser is signed in.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  handleClose();
+                  handleGoogleLogin('');
+                }}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-rf-accent hover:bg-rf-accent/85 text-rf-ink font-bold transition-colors cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign in with Google</span>
+              </button>
+            </div>
+          )}
+
+          {activeTab === 'devices' && (!isMultiUser || user) && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>

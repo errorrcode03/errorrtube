@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, Loader2, RefreshCw, Sparkles, Flame, Clock3, PlusCircle, Compass } from 'lucide-react';
-import { fetchCatalogHome, searchCatalog } from '../utils/catalogApi';
-import { catalogItemsToVideos } from '../utils/catalogApi';
+import { fetchCatalogHome, searchCatalog, catalogItemsToVideos } from '../utils/catalogApi';
+import { shouldLoadAuthenticatedLibrary } from '../utils/authStatus';
 import VideoCard from './VideoCard';
 
 function SectionRow({ title, subtitle, icon: Icon, items, onPlayVideo, startIndex = 0 }) {
@@ -45,8 +45,16 @@ function HomeSkeleton() {
   );
 }
 
-export default function DiscoveryHome({ onPlayVideo }) {
-  const [status, setStatus] = useState('loading');
+export default function DiscoveryHome({
+  onPlayVideo,
+  isMultiUser = false,
+  sessionChecked = true,
+  user = null,
+  libraryAvailable = true,
+  onAuthExpired = null,
+}) {
+  const canLoadDiscovery = shouldLoadAuthenticatedLibrary({ isMultiUser, sessionChecked, user });
+  const [status, setStatus] = useState(canLoadDiscovery ? 'loading' : 'idle');
   const [sections, setSections] = useState(null);
   const [error, setError] = useState('');
   const [category, setCategory] = useState('');
@@ -57,6 +65,15 @@ export default function DiscoveryHome({ onPlayVideo }) {
   const categoryRequestRef = useRef(0);
 
   const load = useCallback(async () => {
+    if (!canLoadDiscovery) {
+      setSections(null);
+      setError('');
+      setCategory('');
+      setCategoryItems([]);
+      setCategoryStatus('idle');
+      setStatus('idle');
+      return;
+    }
     setStatus('loading');
     setError('');
     try {
@@ -66,10 +83,16 @@ export default function DiscoveryHome({ onPlayVideo }) {
       setStatus('ready');
     } catch (err) {
       if (!mountedRef.current) return;
+      if (err?.status === 401) {
+        setSections(null);
+        setStatus('idle');
+        onAuthExpired?.(Boolean(user));
+        return;
+      }
       setError(err?.message || 'Could not load discovery sections.');
       setStatus('error');
     }
-  }, []);
+  }, [canLoadDiscovery, onAuthExpired, user]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -78,6 +101,7 @@ export default function DiscoveryHome({ onPlayVideo }) {
   }, [load]);
 
   const browseCategory = useCallback(async (name) => {
+    if (!canLoadDiscovery) return;
     if (!name) {
       setCategory('');
       setCategoryItems([]);
@@ -95,16 +119,23 @@ export default function DiscoveryHome({ onPlayVideo }) {
       setCategoryStatus('ready');
     } catch (err) {
       if (!mountedRef.current || requestId !== categoryRequestRef.current) return;
+      if (err?.status === 401) {
+        onAuthExpired?.(Boolean(user));
+        return;
+      }
       setCategoryError(err?.message || 'Could not load this category.');
       setCategoryStatus('error');
     }
-  }, []);
+  }, [canLoadDiscovery, onAuthExpired, user]);
 
+  if (!canLoadDiscovery || status === 'idle') return null;
   if (status === 'loading') return <HomeSkeleton />;
   if (status === 'error') {
     return (
       <div className="mb-6 rounded-xl border border-rf-line bg-rf-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3" role="status">
-        <p className="text-xs text-rf-muted">Discovery is unavailable right now. The library below still works. {error}</p>
+        <p className="text-xs text-rf-muted">
+          Discovery is unavailable right now.{libraryAvailable ? ' The library below still works.' : ''} {error}
+        </p>
         <button type="button" onClick={load} className="inline-flex items-center gap-1.5 text-xs font-semibold text-rf-accent hover:text-rf-accent cursor-pointer">
           <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" /> Retry
         </button>
